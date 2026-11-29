@@ -37,6 +37,7 @@
 #include <sys/cpu.h>
 #include <sys/cpuset.h>
 #include <sys/smp.h>
+#include <sys/sysctl.h>
 
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
@@ -44,6 +45,8 @@
 #include <dev/clk/clk.h>
 #include <dev/regulator/regulator.h>
 
+#include "cpufreq_dt.h"
+#include "cpufreq_dt_vendor_if.h"
 #include "cpufreq_if.h"
 
 #if 0
@@ -70,10 +73,28 @@ struct cpufreq_dt_opp {
 
 #define	CPUFREQ_DT_HAVE_REGULATOR(sc)	((sc)->reg != NULL)
 
+/*
+ * The latencies are in nanoseconds in the device tree and in microseconds in
+ * the cpufreq framework.  Round up so that a latency is never reported as 0.
+ */
+#define	CPUFREQ_DT_NS_TO_US(ns)		(((uint64_t)(ns) + 999) / 1000)
+
+static SYSCTL_NODE(_hw, OID_AUTO, cpufreq_dt, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "Generic DT cpufreq driver");
+
+static int cpufreq_dt_ignore_supported_hw = 0;
+SYSCTL_INT(_hw_cpufreq_dt, OID_AUTO, ignore_supported_hw, CTLFLAG_RDTUN,
+    &cpufreq_dt_ignore_supported_hw, 0,
+    "Use the OPPs even if opp-supported-hw does not match the hardware");
+
+SET_DECLARE(cpufreq_dt_compat_set, const struct ofw_compat_data);
+SET_DECLARE(cpufreq_dt_match_set, struct kobj_class);
+
 struct cpufreq_dt_softc {
 	device_t dev;
 	clk_t clk;
 	regulator_t reg;
+	struct cpufreq_dt_hw hw;
 
 	struct cpufreq_dt_opp *opp;
 	ssize_t nopp;
@@ -345,6 +366,32 @@ cpufreq_dt_probe(device_t dev)
 	return (BUS_PROBE_GENERIC);
 }
 
+/* Return an instance of the class handling the OPP table, to be deleted. */
+static kobj_t
+cpufreq_dt_find_vendor(phandle_t cpu, phandle_t table)
+{
+	const struct ofw_compat_data **cd, *ocd;
+	struct kobj_class **class;
+	kobj_t vendor;
+
+	SET_FOREACH(cd, cpufreq_dt_compat_set) {
+		for (ocd = *cd; ocd->ocd_str != NULL; ocd++) {
+			if (ofw_bus_node_is_compatible(table, ocd->ocd_str))
+				return (kobj_create((kobj_class_t)ocd->ocd_data,
+				    M_DEVBUF, M_WAITOK));
+		}
+	}
+
+	SET_FOREACH(class, cpufreq_dt_match_set) {
+		vendor = kobj_create(*class, M_DEVBUF, M_WAITOK);
+		if (CPUFREQ_DT_VENDOR_MATCH(vendor, cpu, table))
+			return (vendor);
+		kobj_delete(vendor, M_DEVBUF);
+	}
+
+	return (NULL);
+}
+
 static int
 cpufreq_dt_oppv1_parse(struct cpufreq_dt_softc *sc, phandle_t node)
 {
@@ -358,6 +405,8 @@ cpufreq_dt_oppv1_parse(struct cpufreq_dt_softc *sc, phandle_t node)
 
 	if (OF_getencprop(node, "clock-latency", &lat, sizeof(lat)) == -1)
 		lat = CPUFREQ_VAL_UNKNOWN;
+	else
+		lat = CPUFREQ_DT_NS_TO_US(lat);
 
 	sc->opp = malloc(sizeof(*sc->opp) * sc->nopp, M_DEVBUF, M_WAITOK);
 
@@ -379,13 +428,101 @@ cpufreq_dt_oppv1_parse(struct cpufreq_dt_softc *sc, phandle_t node)
 	return (0);
 }
 
+/*
+ * An OPP with opp-supported-hw is only usable by the hardware versions it
+ * lists. The property is a list of sub-groups, each one having a bitmask for
+ * each level of version, and it matches if all the levels of a sub-group have
+ * a bit in common with the version of the hardware.
+ */
+static bool
+cpufreq_dt_opp_supported(struct cpufreq_dt_softc *sc, phandle_t opp)
+{
+	uint32_t *versions;
+	bool supported;
+	int ncells, nlevels, i, level;
+
+	if (!OF_hasprop(opp, "opp-supported-hw") ||
+	    cpufreq_dt_ignore_supported_hw)
+		return (true);
+
+	/* The OPP is restricted to some versions and we do not know ours. */
+	nlevels = sc->hw.nlevels;
+	if (nlevels == 0)
+		return (false);
+
+	ncells = OF_getencprop_alloc_multi(opp, "opp-supported-hw",
+	    sizeof(*versions), (void **)&versions);
+	if (ncells <= 0 || ncells % nlevels != 0) {
+		OF_prop_free(versions);
+		return (false);
+	}
+
+	supported = false;
+	for (i = 0; i < ncells / nlevels && !supported; i++) {
+		supported = true;
+		for (level = 0; level < nlevels; level++)
+			if ((versions[i * nlevels + level] &
+			    sc->hw.levels[level]) == 0)
+				supported = false;
+	}
+	OF_prop_free(versions);
+
+	return (supported);
+}
+
+static int
+cpufreq_dt_oppv2_parse_uvolt(struct cpufreq_dt_softc *sc, phandle_t node,
+    struct cpufreq_dt_opp *opp)
+{
+	uint32_t *volts;
+	const char *prop;
+	char name[40];
+	int nvolt;
+
+	/* Use opp-microvolt-<name> if there is one, opp-microvolt otherwise */
+	prop = "opp-microvolt";
+	if (sc->hw.name[0] != '\0') {
+		snprintf(name, sizeof(name), "opp-microvolt-%s", sc->hw.name);
+		if (OF_hasprop(node, name))
+			prop = name;
+	}
+
+	if (CPUFREQ_DT_HAVE_REGULATOR(sc)) {
+		nvolt = OF_getencprop_alloc_multi(node, prop, sizeof(*volts),
+		    (void **)&volts);
+		if (nvolt == 1) {
+			opp->uvolt_target = volts[0];
+			opp->uvolt_min = volts[0];
+			opp->uvolt_max = volts[0];
+		} else if (nvolt == 3) {
+			opp->uvolt_target = volts[0];
+			opp->uvolt_min = volts[1];
+			opp->uvolt_max = volts[2];
+		} else {
+			device_printf(sc->dev,
+			    "Wrong count of %s property\n", prop);
+			OF_prop_free(volts);
+			return (ENXIO);
+		}
+		OF_prop_free(volts);
+	} else {
+		/* No regulator required; don't add anything */
+		opp->uvolt_target = 0;
+		opp->uvolt_min = 0;
+		opp->uvolt_max = 0;
+	}
+
+	return (0);
+}
+
 static int
 cpufreq_dt_oppv2_parse(struct cpufreq_dt_softc *sc, phandle_t node)
 {
 	phandle_t opp, opp_table, opp_xref;
+	kobj_t vendor;
 	pcell_t cell[2];
-	uint32_t *volts, lat;
-	int nvolt, i;
+	uint32_t lat;
+	int error, i, ndropped;
 
 	/*
 	 * operating-points-v2 does not require the voltage entries
@@ -406,13 +543,42 @@ cpufreq_dt_oppv2_parse(struct cpufreq_dt_softc *sc, phandle_t node)
 		return (ENXIO);
 	}
 
-	for (opp = OF_child(opp_table); opp > 0; opp = OF_peer(opp))
+	vendor = cpufreq_dt_find_vendor(node, opp_table);
+	if (vendor != NULL) {
+		error = CPUFREQ_DT_VENDOR_GET_HW(vendor, sc->dev, node,
+		    opp_table, &sc->hw);
+		kobj_delete(vendor, M_DEVBUF);
+		if (error != 0) {
+			device_printf(sc->dev,
+			    "Cannot get the hardware version: %d\n", error);
+			return (error);
+		}
+	}
+
+	/* opp-hz is a required property, do not count the nodes without it */
+	ndropped = 0;
+	for (opp = OF_child(opp_table); opp > 0; opp = OF_peer(opp)) {
+		if (!OF_hasprop(opp, "opp-hz"))
+			continue;
+		if (!cpufreq_dt_opp_supported(sc, opp)) {
+			ndropped++;
+			continue;
+		}
 		sc->nopp += 1;
+	}
+	if (ndropped > 0 && bootverbose)
+		device_printf(sc->dev, "%d OPPs not supported by the hardware "
+		    "(see hw.cpufreq_dt.ignore_supported_hw)\n", ndropped);
 
 	sc->opp = malloc(sizeof(*sc->opp) * sc->nopp, M_DEVBUF, M_WAITOK);
 
 	for (i = 0, opp_table = OF_child(opp_table); opp_table > 0;
-	     opp_table = OF_peer(opp_table), i++) {
+	     opp_table = OF_peer(opp_table)) {
+		/* Skip the nodes that were not counted */
+		if (!OF_hasprop(opp_table, "opp-hz") ||
+		    !cpufreq_dt_opp_supported(sc, opp_table))
+			continue;
+
 		/* opp-hz is a required property */
 		if (OF_getencprop(opp_table, "opp-hz", cell,
 		    sizeof(cell)) == -1)
@@ -422,41 +588,22 @@ cpufreq_dt_oppv2_parse(struct cpufreq_dt_softc *sc, phandle_t node)
 		sc->opp[i].freq <<= 32;
 		sc->opp[i].freq |= cell[1];
 
-		if (OF_getencprop(opp_table, "clock-latency", &lat,
+		if (OF_getencprop(opp_table, "clock-latency-ns", &lat,
 		    sizeof(lat)) == -1)
 			sc->opp[i].clk_latency = CPUFREQ_VAL_UNKNOWN;
 		else
-			sc->opp[i].clk_latency = (int)lat;
+			sc->opp[i].clk_latency = CPUFREQ_DT_NS_TO_US(lat);
 
 		if (OF_hasprop(opp_table, "turbo-mode"))
 			sc->opp[i].turbo_mode = true;
 		if (OF_hasprop(opp_table, "opp-suspend"))
 			sc->opp[i].opp_suspend = true;
 
-		if (CPUFREQ_DT_HAVE_REGULATOR(sc)) {
-			nvolt = OF_getencprop_alloc_multi(opp_table,
-			    "opp-microvolt", sizeof(*volts), (void **)&volts);
-			if (nvolt == 1) {
-				sc->opp[i].uvolt_target = volts[0];
-				sc->opp[i].uvolt_min = volts[0];
-				sc->opp[i].uvolt_max = volts[0];
-			} else if (nvolt == 3) {
-				sc->opp[i].uvolt_target = volts[0];
-				sc->opp[i].uvolt_min = volts[1];
-				sc->opp[i].uvolt_max = volts[2];
-			} else {
-				device_printf(sc->dev,
-				    "Wrong count of opp-microvolt property\n");
-				OF_prop_free(volts);
-				free(sc->opp, M_DEVBUF);
-				return (ENXIO);
-			}
-			OF_prop_free(volts);
-		} else {
-			/* No regulator required; don't add anything */
-			sc->opp[i].uvolt_target = 0;
-			sc->opp[i].uvolt_min = 0;
-			sc->opp[i].uvolt_max = 0;
+		error = cpufreq_dt_oppv2_parse_uvolt(sc, opp_table,
+		    &sc->opp[i]);
+		if (error != 0) {
+			free(sc->opp, M_DEVBUF);
+			return (error);
 		}
 
 		if (bootverbose)
@@ -464,6 +611,7 @@ cpufreq_dt_oppv2_parse(struct cpufreq_dt_softc *sc, phandle_t node)
 			    sc->opp[i].freq / 1000000,
 			    sc->opp[i].freq % 1000000,
 			    sc->opp[i].uvolt_target);
+		i++;
 	}
 	return (0);
 }
@@ -474,7 +622,7 @@ cpufreq_dt_attach(device_t dev)
 	struct cpufreq_dt_softc *sc;
 	phandle_t node;
 	phandle_t cnode, opp, copp;
-	int cpu;
+	int cpu, first;
 	uint64_t freq;
 	int rv = 0;
 	char device_type[16];
@@ -588,6 +736,25 @@ cpufreq_dt_attach(device_t dev)
 			CPU_SET(cpu, &sc->cpus);
 		}
 		cpu++;
+	}
+
+	/*
+	 * The CPUs sharing the OPP table share the clock and the regulator, so
+	 * only the first one of the group controls them. The device tree can
+	 * have cpu-supply only for the first CPU, the others could change the
+	 * frequency without changing the voltage.
+	 */
+	first = CPU_FFS(&sc->cpus) - 1;
+	if (first != sc->cpu) {
+		if (bootverbose)
+			device_printf(dev,
+			    "Controlled by the driver of CPU %d\n", first);
+		if (CPUFREQ_DT_HAVE_REGULATOR(sc))
+			regulator_release(sc->reg);
+		free(sc->opp, M_DEVBUF);
+		sc->opp = NULL;
+		sc->nopp = 0;
+		return (0);
 	}
 
 	if (clk_get_freq(sc->clk, &freq) == 0)
