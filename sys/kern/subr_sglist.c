@@ -555,6 +555,7 @@ sglist_append_sglist(struct sglist *sg, struct sglist *source, size_t offset,
 {
 	struct sgsave save;
 	struct sglist_seg *ss;
+	vm_paddr_t paddr;
 	size_t seglen;
 	int error, i;
 
@@ -562,19 +563,30 @@ sglist_append_sglist(struct sglist *sg, struct sglist *source, size_t offset,
 		return (EINVAL);
 	SGLIST_SAVE(sg, save);
 	error = EINVAL;
-	ss = &sg->sg_segs[sg->sg_nseg - 1];
+	if (sg->sg_nseg == 0)
+		ss = NULL;
+	else
+		ss = &sg->sg_segs[sg->sg_nseg - 1];
 	for (i = 0; i < source->sg_nseg; i++) {
 		if (offset >= source->sg_segs[i].ss_len) {
 			offset -= source->sg_segs[i].ss_len;
 			continue;
 		}
+		paddr = source->sg_segs[i].ss_paddr + offset;
 		seglen = source->sg_segs[i].ss_len - offset;
 		if (seglen > length)
 			seglen = length;
-		error = _sglist_append_range(sg, &ss,
-		    source->sg_segs[i].ss_paddr + offset, seglen);
-		if (error)
-			break;
+		if (sg->sg_nseg == 0) {
+			ss = sg->sg_segs;
+			ss->ss_paddr = paddr;
+			ss->ss_len = seglen;
+			sg->sg_nseg = 1;
+			error = 0;
+		} else {
+			error = _sglist_append_range(sg, &ss, paddr, seglen);
+			if (error)
+				break;
+		}
 		offset = 0;
 		length -= seglen;
 		if (length == 0)
@@ -844,6 +856,7 @@ int
 sglist_join(struct sglist *first, struct sglist *second)
 {
 	struct sglist_seg *flast, *sfirst;
+	u_int nseg;
 	int append;
 
 	/* If 'second' is empty, there is nothing to do. */
@@ -855,7 +868,10 @@ sglist_join(struct sglist *first, struct sglist *second)
 	 * in 'first' then set append to '1'.
 	 */
 	append = 0;
-	flast = &first->sg_segs[first->sg_nseg - 1];
+	if (first->sg_nseg == 0)
+		flast = NULL;
+	else
+		flast = &first->sg_segs[first->sg_nseg - 1];
 	sfirst = &second->sg_segs[0];
 	if (first->sg_nseg != 0 &&
 	    flast->ss_paddr + flast->ss_len == sfirst->ss_paddr)
@@ -870,9 +886,10 @@ sglist_join(struct sglist *first, struct sglist *second)
 		flast->ss_len += sfirst->ss_len;
 
 	/* Append new segments from 'second' to 'first'. */
-	bcopy(first->sg_segs + first->sg_nseg, second->sg_segs + append,
-	    (second->sg_nseg - append) * sizeof(struct sglist_seg));
-	first->sg_nseg += second->sg_nseg - append;
+	nseg = second->sg_nseg - append;
+	bcopy(second->sg_segs + append, first->sg_segs + first->sg_nseg,
+	    nseg * sizeof(struct sglist_seg));
+	first->sg_nseg += nseg;
 	sglist_reset(second);
 	return (0);
 }
