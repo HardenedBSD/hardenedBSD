@@ -32,16 +32,28 @@ CFLAGS+=-I${LIBSYS_SRCTOP}/${LIBC_ARCH}
 CFLAGS+=-I${LIBC_SRCTOP}/${LIBC_ARCH}
 
 .PATH: ${LIBC_SRCTOP}/string
-SRCS+=	memcpy.c memset.c strlcpy.c
+SRCS+=	\
+	fls.c \
+	flsl.c \
+	flsll.c \
+	memcmp.c \
+	memcpy.c \
+	memset.c \
+	stpcpy.c \
+	strlcpy.c \
+	strlen.c
 
 CLEANFILES+=tags
 INSTALL_PIC_ARCHIVE=
 #XXX? BUILD_NOSSP_PIC_ARCHIVE=
 PRECIOUSLIB=
 
-# Use a more efficient TLS model for libc since we can reasonably assume that
+# Use a more efficient TLS model for libsys since we can reasonably assume that
 # it will be loaded during program startup.
 CFLAGS+= -ftls-model=initial-exec
+
+CFLAGS+= -nostdlib -ffreestanding
+LDFLAGS+= -nostdlib
 
 #
 # Link with static libcompiler_rt.a.
@@ -76,5 +88,8 @@ SRCS+=_umtx_op_err.c
 
 VERSION_DEF=${LIBC_SRCTOP}/Versions.def
 SYMBOL_MAPS=${SYM_MAPS}
+
+HAS_TESTS=
+SUBDIR.${MK_TESTS}+= tests
 
 .include <bsd.lib.mk>
