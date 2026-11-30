@@ -131,6 +131,7 @@ cpufreq_dt_find_opp(device_t dev, uint64_t freq)
 
 	diff = 0;
 	best_diff = ~0;
+	best_n = -1;
 	DPRINTF(dev, "Looking for freq %ju\n", freq);
 	for (n = 0; n < sc->nopp; n++) {
 		diff = abs64((int64_t)sc->opp[n].freq - (int64_t)freq);
@@ -141,6 +142,9 @@ cpufreq_dt_find_opp(device_t dev, uint64_t freq)
 			DPRINTF(dev, "%ju is best for now\n", sc->opp[n].freq);
 		}
 	}
+
+	if (best_n < 0)
+		return (NULL);
 
 	DPRINTF(dev, "Will use %ju\n", sc->opp[best_n].freq);
 	return (&sc->opp[best_n]);
@@ -193,6 +197,7 @@ cpufreq_dt_set(device_t dev, const struct cf_setting *set)
 	int uvolt, error;
 
 	sc = device_get_softc(dev);
+	copp = NULL;
 
 	DPRINTF(dev, "Working on cpu %d\n", sc->cpu);
 	DPRINTF(dev, "We have %d cpu on this dev\n", CPU_COUNT(&sc->cpus));
@@ -256,8 +261,13 @@ cpufreq_dt_set(device_t dev, const struct cf_setting *set)
 	error = clk_set_freq(sc->clk, opp->freq, CLK_SET_ROUND_DOWN);
 	if (error != 0) {
 		DPRINTF(dev, "Failed, backout\n");
-		/* Restore previous voltage (best effort) */
-		if (CPUFREQ_DT_HAVE_REGULATOR(sc))
+		/*
+		 * Restore previous voltage (best effort). The current OPP is
+		 * only known if the voltage was not read from the regulator.
+		 */
+		if (copp == NULL)
+			copp = cpufreq_dt_find_opp(sc->dev, freq);
+		if (CPUFREQ_DT_HAVE_REGULATOR(sc) && copp != NULL)
 			error = regulator_set_voltage(sc->reg,
 			    copp->uvolt_min,
 			    copp->uvolt_max);
@@ -274,7 +284,7 @@ cpufreq_dt_set(device_t dev, const struct cf_setting *set)
 			DPRINTF(dev, "Failed to switch regulator to %d\n",
 			    opp->uvolt_target);
 			/* Restore previous CPU frequency (best effort) */
-			(void)clk_set_freq(sc->clk, copp->freq, 0);
+			(void)clk_set_freq(sc->clk, freq, 0);
 			return (ENXIO);
 		}
 	}
@@ -445,10 +455,15 @@ cpufreq_dt_opp_supported(struct cpufreq_dt_softc *sc, phandle_t opp)
 	    cpufreq_dt_ignore_supported_hw)
 		return (true);
 
-	/* The OPP is restricted to some versions and we do not know ours. */
+	/*
+	 * Nothing told us the hardware version (no vendor code handles this
+	 * OPP table), so we cannot tell which OPPs are usable. Use all of them
+	 * as if the property was not there, the table would be empty
+	 * otherwise.
+	 */
 	nlevels = sc->hw.nlevels;
 	if (nlevels == 0)
-		return (false);
+		return (true);
 
 	ncells = OF_getencprop_alloc_multi(opp, "opp-supported-hw",
 	    sizeof(*versions), (void **)&versions);
@@ -544,6 +559,9 @@ cpufreq_dt_oppv2_parse(struct cpufreq_dt_softc *sc, phandle_t node)
 	}
 
 	vendor = cpufreq_dt_find_vendor(node, opp_table);
+	if (vendor == NULL && bootverbose)
+		device_printf(sc->dev, "No hardware version for this OPP "
+		    "table, ignoring opp-supported-hw\n");
 	if (vendor != NULL) {
 		error = CPUFREQ_DT_VENDOR_GET_HW(vendor, sc->dev, node,
 		    opp_table, &sc->hw);
