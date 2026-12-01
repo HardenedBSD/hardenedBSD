@@ -1244,7 +1244,7 @@ openflags(int *flagsp)
 	return (0);
 }
 
-static void
+void
 finit_open(struct file *fp, struct vnode *vp, int flags)
 {
 	/*
