@@ -96,8 +96,6 @@ struct snps_dwc3_softc {
 #define	DWC3_READ(_sc, _off)		\
     bus_space_read_4(_sc->bst, _sc->bsh, _off)
 
-#define	IS_DMA_32B	1
-
 static void
 xhci_interrupt_poll(void *_sc)
 {
@@ -114,6 +112,8 @@ snps_dwc3_attach_xhci(device_t dev)
 {
 	struct snps_dwc3_softc *snps_sc = device_get_softc(dev);
 	struct xhci_softc *sc = &snps_sc->sc;
+	uint32_t ghwp0;
+	uint8_t dma32;
 	int err = 0, rid = 0;
 
 	sc->sc_io_res = snps_sc->mem_res;
@@ -149,7 +149,11 @@ snps_dwc3_attach_xhci(device_t dev)
 		}
 	}
 
-	err = xhci_init(sc, dev, IS_DMA_32B);
+	ghwp0 = DWC3_READ(snps_sc, DWC3_GHWPARAMS0);
+	dma32 = (DWC3_GHWPARAMS0_AWIDTH(ghwp0) == 64 &&
+	    sizeof(long) == 8) ? 0 : 1;
+
+	err = xhci_init(sc, dev, dma32);
 	if (err != 0) {
 		device_printf(dev, "Failed to init XHCI, with error %d\n", err);
 		return (ENXIO);
@@ -364,6 +368,7 @@ snps_dwc3_do_quirks(struct snps_dwc3_softc *sc)
 static int
 snps_dwc3_probe_common(device_t dev)
 {
+	char def_mode[16] = { 0 };
 	char dr_mode[16] = { 0 };
 	ssize_t s;
 
@@ -374,10 +379,19 @@ snps_dwc3_probe_common(device_t dev)
 		return (ENXIO);
 	}
 	if (strcmp(dr_mode, "host") != 0) {
-		device_printf(dev,
-		    "Found dr_mode '%s' but only 'host' supported. s=%zd\n",
-		    dr_mode, s);
-		return (ENXIO);
+		/*
+		 * Accept a dual-role port whose default role is host (for
+		 * example Apple Silicon USB-C ports).
+		 */
+		if (strcmp(dr_mode, "otg") != 0 ||
+		    device_get_property(dev, "role-switch-default-mode",
+		    def_mode, sizeof(def_mode), DEVICE_PROP_BUFFER) == -1 ||
+		    strcmp(def_mode, "host") != 0) {
+			device_printf(dev,
+			    "Found dr_mode '%s' but only 'host' supported. s=%zd\n",
+			    dr_mode, s);
+			return (ENXIO);
+		}
 	}
 
 	device_set_desc(dev, "Synopsys Designware DWC3");
