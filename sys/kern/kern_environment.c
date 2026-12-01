@@ -174,6 +174,8 @@ kenv_read_allowed(struct thread *td, int which)
 		error = priv_check(td, PRIV_KENV_READ);
 		if (error)
 			return (error);
+	} else {
+		error = 0;
 	}
 
 	switch (which) {
@@ -185,7 +187,6 @@ kenv_read_allowed(struct thread *td, int which)
 #endif
 		break;
 	default:
-		error = 0;
 		break;
 	}
 

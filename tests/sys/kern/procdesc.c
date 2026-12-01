@@ -28,8 +28,10 @@
 
 #include <sys/types.h>
 #include <sys/capsicum.h>
+#include <sys/elf_common.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/user.h>
 #include <sys/proc.h>
 #include <sys/procctl.h>
@@ -951,6 +953,269 @@ ATF_TC_BODY(reaper_child_close_traced_exit, tc)
 	ATF_REQUIRE_EQ(WTERMSIG(status), SIGKILL);
 }
 
+/*
+ * Child traced by its parent, which is not its reaper.  The parent exits
+ * with the descriptor still open, so its exit closes the descriptor and
+ * then gives the child to the reaper, which must be able to collect it.
+ */
+ATF_TC_WITHOUT_HEAD(reaper_grandchild_close_traced_exit);
+ATF_TC_BODY(reaper_grandchild_close_traced_exit, tc)
+{
+	pid_t child, helper;
+	int fd, pip[2], rdy[2], status;
+	char c;
+
+	/* Become the reaper of the helper's child. */
+	ATF_REQUIRE_MSG(procctl(P_PID, getpid(), PROC_REAP_ACQUIRE, NULL) == 0,
+	    "PROC_REAP_ACQUIRE: %s", strerror(errno));
+	ATF_REQUIRE_EQ(pipe(pip), 0);
+
+	helper = fork();
+	ATF_REQUIRE_MSG(helper >= 0, "fork: %s", strerror(errno));
+	if (helper == 0) {
+		close(pip[0]);
+		if (pipe(rdy) != 0)
+			_exit(1);
+		child = pdfork(&fd, PD_DAEMON | PD_NOWAITPID);
+		if (child < 0)
+			_exit(2);
+		if (child == 0) {
+			close(rdy[0]);
+			traceme_and_stop(fd, rdy[1]);
+		}
+		close(rdy[1]);
+
+		/* The child is invisible to waitpid(2) until traced. */
+		if (read(rdy[0], &c, 1) != 1)
+			_exit(3);
+		if (waitpid(child, &status, 0) != child || !WIFSTOPPED(status))
+			_exit(4);
+		if (write(pip[1], &child, sizeof(child)) != sizeof(child))
+			_exit(5);
+		/* Exit with the descriptor open, still tracing the child. */
+		_exit(0);
+	}
+	ATF_REQUIRE(close(pip[1]) == 0);
+
+	ATF_REQUIRE_EQ(helper, waitpid(helper, &status, WEXITED));
+	ATF_REQUIRE_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "helper failed, status %#x", status);
+	ATF_REQUIRE_EQ(read(pip[0], &child, sizeof(child)),
+	    (ssize_t)sizeof(child));
+
+	/*
+	 * The debugger's exit killed the child, unless
+	 * kern.kill_on_debugger_exit is turned off.
+	 */
+	(void)kill(child, SIGKILL);
+	ATF_REQUIRE_EQ_MSG(child, waitpid(child, &status, WEXITED),
+	    "waitpid: %s", strerror(errno));
+	ATF_REQUIRE(WIFSIGNALED(status));
+	ATF_REQUIRE_EQ(WTERMSIG(status), SIGKILL);
+}
+
+/*
+ * Child traced by its parent, which is not its reaper.  The parent closes
+ * the descriptor and kills the child.  As the debugger, it must be able to
+ * wait for the child, which then goes to the reaper.
+ */
+ATF_TC_WITHOUT_HEAD(reaper_grandchild_close_traced_wait);
+ATF_TC_BODY(reaper_grandchild_close_traced_wait, tc)
+{
+	pid_t child, helper;
+	int fd, pip[2], rdy[2], status;
+	char c;
+
+	/* Become the reaper of the helper's child. */
+	ATF_REQUIRE_MSG(procctl(P_PID, getpid(), PROC_REAP_ACQUIRE, NULL) == 0,
+	    "PROC_REAP_ACQUIRE: %s", strerror(errno));
+	ATF_REQUIRE_EQ(pipe(pip), 0);
+
+	helper = fork();
+	ATF_REQUIRE_MSG(helper >= 0, "fork: %s", strerror(errno));
+	if (helper == 0) {
+		close(pip[0]);
+		if (pipe(rdy) != 0)
+			_exit(1);
+		child = pdfork(&fd, PD_DAEMON | PD_NOWAITPID);
+		if (child < 0)
+			_exit(2);
+		if (child == 0) {
+			close(rdy[0]);
+			traceme_and_stop(fd, rdy[1]);
+		}
+		close(rdy[1]);
+
+		/* The child is invisible to waitpid(2) until traced. */
+		if (read(rdy[0], &c, 1) != 1)
+			_exit(3);
+		if (waitpid(child, &status, 0) != child || !WIFSTOPPED(status))
+			_exit(4);
+		if (close(fd) != 0)
+			_exit(5);
+		/* A stopped tracee does not act on kill(2). */
+		if (ptrace(PT_KILL, child, NULL, 0) != 0)
+			_exit(6);
+		if (waitpid(child, &status, 0) != child ||
+		    !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)
+			_exit(7);
+		if (write(pip[1], &child, sizeof(child)) != sizeof(child))
+			_exit(8);
+		_exit(0);
+	}
+	ATF_REQUIRE(close(pip[1]) == 0);
+
+	ATF_REQUIRE_EQ(helper, waitpid(helper, &status, WEXITED));
+	ATF_REQUIRE_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "helper failed, status %#x", status);
+	ATF_REQUIRE_EQ(read(pip[0], &child, sizeof(child)),
+	    (ssize_t)sizeof(child));
+
+	/* The debugger's wait handed the zombie over to us. */
+	ATF_REQUIRE_EQ_MSG(child, waitpid(child, &status, WEXITED),
+	    "waitpid: %s", strerror(errno));
+	ATF_REQUIRE(WIFSIGNALED(status));
+	ATF_REQUIRE_EQ(WTERMSIG(status), SIGKILL);
+}
+
+/*
+ * pddupfd(PD_DUPFD_ME) duplicates a file descriptor of the calling process.
+ */
+ATF_TC_WITHOUT_HEAD(pddupfd_me);
+ATF_TC_BODY(pddupfd_me, tc)
+{
+	int fd, workfd;
+
+	fd = open("/etc/passwd", O_RDONLY);
+	ATF_REQUIRE(fd != -1);
+	ATF_REQUIRE_EQ(lseek(fd, EXPECTED_OFFSET, SEEK_SET), EXPECTED_OFFSET);
+
+	workfd = pddupfd(PD_DUPFD_ME, fd, 0);
+	ATF_REQUIRE_MSG(workfd != -1, "pddupfd: %s", strerror(errno));
+	ATF_REQUIRE(workfd != fd);
+	ATF_REQUIRE_EQ(fcntl(workfd, F_GETFD), FD_CLOEXEC);
+
+	/*
+	 * The underlying file is shared, check that the seek offset
+	 * is shared as well.
+	 */
+	ATF_REQUIRE_EQ(lseek(workfd, 0, SEEK_CUR), EXPECTED_OFFSET);
+	ATF_REQUIRE_EQ(lseek(workfd, 0, SEEK_SET), 0);
+	ATF_REQUIRE_EQ(lseek(fd, 0, SEEK_CUR), 0);
+
+	ATF_REQUIRE(close(workfd) == 0);
+	ATF_REQUIRE(close(fd) == 0);
+	ATF_REQUIRE_ERRNO(EBADF, pddupfd(PD_DUPFD_ME, fd, 0) == -1);
+}
+
+/*
+ * Check that efd references the same file as sb, is close-on-exec,
+ * read-only, and has the limited capability rights.
+ */
+static void
+check_executable_fd(int efd, const struct stat *sb)
+{
+	struct stat esb;
+	cap_rights_t rights;
+	char buf[SELFMAG];
+
+	ATF_REQUIRE_FEATURE("security_capabilities");
+
+	ATF_REQUIRE(fstat(efd, &esb) == 0);
+	ATF_REQUIRE_EQ(esb.st_dev, sb->st_dev);
+	ATF_REQUIRE_EQ(esb.st_ino, sb->st_ino);
+	ATF_REQUIRE_EQ(fcntl(efd, F_GETFD), FD_CLOEXEC);
+
+	ATF_REQUIRE(pread(efd, buf, sizeof(buf), 0) == sizeof(buf));
+	ATF_REQUIRE(memcmp(buf, ELFMAG, SELFMAG) == 0);
+	ATF_REQUIRE_ERRNO(ENOTCAPABLE, write(efd, buf, sizeof(buf)) == -1);
+
+	ATF_REQUIRE(cap_rights_get(efd, &rights) == 0);
+	ATF_REQUIRE(cap_rights_is_set(&rights, CAP_READ, CAP_FSTAT,
+	    CAP_FEXECVE, CAP_MMAP_R, CAP_MMAP_X));
+	ATF_REQUIRE(!cap_rights_is_set(&rights, CAP_WRITE));
+}
+
+/*
+ * pddupfd(PD_DUPFD_EXECUTABLE) for the calling process returns the
+ * test program binary.
+ */
+ATF_TC_WITHOUT_HEAD(pddupfd_executable_self);
+ATF_TC_BODY(pddupfd_executable_self, tc)
+{
+	char path[PATH_MAX];
+	struct stat sb;
+	size_t len;
+	int efd, mib[4];
+
+	mib[0] = CTL_KERN;
+	mib[1] = KERN_PROC;
+	mib[2] = KERN_PROC_PATHNAME;
+	mib[3] = -1;
+	len = sizeof(path);
+	ATF_REQUIRE(sysctl(mib, nitems(mib), path, &len, NULL, 0) == 0);
+	ATF_REQUIRE(stat(path, &sb) == 0);
+
+	efd = pddupfd(PD_DUPFD_ME, PD_DUPFD_EXECUTABLE, 0);
+	ATF_REQUIRE_MSG(efd != -1, "pddupfd: %s", strerror(errno));
+	check_executable_fd(efd, &sb);
+	ATF_REQUIRE(close(efd) == 0);
+}
+
+/*
+ * pddupfd(PD_DUPFD_EXECUTABLE) returns the executable of the target
+ * process even after the binary was unlinked.
+ */
+ATF_TC_WITHOUT_HEAD(pddupfd_executable_unlinked);
+ATF_TC_BODY(pddupfd_executable_unlinked, tc)
+{
+	struct __wrusage wu;
+	struct __siginfo si;
+	struct stat sb;
+	char buf[4096];
+	ssize_t n;
+	pid_t child;
+	int efd, fd, ifd, ofd, status;
+
+	/* Make a private copy of a binary which can be unlinked. */
+	ifd = open("/bin/sleep", O_RDONLY);
+	ATF_REQUIRE(ifd != -1);
+	ofd = open("sleep", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	ATF_REQUIRE(ofd != -1);
+	while ((n = read(ifd, buf, sizeof(buf))) > 0)
+		ATF_REQUIRE(write(ofd, buf, n) == n);
+	ATF_REQUIRE(n == 0);
+	ATF_REQUIRE(close(ifd) == 0);
+	ATF_REQUIRE(close(ofd) == 0);
+	ATF_REQUIRE(stat("sleep", &sb) == 0);
+
+	child = fork();
+	ATF_REQUIRE(child != -1);
+	if (child == 0) {
+		execl("./sleep", "sleep", "60000", NULL);
+		_exit(1);
+	}
+
+	fd = pdopenpid(child, 0);
+	ATF_REQUIRE_MSG(fd != -1, "pdopenpid: %s", strerror(errno));
+
+	/* Wait for the child to exec and start sleeping. */
+	wait_for_naptime(child, "nanslp");
+	ATF_REQUIRE(unlink("sleep") == 0);
+
+	efd = pddupfd(fd, PD_DUPFD_EXECUTABLE, 0);
+	ATF_REQUIRE_MSG(efd != -1, "pddupfd: %s", strerror(errno));
+	check_executable_fd(efd, &sb);
+	ATF_REQUIRE(fstat(efd, &sb) == 0);
+	ATF_REQUIRE_EQ(sb.st_nlink, 0);
+	ATF_REQUIRE(close(efd) == 0);
+
+	ATF_REQUIRE(pdkill(fd, SIGKILL) == 0);
+	ATF_REQUIRE(pdwait(fd, &status, WEXITED, &wu, &si) != -1);
+	ATF_REQUIRE(WIFSIGNALED(status));
+	ATF_REQUIRE(close(fd) == 0);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, pid_recycle);
@@ -974,10 +1239,15 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pdopenpid_no_wakeup);
 
 	ATF_TP_ADD_TC(tp, pddupfd_basic);
+	ATF_TP_ADD_TC(tp, pddupfd_me);
+	ATF_TP_ADD_TC(tp, pddupfd_executable_self);
+	ATF_TP_ADD_TC(tp, pddupfd_executable_unlinked);
 
 	ATF_TP_ADD_TC(tp, reaper_child_close);
 	ATF_TP_ADD_TC(tp, reaper_child_close_traced);
 	ATF_TP_ADD_TC(tp, reaper_child_close_traced_exit);
+	ATF_TP_ADD_TC(tp, reaper_grandchild_close_traced_exit);
+	ATF_TP_ADD_TC(tp, reaper_grandchild_close_traced_wait);
 
 	return (atf_no_error());
 }
