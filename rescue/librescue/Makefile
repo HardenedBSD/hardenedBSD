@@ -44,6 +44,7 @@ CFLAGS+=       -DYP
 CFLAGS+=       -DHESIOD
 .endif
 CFLAGS+=	-I${SRCTOP}/lib/libc/include
+CFLAGS+=	-I${SRCTOP}/lib/libsys
 
 NOPIE=	yes
 

@@ -1037,8 +1037,9 @@ proc_reap(struct thread *td, struct proc *p, int *status, int options,
 	 * holds none of the child's zombie references.  Do not drop
 	 * any, and give the child back to the old parent below.
 	 */
+	t = proc_realparent(p);
 	debugger = zombieref == PZOMBIEREF_PARENT && p->p_pptr == q &&
-	    proc_realparent(p) != q;
+	    t != q;
 	if (!debugger) {
 		p->p_zombieref &= ~zombieref;
 		if ((p->p_zombieref & PZOMBIEREF_REFMASK) != 0) {
@@ -1048,17 +1049,20 @@ proc_reap(struct thread *td, struct proc *p, int *status, int options,
 		}
 	}
 
-	PROC_LOCK(q);
+	/*
+	 * p_ksi is only queued to the parent, which is not the caller
+	 * when another process closes the last process descriptor.
+	 */
+	PROC_LOCK(p->p_pptr);
 	sigqueue_take(p->p_ksi);
-	PROC_UNLOCK(q);
+	PROC_UNLOCK(p->p_pptr);
 
 	/*
 	 * If we got the child via a ptrace 'attach', we need to give it back
 	 * to the old parent.
 	 */
-	if (p->p_oppid != p->p_pptr->p_pid) {
+	if (t != p->p_pptr) {
 		PROC_UNLOCK(p);
-		t = proc_realparent(p);
 		PROC_LOCK(t);
 		PROC_LOCK(p);
 		CTR2(KTR_PTRACE,
@@ -1093,6 +1097,16 @@ proc_reap(struct thread *td, struct proc *p, int *status, int options,
 		procdesc_reap(p);
 	else
 		proc_id_clear(PROC_ID_PID, p->p_pid);
+
+	/*
+	 * Account the child to its parent, which is not the caller
+	 * when another process closes the last process descriptor.
+	 * The proctree_lock keeps the parent from being reaped.
+	 */
+	t = p->p_pptr;
+	PROC_LOCK(t);
+	ruadd(&t->p_stats->p_cru, &t->p_crux, &p->p_ru, &p->p_rux);
+	PROC_UNLOCK(t);
 	sx_xunlock(&proctree_lock);
 
 	PROC_LOCK(p);
@@ -1108,10 +1122,6 @@ proc_reap(struct thread *td, struct proc *p, int *status, int options,
 	 * is unnecessary.
 	 */
 	p->p_xexit = p->p_xsig = 0;		/* XXX: why? */
-
-	PROC_LOCK(q);
-	ruadd(&q->p_stats->p_cru, &q->p_crux, &p->p_ru, &p->p_rux);
-	PROC_UNLOCK(q);
 
 	/*
 	 * Destroy resource accounting information associated with the process.
