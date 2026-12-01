@@ -14,6 +14,8 @@ TESTSDIR=	${TESTSBASE}/lib/libsys
 BINDIR=		${TESTSDIR}
 MAN=
 
+MK_SAFESTACK=	no
+
 .if ${MK_ASAN} == "no" && ${MK_UBSAN} == "no"
 ATF_TESTS_SH+=	hermetic_test
 PROGS+=		hermetic
