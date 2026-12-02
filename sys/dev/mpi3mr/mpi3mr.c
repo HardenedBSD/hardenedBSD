@@ -81,7 +81,6 @@ static void mpi3mr_repost_reply_buf(struct mpi3mr_softc *sc,
 static int mpi3mr_complete_admin_cmd(struct mpi3mr_softc *sc);
 static void mpi3mr_port_enable_complete(struct mpi3mr_softc *sc,
 	struct mpi3mr_drvr_cmd *drvrcmd);
-static void mpi3mr_flush_io(struct mpi3mr_softc *sc);
 static int mpi3mr_issue_reset(struct mpi3mr_softc *sc, U16 reset_type,
 	U16 reset_reason);
 static void mpi3mr_dev_rmhs_send_tm(struct mpi3mr_softc *sc, U16 handle,
@@ -242,24 +241,33 @@ static void mpi3mr_check_rh_fault_ioc(struct mpi3mr_softc *sc, U16 reason_code)
 	return;
 }
 
-static void * mpi3mr_get_reply_virt_addr(struct mpi3mr_softc *sc,
+static void *mpi3mr_get_reply_virt_addr(struct mpi3mr_softc *sc,
     bus_addr_t phys_addr)
 {
 	if (!phys_addr)
-		return NULL;
+		return (NULL);
 	if ((phys_addr < sc->reply_buf_dma_min_address) ||
-	    (phys_addr > sc->reply_buf_dma_max_address))
-		return NULL;
+	    (phys_addr > (sc->reply_buf_dma_max_address - sc->reply_sz)) ||
+	    ((phys_addr - sc->reply_buf_phys) % sc->reply_sz))
+		return (NULL);
 
-	return sc->reply_buf + (phys_addr - sc->reply_buf_phys);
+	return (sc->reply_buf + (phys_addr - sc->reply_buf_phys));
 }
 
-static void * mpi3mr_get_sensebuf_virt_addr(struct mpi3mr_softc *sc,
+static void *mpi3mr_get_sensebuf_virt_addr(struct mpi3mr_softc *sc,
     bus_addr_t phys_addr)
 {
+	bus_addr_t sense_pool_end;
+
 	if (!phys_addr)
-		return NULL;
-	return sc->sense_buf + (phys_addr - sc->sense_buf_phys);
+		return (NULL);
+	sense_pool_end = sc->sense_buf_phys +
+	    ((bus_addr_t)sc->num_sense_bufs * MPI3MR_SENSEBUF_SZ);
+	if ((phys_addr < sc->sense_buf_phys) ||
+	    (phys_addr > (sense_pool_end - MPI3MR_SENSEBUF_SZ)) ||
+	    ((phys_addr - sc->sense_buf_phys) % MPI3MR_SENSEBUF_SZ))
+		return (NULL);
+	return (sc->sense_buf + (phys_addr - sc->sense_buf_phys));
 }
 
 static void mpi3mr_repost_reply_buf(struct mpi3mr_softc *sc,
@@ -332,8 +340,10 @@ int mpi3mr_submit_admin_cmd(struct mpi3mr_softc *sc, void *admin_req,
 	areq_ci = sc->admin_req_ci;
 	max_entries = sc->num_admin_reqs;
 	
-	if (sc->unrecoverable)
+	if (sc->unrecoverable) {
+		mtx_unlock_spin(&sc->admin_req_lock);
 		return -EFAULT;
+	}
 	
 	if ((areq_ci == (areq_pi + 1)) || ((!areq_ci) &&
 					   (areq_pi == (max_entries - 1)))) {
@@ -398,7 +408,8 @@ int mpi3mr_submit_io(struct mpi3mr_softc *sc,
 	U8 *req_entry;
 	U16 req_sz = sc->facts.op_req_sz;
 	struct mpi3mr_irq_context *irq_ctx;
-	
+	struct mpi3mr_op_reply_queue *op_reply_q = NULL;
+
 	mtx_lock_spin(&op_req_q->q_lock);
 
 	pi = op_req_q->pi;
@@ -413,6 +424,16 @@ int mpi3mr_submit_io(struct mpi3mr_softc *sc,
 			retval = -EBUSY;
 			goto out;
 		}
+	}
+
+	/* If Reply queue is nearing to get full, pushback IOs to SML*/
+	op_reply_q = sc->op_reply_q + (op_req_q->reply_qid - 1);
+	if ((sc->prevent_reply_qfull == true) &&
+	    (mpi3mr_atomic_read(&op_reply_q->pend_ios) >
+	     (op_reply_q->qfull_watermark))) {
+		mpi3mr_atomic_inc(&sc->reply_qfull_count);
+		retval = EAGAIN;
+		goto out;
 	}
 
 	req_entry = (U8 *)op_req_q->q_base + (pi * req_sz);
@@ -474,6 +495,31 @@ mpi3mr_memaddr_cb(void *arg, bus_dma_segment_t *segs, int nsegs, int error)
 	*addr = segs[0].ds_addr;
 }
 
+/*
+ * mpi3mr_teardown_op_queue - free an operational queue's DMA memory,
+ * DMA tag and lock. Shared by request and reply queue cleanup.
+ */
+static void
+mpi3mr_teardown_op_queue(bus_dma_tag_t *q_base_tag, void **q_base,
+    bus_dmamap_t q_base_dmamap, bus_addr_t *q_base_phys, struct mtx *q_lock,
+    U16 *qid)
+{
+	if (*q_base_phys != 0 && *q_base_tag != NULL) {
+		bus_dmamap_unload(*q_base_tag, q_base_dmamap);
+		*q_base_phys = 0;
+	}
+	if (*q_base != NULL)
+		bus_dmamem_free(*q_base_tag, *q_base, q_base_dmamap);
+	if (*q_base_tag != NULL) {
+		bus_dma_tag_destroy(*q_base_tag);
+		*q_base_tag = NULL;
+	}
+	if (mtx_initialized(q_lock))
+		mtx_destroy(q_lock);
+	*q_base = NULL;
+	*qid = 0;
+}
+
 static int mpi3mr_delete_op_reply_queue(struct mpi3mr_softc *sc, U16 qid)
 {
 	Mpi3DeleteReplyQueueRequest_t delq_req;
@@ -529,8 +575,6 @@ static int mpi3mr_delete_op_reply_queue(struct mpi3mr_softc *sc, U16 qid)
 		    sc->name);
 		mpi3mr_check_rh_fault_ioc(sc,
 		    MPI3MR_RESET_FROM_DELREPQ_TIMEOUT);
-		sc->unrecoverable = 1;
-
 		retval = -1;
 		goto out_unlock;
 	}
@@ -544,16 +588,11 @@ static int mpi3mr_delete_op_reply_queue(struct mpi3mr_softc *sc, U16 qid)
 		goto out_unlock;
 	}
 	sc->irq_ctx[qid - 1].op_reply_q = NULL;
-	
-	if (sc->op_reply_q[qid - 1].q_base_phys != 0)
-		bus_dmamap_unload(sc->op_reply_q[qid - 1].q_base_tag, sc->op_reply_q[qid - 1].q_base_dmamap);
-	if (sc->op_reply_q[qid - 1].q_base != NULL)
-		bus_dmamem_free(sc->op_reply_q[qid - 1].q_base_tag, sc->op_reply_q[qid - 1].q_base, sc->op_reply_q[qid - 1].q_base_dmamap);
-	if (sc->op_reply_q[qid - 1].q_base_tag != NULL)
-		bus_dma_tag_destroy(sc->op_reply_q[qid - 1].q_base_tag);
 
-	sc->op_reply_q[qid - 1].q_base = NULL;
-	sc->op_reply_q[qid - 1].qid = 0;
+	mpi3mr_teardown_op_queue(&sc->op_reply_q[qid - 1].q_base_tag,
+	    &sc->op_reply_q[qid - 1].q_base, sc->op_reply_q[qid - 1].q_base_dmamap,
+	    &sc->op_reply_q[qid - 1].q_base_phys, &sc->op_reply_q[qid - 1].q_lock,
+	    &sc->op_reply_q[qid - 1].qid);
 out_unlock:
 	sc->init_cmds.state = MPI3MR_CMD_NOTUSED;
 	mtx_unlock(&sc->init_cmds.completion.lock);
@@ -589,13 +628,19 @@ static int mpi3mr_create_op_reply_queue(struct mpi3mr_softc *sc, U16 qid)
 	}
 
 	op_reply_q->ci = 0;
-	if (pci_get_revid(sc->mpi3mr_dev) == SAS4116_CHIP_REV_A0)
-		op_reply_q->num_replies = MPI3MR_OP_REP_Q_QD_A0;
-	else
-		op_reply_q->num_replies = MPI3MR_OP_REP_Q_QD;
+
+	if (pci_get_devid(sc->mpi3mr_dev) == MPI3_MFGPAGE_DEVID_SAS4116) {
+		if (pci_get_revid(sc->mpi3mr_dev))
+			op_reply_q->num_replies = MPI3MR_OP_REP_Q_QD;
+		else
+			op_reply_q->num_replies = MPI3MR_OP_REP_Q_QD4K;
+	} else
+		op_reply_q->num_replies = MPI3MR_OP_REP_Q_QD2K;
 
 	op_reply_q->qsz = op_reply_q->num_replies * sc->op_reply_sz;
 	op_reply_q->ephase = 1;
+	op_reply_q->qfull_watermark =
+		op_reply_q->num_replies - (MPI3MR_THRESHOLD_REPLY_COUNT * 2);
        
         if (!op_reply_q->q_base) {
 		snprintf(q_lock_name, 32, "Reply Queue Lock[%d]", qid);
@@ -613,13 +658,15 @@ static int mpi3mr_create_op_reply_queue(struct mpi3mr_softc *sc, U16 qid)
 					NULL, NULL,		/* lockfunc, lockarg */
 					&op_reply_q->q_base_tag)) {
 			mpi3mr_dprint(sc, MPI3MR_ERROR, "Cannot allocate Operational reply DMA tag\n");
-			return (ENOMEM);
+			retval = ENOMEM;
+			goto out;
 		}
 
 		if (bus_dmamem_alloc(op_reply_q->q_base_tag, (void **)&op_reply_q->q_base,
 		    BUS_DMA_NOWAIT, &op_reply_q->q_base_dmamap)) {
 			mpi3mr_dprint(sc, MPI3MR_ERROR, "%s: Cannot allocate replies memory\n", __func__);
-			return (ENOMEM);
+			retval = ENOMEM;
+			goto out;
 		}
 		bzero(op_reply_q->q_base, op_reply_q->qsz);
 		bus_dmamap_load(op_reply_q->q_base_tag, op_reply_q->q_base_dmamap, op_reply_q->q_base, op_reply_q->qsz,
@@ -674,7 +721,6 @@ static int mpi3mr_create_op_reply_queue(struct mpi3mr_softc *sc, U16 qid)
 		    sc->name);
 		mpi3mr_check_rh_fault_ioc(sc,
 		    MPI3MR_RESET_FROM_CREATEREPQ_TIMEOUT);
-		sc->unrecoverable = 1;
 		retval = -1;
 		goto out_unlock;
 	}
@@ -696,14 +742,9 @@ out_unlock:
 	mtx_unlock(&sc->init_cmds.completion.lock);
 out:
 	if (retval) {
-		if (op_reply_q->q_base_phys != 0)
-			bus_dmamap_unload(op_reply_q->q_base_tag, op_reply_q->q_base_dmamap);
-		if (op_reply_q->q_base != NULL)
-			bus_dmamem_free(op_reply_q->q_base_tag, op_reply_q->q_base, op_reply_q->q_base_dmamap);
-		if (op_reply_q->q_base_tag != NULL)
-			bus_dma_tag_destroy(op_reply_q->q_base_tag);
-		op_reply_q->q_base = NULL;
-		op_reply_q->qid = 0;
+		mpi3mr_teardown_op_queue(&op_reply_q->q_base_tag, &op_reply_q->q_base,
+		    op_reply_q->q_base_dmamap, &op_reply_q->q_base_phys,
+		    &op_reply_q->q_lock, &op_reply_q->qid);
 	}
 	
 	return retval;
@@ -759,13 +800,15 @@ static int mpi3mr_create_op_req_queue(struct mpi3mr_softc *sc, U16 req_qid, U8 r
 					NULL, NULL,		/* lockfunc, lockarg */
 					&op_req_q->q_base_tag)) {
 			mpi3mr_dprint(sc, MPI3MR_ERROR, "Cannot allocate request DMA tag\n");
-			return (ENOMEM);
+			retval = ENOMEM;
+			goto out;
 		}
 
 		if (bus_dmamem_alloc(op_req_q->q_base_tag, (void **)&op_req_q->q_base,
 		    BUS_DMA_NOWAIT, &op_req_q->q_base_dmamap)) {
-			mpi3mr_dprint(sc, MPI3MR_ERROR, "%s: Cannot allocate replies memory\n", __func__);
-			return (ENOMEM);
+			mpi3mr_dprint(sc, MPI3MR_ERROR, "%s: Cannot allocate requests memory\n", __func__);
+			retval = ENOMEM;
+			goto out;
 		}
 
 		bzero(op_req_q->q_base, op_req_q->qsz);
@@ -823,7 +866,6 @@ static int mpi3mr_create_op_req_queue(struct mpi3mr_softc *sc, U16 req_qid, U8 r
 		    sc->name);
 		mpi3mr_check_rh_fault_ioc(sc,
 			MPI3MR_RESET_FROM_CREATEREQQ_TIMEOUT);
-		sc->unrecoverable = 1;
 		retval = -1;
 		goto out_unlock;
 	}
@@ -844,14 +886,9 @@ out_unlock:
 	mtx_unlock(&sc->init_cmds.completion.lock);
 out:
 	if (retval) {
-		if (op_req_q->q_base_phys != 0)
-			bus_dmamap_unload(op_req_q->q_base_tag, op_req_q->q_base_dmamap);
-		if (op_req_q->q_base != NULL)
-			bus_dmamem_free(op_req_q->q_base_tag, op_req_q->q_base, op_req_q->q_base_dmamap);
-		if (op_req_q->q_base_tag != NULL)
-			bus_dma_tag_destroy(op_req_q->q_base_tag);
-		op_req_q->q_base = NULL;
-		op_req_q->qid = 0;
+		mpi3mr_teardown_op_queue(&op_req_q->q_base_tag, &op_req_q->q_base,
+		    op_req_q->q_base_dmamap, &op_req_q->q_base_phys,
+		    &op_req_q->q_lock, &op_req_q->qid);
 	}
 	return retval;
 }
@@ -867,6 +904,10 @@ static int mpi3mr_create_op_queues(struct mpi3mr_softc *sc)
 {
 	int retval = 0;
 	U16 num_queues = 0, i = 0, qid;
+	U32 ioc_status;
+	enum mpi3mr_iocstate ioc_state;
+	struct mpi3mr_op_req_queue *op_req_q;
+	struct mpi3mr_op_reply_queue *op_reply_q;
 
 	num_queues = min(sc->facts.max_op_reply_q,
 	    sc->facts.max_op_req_q);
@@ -940,6 +981,15 @@ static int mpi3mr_create_op_queues(struct mpi3mr_softc *sc)
 		}
 	}
 
+	ioc_status = mpi3mr_regread(sc, MPI3_SYSIF_IOC_STATUS_OFFSET);
+	ioc_state = mpi3mr_get_iocstate(sc);
+	if ((ioc_status & MPI3_SYSIF_IOC_STATUS_RESET_HISTORY) ||
+	    ioc_state != MRIOC_STATE_READY) {
+		mpi3mr_print_fault_info(sc);
+		retval = -1;
+		goto out_failed;
+	}
+
 	mpi3mr_dprint(sc, MPI3MR_INFO, "Successfully created %d Operational Queue pairs\n",
 	    sc->num_queues);
 	mpi3mr_dprint(sc, MPI3MR_INFO, "Request Queue QD: %d Reply queue QD: %d\n",
@@ -947,6 +997,28 @@ static int mpi3mr_create_op_queues(struct mpi3mr_softc *sc)
 
 	return retval;
 out_failed:
+	/*
+	 * On a reset, sc->op_req_q/op_reply_q may already hold sc->num_queues
+	 * live entries from before this attempt; only the first 'i' of them
+	 * were (re)created here, but any beyond 'i' up to sc->num_queues are
+	 * still valid and must be torn down too before the arrays are freed.
+	 */
+	if (sc->num_queues > i)
+		i = sc->num_queues;
+	for (qid = 0; qid < i; qid++) {
+		op_req_q = &sc->op_req_q[qid];
+		op_reply_q = &sc->op_reply_q[qid];
+
+		sc->irq_ctx[qid].op_reply_q = NULL;
+
+		mpi3mr_teardown_op_queue(&op_req_q->q_base_tag, &op_req_q->q_base,
+		    op_req_q->q_base_dmamap, &op_req_q->q_base_phys,
+		    &op_req_q->q_lock, &op_req_q->qid);
+
+		mpi3mr_teardown_op_queue(&op_reply_q->q_base_tag, &op_reply_q->q_base,
+		    op_reply_q->q_base_dmamap, &op_reply_q->q_base_phys,
+		    &op_reply_q->q_lock, &op_reply_q->qid);
+	}
 	if (sc->op_req_q) {
 		free(sc->op_req_q, M_MPI3MR);
 		sc->op_req_q = NULL;
@@ -978,6 +1050,8 @@ static int mpi3mr_setup_admin_qpair(struct mpi3mr_softc *sc)
 	sc->num_admin_replies = sc->admin_reply_q_sz/ MPI3MR_AREP_FRAME_SZ;
 	sc->admin_reply_ci = 0;
 	sc->admin_reply_ephase = 1;
+	sc->admin_in_use = false;
+	sc->admin_pend = false;
 
 	if (!sc->admin_req) {
 		/*
@@ -1267,11 +1341,11 @@ static const struct {
 	char *name;
 } mrioc_states[] = {
 	{ MRIOC_STATE_READY, "ready" },
-	{ MRIOC_STATE_FAULT, "fault" },
 	{ MRIOC_STATE_RESET, "reset" },
+	{ MRIOC_STATE_FAULT, "fault" },
 	{ MRIOC_STATE_BECOMING_READY, "becoming ready" },
 	{ MRIOC_STATE_RESET_REQUESTED, "reset requested" },
-	{ MRIOC_STATE_COUNT, "Count" },
+	{ MRIOC_STATE_UNRECOVERABLE, "unrecoverable" },
 };
 
 static const char *mpi3mr_iocstate_name(enum mpi3mr_iocstate mrioc_state)
@@ -1279,7 +1353,7 @@ static const char *mpi3mr_iocstate_name(enum mpi3mr_iocstate mrioc_state)
 	int i;
 	char *name = NULL;
 
-	for (i = 0; i < MRIOC_STATE_COUNT; i++) {
+	for (i = 0; i < nitems(mrioc_states); i++) {
 		if (mrioc_states[i].value == mrioc_state){
 			name = mrioc_states[i].name;
 			break;
@@ -1541,7 +1615,6 @@ static int mpi3mr_issue_iocfacts(struct mpi3mr_softc *sc,
 		    sc->name);
 		mpi3mr_check_rh_fault_ioc(sc,
 		    MPI3MR_RESET_FROM_IOCFACTS_TIMEOUT);
-		sc->unrecoverable = 1;
 		retval = -1;
 		goto out_unlock;
 	}
@@ -1586,6 +1659,7 @@ static int mpi3mr_process_factsdata(struct mpi3mr_softc *sc,
 {
 	int retval = 0;
 	U32 ioc_config, req_sz, facts_flags;
+	U16 computed_max_host_ios;
         struct mpi3mr_compimg_ver *fwver;
 
 	if (le16toh(facts_data->IOCFactsDataLength) !=
@@ -1600,9 +1674,16 @@ static int mpi3mr_process_factsdata(struct mpi3mr_softc *sc,
         req_sz = 1 << ((ioc_config & MPI3_SYSIF_IOC_CONFIG_OPER_REQ_ENT_SZ) >>
                   MPI3_SYSIF_IOC_CONFIG_OPER_REQ_ENT_SZ_SHIFT);
 
-	if (facts_data->IOCRequestFrameSize != (req_sz/4)) {
-		 mpi3mr_dprint(sc, MPI3MR_INFO, "IOCFacts data reqFrameSize mismatch "
-		    " hw_size(%d) firmware_sz(%d) \n" , req_sz/4,
+	if (req_sz < MPI3MR_AREQ_FRAME_SZ) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR, "Invalid operational request entry "
+		    "size %d reported by controller, minimum supported is %d\n",
+		    req_sz, MPI3MR_AREQ_FRAME_SZ);
+		return (-EPERM);
+	}
+
+	if (facts_data->IOCRequestFrameSize != (req_sz / 4)) {
+		mpi3mr_dprint(sc, MPI3MR_INFO, "IOCFacts data reqFrameSize mismatch "
+		    " hw_size(%d) firmware_sz(%d)\n", req_sz / 4,
 		    facts_data->IOCRequestFrameSize);
 	}
 
@@ -1613,6 +1694,8 @@ static int mpi3mr_process_factsdata(struct mpi3mr_softc *sc,
 	sc->op_reply_sz = 1 << ((ioc_config &
                                   MPI3_SYSIF_IOC_CONFIG_OPER_RPY_ENT_SZ) >>
                                   MPI3_SYSIF_IOC_CONFIG_OPER_RPY_ENT_SZ_SHIFT);
+	sc->facts.max_req_limit = (facts_flags &
+	    MPI3_IOCFACTS_FLAGS_MAX_REQ_PER_REPLY_QUEUE_LIMIT);
 
 	sc->facts.ioc_num = facts_data->IOCNumber;
         sc->facts.who_init = facts_data->WhoInit;
@@ -1627,7 +1710,7 @@ static int mpi3mr_process_factsdata(struct mpi3mr_softc *sc,
         sc->facts.max_reqs = (facts_data->MaxOutstandingRequests);
         sc->facts.product_id = (facts_data->ProductID);
 	sc->facts.reply_sz = (facts_data->ReplyFrameSize) * 4;
-        sc->facts.exceptions = (facts_data->IOCExceptions);
+	sc->facts.exceptions = le16toh(facts_data->IOCExceptions);
         sc->facts.max_perids = (facts_data->MaxPersistentID);
         sc->facts.max_vds = (facts_data->MaxVDs);
         sc->facts.max_hpds = (facts_data->MaxHostPDs);
@@ -1710,8 +1793,16 @@ static int mpi3mr_process_factsdata(struct mpi3mr_softc *sc,
 	    sc->facts.io_throttle_data_length * 4,
 	    sc->facts.io_throttle_high, sc->facts.io_throttle_low);
 
-	sc->max_host_ios = sc->facts.max_reqs -
+	computed_max_host_ios = sc->facts.max_reqs -
 	    (MPI3MR_INTERNALCMDS_RESVD + 1);
+	if (sc->max_host_ios && computed_max_host_ios != sc->max_host_ios) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "%s: cannot change maximum outstanding requests from %u "
+		    "to %u across reset\n", __func__,
+		    sc->max_host_ios, computed_max_host_ios);
+		return (-1);
+	}
+	sc->max_host_ios = computed_max_host_ios;
 
 	/*
 	 * Set the DMA mask for the card.  dma_mask is the number of bits that
@@ -2003,12 +2094,12 @@ mpi3mr_print_fw_pkg_ver(struct mpi3mr_softc *sc)
 {
 	int retval = 0;
 	void *fw_pkg_ver = NULL;
-	bus_dma_tag_t fw_pkg_ver_tag;
-	bus_dmamap_t fw_pkg_ver_map;
-	bus_addr_t fw_pkg_ver_dma;
+	bus_dma_tag_t fw_pkg_ver_tag = NULL;
+	bus_dmamap_t fw_pkg_ver_map = NULL;
+	bus_addr_t fw_pkg_ver_dma = 0;
 	Mpi3CIUploadRequest_t ci_upload;
-	Mpi3ComponentImageHeader_t *ci_header;
-	U32 fw_pkg_ver_len = sizeof(*ci_header);
+	Mpi3CIManifestMpi_t *manifest;
+	U32 fw_pkg_ver_len = sizeof(*manifest);
 	U8 sgl_flags = MPI3MR_SGEFLAGS_SYSTEM_SIMPLE_END_OF_LIST;
 
 	if (bus_dma_tag_create(sc->mpi3mr_parent_dmat,  /* parent */
@@ -2029,6 +2120,8 @@ mpi3mr_print_fw_pkg_ver(struct mpi3mr_softc *sc)
 	if (bus_dmamem_alloc(fw_pkg_ver_tag, (void **)&fw_pkg_ver, BUS_DMA_NOWAIT, &fw_pkg_ver_map)) {
 		mpi3mr_dprint(sc, MPI3MR_ERROR, "Func: %s line: %d fw package version DMA mem alloc failed\n",
 			      __func__, __LINE__);
+		if (fw_pkg_ver_tag)
+			bus_dma_tag_destroy(fw_pkg_ver_tag);
 		return;
 	}
 
@@ -2057,9 +2150,13 @@ mpi3mr_print_fw_pkg_ver(struct mpi3mr_softc *sc)
 	sc->init_cmds.callback = NULL;
 	ci_upload.HostTag = htole16(MPI3MR_HOSTTAG_INITCMDS);
 	ci_upload.Function = MPI3_FUNCTION_CI_UPLOAD;
-	ci_upload.MsgFlags = MPI3_CI_UPLOAD_MSGFLAGS_LOCATION_PRIMARY;
-	ci_upload.ImageOffset = MPI3_IMAGE_HEADER_SIGNATURE0_OFFSET;
-	ci_upload.SegmentSize = MPI3_IMAGE_HEADER_SIZE;
+	if (sc->facts.exceptions & MPI3_IOCFACTS_EXCEPT_BOOTSTAT_SECONDARY)
+		ci_upload.MsgFlags = MPI3_CI_UPLOAD_MSGFLAGS_LOCATION_SECONDARY;
+	else
+		ci_upload.MsgFlags = MPI3_CI_UPLOAD_MSGFLAGS_LOCATION_PRIMARY;
+	ci_upload.Signature1 = htole32(MPI3_IMAGE_HEADER_SIGNATURE1_MANIFEST);
+	ci_upload.ImageOffset = htole32(MPI3_IMAGE_HEADER_SIZE);
+	ci_upload.SegmentSize = htole32(fw_pkg_ver_len);
 
 	mpi3mr_add_sg_single(&ci_upload.SGL, sgl_flags, fw_pkg_ver_len,
 	    fw_pkg_ver_dma);
@@ -2086,18 +2183,17 @@ mpi3mr_print_fw_pkg_ver(struct mpi3mr_softc *sc)
 		goto out_unlock;
 	}
 
-	ci_header = (Mpi3ComponentImageHeader_t *) fw_pkg_ver;
-	mpi3mr_dprint(sc, MPI3MR_XINFO,
-		      "Issue CI Header Upload:EnvVariableOffset(0x%x) \
-		      HeaderSize(0x%x) Signature1(0x%x)\n",
-		      ci_header->EnvironmentVariableOffset,
-		      ci_header->HeaderSize,
-		      ci_header->Signature1);
-	mpi3mr_dprint(sc, MPI3MR_INFO, "FW Package Version: %02d.%02d.%02d.%02d\n",
-		      ci_header->ComponentImageVersion.GenMajor,
-		      ci_header->ComponentImageVersion.GenMinor,
-		      ci_header->ComponentImageVersion.PhaseMajor,
-		      ci_header->ComponentImageVersion.PhaseMinor);
+	manifest = (Mpi3CIManifestMpi_t *) fw_pkg_ver;
+	if (manifest->ManifestType == MPI3_CI_MANIFEST_TYPE_MPI) {
+		mpi3mr_dprint(sc, MPI3MR_INFO,
+		    "firmware package version(%d.%d.%d.%d.%05d-%05d)\n",
+		    manifest->PackageVersion.GenMajor,
+		    manifest->PackageVersion.GenMinor,
+		    manifest->PackageVersion.PhaseMajor,
+		    manifest->PackageVersion.PhaseMinor,
+		    le16toh(manifest->PackageVersion.CustomerID),
+		    le16toh(manifest->PackageVersion.BuildNum));
+	}
 out_unlock:
 	sc->init_cmds.state = MPI3MR_CMD_NOTUSED;
 	mtx_unlock(&sc->init_cmds.completion.lock);
@@ -2211,7 +2307,9 @@ static int mpi3mr_issue_iocinit(struct mpi3mr_softc *sc)
 	time_in_msec = (now.tv_sec * 1000 + now.tv_usec/1000);
 	iocinit_req.TimeStamp = htole64(time_in_msec);
 
-	iocinit_req.MsgFlags |= MPI3_IOCINIT_MSGFLAGS_WRITESAMEDIVERT_SUPPORTED;
+	iocinit_req.MsgFlags |=
+	    (MPI3_IOCINIT_MSGFLAGS_WRITESAMEDIVERT_SUPPORTED |
+	    MPI3_IOCINIT_MSGFLAGS_SCSIIOSTATUSREPLY_SUPPORTED);
 
 	init_completion(&sc->init_cmds.completion);
 	retval = mpi3mr_submit_admin_cmd(sc, &iocinit_req,
@@ -2230,7 +2328,6 @@ static int mpi3mr_issue_iocinit(struct mpi3mr_softc *sc)
 		    sc->name);
 		mpi3mr_check_rh_fault_ioc(sc,
 		    MPI3MR_RESET_FROM_IOCINIT_TIMEOUT);
-		sc->unrecoverable = 1;
 		retval = -1;
 		goto out_unlock;
 	}
@@ -2528,7 +2625,6 @@ out:
 
 static int mpi3mr_alloc_chain_bufs(struct mpi3mr_softc *sc)
 {
-	int retval = 0;
 	U32 sz, i;
 	U16 num_chains;
 
@@ -2542,8 +2638,7 @@ static int mpi3mr_alloc_chain_bufs(struct mpi3mr_softc *sc)
 	if (!sc->chain_sgl_list) {
 		printf(IOCNAME "Cannot allocate memory for chain SGL list\n",
 		    sc->name);
-		retval = -1;
-		goto out_failed;
+		return (-1);
 	}
 
 	if (sc->max_sgl_entries > sc->facts.max_data_length / PAGE_SIZE)
@@ -2585,21 +2680,9 @@ static int mpi3mr_alloc_chain_bufs(struct mpi3mr_softc *sc)
 	sc->chain_bitmap = malloc(sc->chain_bitmap_sz, M_MPI3MR, M_NOWAIT | M_ZERO);
 	if (!sc->chain_bitmap) {
 		mpi3mr_dprint(sc, MPI3MR_INFO, "Cannot alloc memory for chain bitmap\n");
-		retval = -1;
-		goto out_failed;
+		return (-1);
 	}
-	return retval;
-
-out_failed:
-	for (i = 0; i < num_chains; i++) {
-		if (sc->chain_sgl_list[i].buf_phys != 0)
-			bus_dmamap_unload(sc->chain_sgl_list_tag, sc->chain_sgl_list[i].buf_dmamap);
-		if (sc->chain_sgl_list[i].buf != NULL)
-			bus_dmamem_free(sc->chain_sgl_list_tag, sc->chain_sgl_list[i].buf, sc->chain_sgl_list[i].buf_dmamap);
-	}
-	if (sc->chain_sgl_list_tag != NULL)
-		bus_dma_tag_destroy(sc->chain_sgl_list_tag);
-	return retval;
+	return (0);
 }
 
 static int mpi3mr_pel_alloc(struct mpi3mr_softc *sc)
@@ -2707,6 +2790,13 @@ mpi3mr_validate_fw_update(struct mpi3mr_softc *sc)
 		    "Cannot reduce number of operational request queues from %d to %d\n",
 		    sc->num_queues, sc->facts.max_op_req_q);
 		return -EPERM;
+	}
+
+	if (sc->facts.op_req_sz != sc->op_req_sz) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "Cannot change operational request entry size from %d to %d\n",
+		    sc->op_req_sz, sc->facts.op_req_sz);
+		return (-EPERM);
 	}
 
 	dev_handle_bitmap_sz = MPI3MR_DIV_ROUND_UP(sc->facts.max_devhandle, 8);
@@ -2833,6 +2923,8 @@ retry_init:
 		goto err_retry;
         }
 
+	mpi3mr_clear_reset_history(sc);
+
 	retval = mpi3mr_setup_admin_qpair(sc);
 	if (retval) {
 		mpi3mr_dprint(sc, MPI3MR_ERROR, "Failed to setup Admin queues, error 0x%x\n",
@@ -2894,6 +2986,7 @@ retry_init:
 		sc->cfg_cmds.host_tag = MPI3MR_HOSTTAG_CFGCMDS;
 
 		mtx_init(&sc->ioctl_cmds.completion.lock, "IOCTL commands lock", NULL, MTX_DEF);
+		sx_init(&sc->ioctl_sx, "mpi3mr_ioctl_sx");
 		sc->ioctl_cmds.reply = NULL;
 		sc->ioctl_cmds.state = MPI3MR_CMD_NOTUSED;
 		sc->ioctl_cmds.dev_handle = MPI3MR_INVALID_DEV_HANDLE;
@@ -2946,15 +3039,24 @@ retry_init:
 	sc->num_io_throttle_group = sc->facts.max_io_throttle_group;
 	mpi3mr_atomic_set(&sc->pend_large_data_sz, 0);
 
+	if (sc->facts.max_req_limit)
+		sc->prevent_reply_qfull = true;
+
 	if (init_type == MPI3MR_INIT_TYPE_RESET) {
 		retval = mpi3mr_validate_fw_update(sc);
 		if (retval) {
-			if (retval == ENOMEM)
-				goto err;
-			goto err_retry;
+			/*
+			 * Every failure here (a firmware-reported value that is
+			 * incompatible with what was set up at initial attach, or
+			 * -ENOMEM from the bitmap realloc) is not transient -
+			 * retrying the same reset will not change what firmware
+			 * reports, so don't burn retries on it.
+			 */
+			goto err;
 		}
 	} else {
 		sc->reply_sz = sc->facts.reply_sz;
+		sc->op_req_sz = sc->facts.op_req_sz;
 	}
 
 	mpi3mr_display_ioc_info(sc);
@@ -3155,7 +3257,7 @@ static int mpi3mr_timestamp_sync(struct mpi3mr_softc *sc)
 	sc->init_cmds.state = MPI3MR_CMD_PENDING;
 	sc->init_cmds.is_waiting = 1;
 	sc->init_cmds.callback = NULL;
-	iou_ctrl.HostTag = htole64(MPI3MR_HOSTTAG_INITCMDS);
+	iou_ctrl.HostTag = htole16(MPI3MR_HOSTTAG_INITCMDS);
 	iou_ctrl.Function = MPI3_FUNCTION_IO_UNIT_CONTROL;
 	iou_ctrl.Operation = MPI3_CTRL_OP_UPDATE_TIMESTAMP;
 	getmicrotime(&current_time);
@@ -3202,7 +3304,7 @@ void
 mpi3mr_timestamp_thread(void *arg)
 {
 	struct mpi3mr_softc *sc = (struct mpi3mr_softc *)arg;
-	U64 elapsed_time = 0;
+	U64 elapsed_time = 0, elaps = 0;
 
 	sc->timestamp_thread_active = 1;
 	mtx_lock(&sc->reset_mutex);
@@ -3226,9 +3328,19 @@ mpi3mr_timestamp_thread(void *arg)
 			pause("mpi3mr_timestamp_thread", hz / 5);
 		}
 
-		if (elapsed_time++ >= sc->ts_update_interval * 60) {
-			mpi3mr_timestamp_sync(sc);
-			elapsed_time = 0;
+		if (!(sc->facts.ioc_capabilities &
+		      MPI3_IOCFACTS_CAPABILITY_NON_SUPERVISOR_IOC)) {
+			if (!sc->early_ts_sync_done) {
+				if (elaps++ >= MPI3MR_EARLY_TSUPDATE_SECONDS) {
+					elapsed_time = 0;
+					mpi3mr_timestamp_sync(sc);
+					sc->early_ts_sync_done = 1;
+				}
+			} else if (elapsed_time++ >=
+			    sc->ts_update_interval * 60) {
+				elapsed_time = 0;
+				mpi3mr_timestamp_sync(sc);
+			}
 		}
 
 		/*
@@ -3274,14 +3386,30 @@ mpi3mr_watchdog_thread(void *arg)
 		if ((sc->prepare_for_reset) &&
 		    ((sc->prepare_for_reset_timeout_counter++) >=
 		     MPI3MR_PREPARE_FOR_RESET_TIMEOUT)) {
+			sc->diagsave_timeout = 0;
 			mpi3mr_soft_reset_handler(sc,
 			    MPI3MR_RESET_FROM_CIACTVRST_TIMER, 1);
 			goto sleep;
 		}
-	
+
+		if (sc->admin_pend) {
+			sc->admin_pend = false;
+			device_printf(sc->mpi3mr_dev,
+				      "Pending admin replies detected, "
+				      "flushing admin reply queue\n");
+			(void)mpi3mr_complete_admin_cmd(sc);
+		}
+
+		if (sc->invalid_io_comp) {
+			mpi3mr_soft_reset_handler(sc,
+			    MPI3MR_RESET_FROM_INVALID_COMPLETION, 1);
+			goto sleep;
+		}
+
 		ioc_status = mpi3mr_regread(sc, MPI3_SYSIF_IOC_STATUS_OFFSET);
-		
+
 		if (ioc_status & MPI3_SYSIF_IOC_STATUS_RESET_HISTORY) {
+			sc->diagsave_timeout = 0;
 			mpi3mr_soft_reset_handler(sc, MPI3MR_RESET_FROM_FIRMWARE, 0);
 			goto sleep;
 		}
@@ -3310,20 +3438,20 @@ mpi3mr_watchdog_thread(void *arg)
 				    "Controller requires system power cycle or complete reset is needed,"
 				    "fault code: 0x%x. marking controller as unrecoverable\n", fault);
 				sc->unrecoverable = 1;
-				break;
+				goto sleep;
 			}
 
 			if (fault == MPI3_SYSIF_FAULT_CODE_INSUFFICIENT_PCI_SLOT_POWER) {
 				mpi3mr_dprint(sc, MPI3MR_INFO,
 					      "controller faulted due to insufficient power, marking controller as unrecoverable\n");
 				sc->unrecoverable = 1;
-				break;
+				goto sleep;
 			}
 
 			if ((fault == MPI3_SYSIF_FAULT_CODE_DIAG_FAULT_RESET)
 			    || (fault == MPI3_SYSIF_FAULT_CODE_SOFT_RESET_IN_PROGRESS)
 			    || (sc->reset_in_progress))
-				break;
+				goto sleep;
 			if (fault == MPI3_SYSIF_FAULT_CODE_CI_ACTIVATION_RESET)
 				mpi3mr_soft_reset_handler(sc,
 				    MPI3MR_RESET_FROM_CIACTIV_FAULT, 0);
@@ -3649,6 +3777,7 @@ int mpi3mr_create_device(struct mpi3mr_softc *sc,
 	TAILQ_FOREACH(target, &sc->cam_sc->tgt_list, tgt_next) {
 		if (target->per_id == per_id) {
 			target->state = MPI3MR_DEV_CREATED;
+			target->pending_remove = false;
 			break;
 		}
 	}
@@ -4017,6 +4146,40 @@ out_failed:
 	mpi3mr_clear_bit(cmd_idx, sc->evtack_cmds_bitmap);
 }
 
+/**
+ * mpi3mr_flush_delayed_cmd_lists - Flush pending delayed commands
+ * @sc: Adapter instance reference
+ *
+ * Free any pending delayed device-removal handshake and event
+ * acknowledgment nodes that may not be completed during reset or unload.
+ *
+ * Return: Nothing
+ */
+static void mpi3mr_flush_delayed_cmd_lists(struct mpi3mr_softc *sc)
+{
+	struct delayed_dev_rmhs_node *delayed_dev_rmhs;
+	struct delayed_evtack_node *delayed_evtack;
+
+	while (!TAILQ_EMPTY(&sc->delayed_rmhs_list)) {
+		delayed_dev_rmhs = TAILQ_FIRST(&sc->delayed_rmhs_list);
+		TAILQ_REMOVE(&sc->delayed_rmhs_list, delayed_dev_rmhs, list);
+		mpi3mr_dprint(sc, MPI3MR_XINFO,
+		    "%s: flushing delayed dev_rmhs handle(0x%04x)\n",
+		    __func__, delayed_dev_rmhs->handle);
+		free(delayed_dev_rmhs, M_MPI3MR);
+	}
+
+	while (!TAILQ_EMPTY(&sc->delayed_evtack_cmds_list)) {
+		delayed_evtack = TAILQ_FIRST(&sc->delayed_evtack_cmds_list);
+		TAILQ_REMOVE(&sc->delayed_evtack_cmds_list, delayed_evtack,
+		    list);
+		mpi3mr_dprint(sc, MPI3MR_XINFO,
+		    "%s: flushing delayed evt_ack event(0x%02x)\n",
+		    __func__, delayed_evtack->event);
+		free(delayed_evtack, M_MPI3MR);
+	}
+}
+
 /*
  * mpi3mr_pcietopochg_evt_th - PCIETopologyChange evt tophalf
  * @sc: Adapter instance reference
@@ -4029,7 +4192,7 @@ out_failed:
  *
  * Return: Nothing
  */
-static void mpi3mr_pcietopochg_evt_th(struct mpi3mr_softc *sc,
+static bool mpi3mr_pcietopochg_evt_th(struct mpi3mr_softc *sc,
 	Mpi3EventNotificationReply_t *event_reply)
 {
 	Mpi3EventDataPcieTopologyChangeList_t *topo_evt =
@@ -4038,6 +4201,23 @@ static void mpi3mr_pcietopochg_evt_th(struct mpi3mr_softc *sc,
 	U16 handle;
 	U8 reason_code;
 	struct mpi3mr_target *tgtdev = NULL;
+	U16 max_entries;
+
+	if (((U32)event_reply->EventDataLength * 4) <
+	    offsetof(Mpi3EventDataPcieTopologyChangeList_t, PortEntry)) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "PCIe topology event: event_data_length too small\n");
+		return (false);
+	}
+	max_entries = (((U32)event_reply->EventDataLength * 4) -
+	    offsetof(Mpi3EventDataPcieTopologyChangeList_t, PortEntry)) /
+	    sizeof(topo_evt->PortEntry[0]);
+	if (topo_evt->NumEntries > max_entries) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "PCIe topology event: num_entries(%d) exceeds max(%d)\n",
+		    topo_evt->NumEntries, max_entries);
+		return (false);
+	}
 
 	for (i = 0; i < topo_evt->NumEntries; i++) {
 		handle = le16toh(topo_evt->PortEntry[i].AttachedDevHandle);
@@ -4074,6 +4254,7 @@ static void mpi3mr_pcietopochg_evt_th(struct mpi3mr_softc *sc,
 			break;
 		}
 	}
+	return (true);
 }
 
 /**
@@ -4088,7 +4269,7 @@ static void mpi3mr_pcietopochg_evt_th(struct mpi3mr_softc *sc,
  *
  * Return: Nothing
  */
-static void mpi3mr_sastopochg_evt_th(struct mpi3mr_softc *sc,
+static bool mpi3mr_sastopochg_evt_th(struct mpi3mr_softc *sc,
 	Mpi3EventNotificationReply_t *event_reply)
 {
 	Mpi3EventDataSasTopologyChangeList_t *topo_evt =
@@ -4097,6 +4278,23 @@ static void mpi3mr_sastopochg_evt_th(struct mpi3mr_softc *sc,
 	U16 handle;
 	U8 reason_code;
 	struct mpi3mr_target *tgtdev = NULL;
+	U16 max_entries;
+
+	if (((U32)event_reply->EventDataLength * 4) <
+	    offsetof(Mpi3EventDataSasTopologyChangeList_t, PhyEntry)) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "SAS topology event: event_data_length too small\n");
+		return (false);
+	}
+	max_entries = (((U32)event_reply->EventDataLength * 4) -
+	    offsetof(Mpi3EventDataSasTopologyChangeList_t, PhyEntry)) /
+	    sizeof(topo_evt->PhyEntry[0]);
+	if (topo_evt->NumEntries > max_entries) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "SAS topology event: num_entries(%d) exceeds max(%d)\n",
+		    topo_evt->NumEntries, max_entries);
+		return (false);
+	}
 
 	for (i = 0; i < topo_evt->NumEntries; i++) {
 		handle = le16toh(topo_evt->PhyEntry[i].AttachedDevHandle);
@@ -4133,7 +4331,7 @@ static void mpi3mr_sastopochg_evt_th(struct mpi3mr_softc *sc,
 			break;
 		}
 	}
-
+	return (true);
 }
 /**
  * mpi3mr_devstatuschg_evt_th - DeviceStatusChange evt tophalf
@@ -4147,7 +4345,7 @@ static void mpi3mr_sastopochg_evt_th(struct mpi3mr_softc *sc,
  *
  * Return: Nothing
  */
-static void mpi3mr_devstatuschg_evt_th(struct mpi3mr_softc *sc,
+static bool mpi3mr_devstatuschg_evt_th(struct mpi3mr_softc *sc,
 	Mpi3EventNotificationReply_t *event_reply)
 {
 	U16 dev_handle = 0;
@@ -4155,6 +4353,13 @@ static void mpi3mr_devstatuschg_evt_th(struct mpi3mr_softc *sc,
 	struct mpi3mr_target *tgtdev = NULL;
 	Mpi3EventDataDeviceStatusChange_t *evtdata =
 	    (Mpi3EventDataDeviceStatusChange_t *) event_reply->EventData;
+
+	if (((U32)event_reply->EventDataLength * 4) <
+	    sizeof(Mpi3EventDataDeviceStatusChange_t)) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "Device status change event: event_data_length too small\n");
+		return (false);
+	}
 
 	dev_handle = le16toh(evtdata->DevHandle);
 
@@ -4187,7 +4392,7 @@ static void mpi3mr_devstatuschg_evt_th(struct mpi3mr_softc *sc,
 	if (!tgtdev) {
 		mpi3mr_dprint(sc, MPI3MR_ERROR, "%s :target with dev_handle:0x%x not found\n",
 		    __func__, dev_handle);
-		return;
+		return (false);
 	}
 
 	if (block)
@@ -4216,6 +4421,7 @@ static void mpi3mr_devstatuschg_evt_th(struct mpi3mr_softc *sc,
 	if (hide)
 		mpi3mr_dev_rmhs_send_tm(sc, dev_handle, NULL,
 					MPI3_CTRL_OP_HIDDEN_ACK);
+	return (true);
 }
 
 /**
@@ -4232,6 +4438,13 @@ static void mpi3mr_preparereset_evt_th(struct mpi3mr_softc *sc,
 {
 	Mpi3EventDataPrepareForReset_t *evtdata =
 	    (Mpi3EventDataPrepareForReset_t *)event_reply->EventData;
+
+	if (((U32)event_reply->EventDataLength * 4) <
+	    sizeof(Mpi3EventDataPrepareForReset_t)) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "Prepare for reset event: event_data_length too small\n");
+		return;
+	}
 
 	if (evtdata->ReasonCode == MPI3_EVENT_PREPARE_RESET_RC_START) {
 		mpi3mr_dprint(sc, MPI3MR_EVENT, "%s :Recieved PrepForReset Event with RC=START\n",
@@ -4266,7 +4479,16 @@ static void mpi3mr_energypackchg_evt_th(struct mpi3mr_softc *sc,
 {
 	Mpi3EventDataEnergyPackChange_t *evtdata =
 	    (Mpi3EventDataEnergyPackChange_t *)event_reply->EventData;
-	U16 shutdown_timeout = le16toh(evtdata->ShutdownTimeout);
+	U16 shutdown_timeout;
+
+	if (((U32)event_reply->EventDataLength * 4) <
+	    sizeof(Mpi3EventDataEnergyPackChange_t)) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "Energy pack change event: event_data_length too small\n");
+		return;
+	}
+
+	shutdown_timeout = le16toh(evtdata->ShutdownTimeout);
 
 	if (shutdown_timeout <= 0) {
 		mpi3mr_dprint(sc, MPI3MR_ERROR,
@@ -4295,6 +4517,13 @@ static void mpi3mr_cablemgmt_evt_th(struct mpi3mr_softc *sc,
 {
 	Mpi3EventDataCableManagement_t *evtdata =
 	    (Mpi3EventDataCableManagement_t *)event_reply->EventData;
+
+	if (((U32)event_reply->EventDataLength * 4) <
+	    sizeof(Mpi3EventDataCableManagement_t)) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "Cable management event: event_data_length too small\n");
+		return;
+	}
 
 	switch (evtdata->Status) {
 	case MPI3_EVENT_CABLE_MGMT_STATUS_INSUFFICIENT_POWER:
@@ -4334,9 +4563,6 @@ static void mpi3mr_process_events(struct mpi3mr_softc *sc,
 	struct mpi3mr_fw_event_work *fw_event;
 	U16 sz;
 
-	if (sc->mpi3mr_flags & MPI3MR_FLAGS_SHUTDOWN)
-		goto out;
-
 	if ((event_reply->MsgFlags & MPI3_EVENT_NOTIFY_MSGFLAGS_ACK_MASK)
 	    == MPI3_EVENT_NOTIFY_MSGFLAGS_ACK_REQUIRED)
 		ack_req = 1;
@@ -4359,20 +4585,17 @@ static void mpi3mr_process_events(struct mpi3mr_softc *sc,
 	
 	case MPI3_EVENT_DEVICE_STATUS_CHANGE:
 	{
-		process_evt_bh = 1;
-		mpi3mr_devstatuschg_evt_th(sc, event_reply);
+		process_evt_bh = mpi3mr_devstatuschg_evt_th(sc, event_reply);
 		break;
 	}
 	case MPI3_EVENT_SAS_TOPOLOGY_CHANGE_LIST:
 	{
-		process_evt_bh = 1;
-		mpi3mr_sastopochg_evt_th(sc, event_reply);
+		process_evt_bh = mpi3mr_sastopochg_evt_th(sc, event_reply);
 		break;
 	}
 	case MPI3_EVENT_PCIE_TOPOLOGY_CHANGE_LIST:
 	{
-		process_evt_bh = 1;
-		mpi3mr_pcietopochg_evt_th(sc, event_reply);
+		process_evt_bh = mpi3mr_pcietopochg_evt_th(sc, event_reply);
 		break;
 	}
 	case MPI3_EVENT_PREPARE_FOR_RESET:
@@ -4383,13 +4606,24 @@ static void mpi3mr_process_events(struct mpi3mr_softc *sc,
 	}
 	case MPI3_EVENT_DEVICE_INFO_CHANGED:
 	{
+		if (((U32)event_reply->EventDataLength * 4) <
+		    sizeof(Mpi3DevicePage0_t)) {
+			mpi3mr_dprint(sc, MPI3MR_ERROR,
+			    "Device info change event: event_data_length too small\n");
+			break;
+		}
 		process_evt_bh = 1;
 		break;
 	}
 	case MPI3_EVENT_LOG_DATA:
 	{
+		U16 log_evt_sz = (U16)event_reply->EventDataLength * 4;
+		U16 max_log_data = sc->reply_sz -
+		    offsetof(Mpi3EventNotificationReply_t, EventData);
+		if (log_evt_sz > max_log_data)
+			log_evt_sz = max_log_data;
 		mpi3mr_app_save_logdata(sc, (char*)event_reply->EventData,
-					le16toh(event_reply->EventDataLength) * 4);
+					log_evt_sz);
 		break;
 	}
 	case MPI3_EVENT_ENERGY_PACK_CHANGE:
@@ -4424,7 +4658,13 @@ static void mpi3mr_process_events(struct mpi3mr_softc *sc,
 			return;
 		}
 
-		sz = le16toh(event_reply->EventDataLength) * 4;
+		sz = (U32)event_reply->EventDataLength * 4;
+		{
+			U32 max_evt_data = sc->reply_sz -
+			    offsetof(Mpi3EventNotificationReply_t, EventData);
+			if (sz > max_evt_data)
+				sz = max_evt_data;
+		}
 		fw_event->event_data = malloc(sz, M_MPI3MR, M_ZERO|M_NOWAIT);
 
 		if (!fw_event->event_data) {
@@ -4460,7 +4700,6 @@ static void mpi3mr_process_events(struct mpi3mr_softc *sc,
 		mtx_unlock(&sc->fwevt_lock);
 
 	}
-out:
 	return;
 }
 
@@ -4498,9 +4737,8 @@ static void mpi3mr_process_admin_reply_desc(struct mpi3mr_softc *sc,
 		status_desc = (Mpi3StatusReplyDescriptor_t *)reply_desc;
 		host_tag = status_desc->HostTag;
 		ioc_status = status_desc->IOCStatus;
-		if (ioc_status & MPI3_IOCSTATUS_STATUS_MASK)
+		if (ioc_status & MPI3_IOCSTATUS_LOG_INFO_AVAILABLE)
 			ioc_loginfo = status_desc->IOCLogInfo;
-		ioc_status &= MPI3_IOCSTATUS_STATUS_MASK;
 		break;
 	case MPI3_REPLY_DESCRIPT_FLAGS_TYPE_ADDRESS_REPLY:
 		addr_desc = (Mpi3AddressReplyDescriptor_t *)reply_desc;
@@ -4510,9 +4748,8 @@ static void mpi3mr_process_admin_reply_desc(struct mpi3mr_softc *sc,
 			goto out;
 		host_tag = def_reply->HostTag;
 		ioc_status = def_reply->IOCStatus;
-		if (ioc_status & MPI3_IOCSTATUS_STATUS_MASK)
+		if (ioc_status & MPI3_IOCSTATUS_LOG_INFO_AVAILABLE)
 			ioc_loginfo = def_reply->IOCLogInfo;
-		ioc_status &= MPI3_IOCSTATUS_STATUS_MASK;
 		if (def_reply->Function == MPI3_FUNCTION_SCSI_IO) {
 			scsi_reply = (Mpi3SCSIIOReply_t *)def_reply;
 			sense_buf = mpi3mr_get_sensebuf_virt_addr(sc,
@@ -4570,7 +4807,11 @@ static void mpi3mr_process_admin_reply_desc(struct mpi3mr_softc *sc,
 		if (cmdptr->state & MPI3MR_CMD_PENDING) {
 			cmdptr->state |= MPI3MR_CMD_COMPLETE;
 			cmdptr->ioc_loginfo = ioc_loginfo;
-			cmdptr->ioc_status = ioc_status;
+			if (host_tag == MPI3MR_HOSTTAG_IOCTLCMDS)
+				cmdptr->ioc_status = ioc_status;
+			else
+				cmdptr->ioc_status = (ioc_status &
+				    MPI3_IOCSTATUS_STATUS_MASK);
 			cmdptr->state &= ~MPI3MR_CMD_PENDING;
 			if (def_reply) {
 				cmdptr->state |= MPI3MR_CMD_REPLYVALID;
@@ -4583,8 +4824,8 @@ static void mpi3mr_process_admin_reply_desc(struct mpi3mr_softc *sc,
 				    MPI3MR_SENSEBUF_SZ);
 			}
 			if (cmdptr->is_waiting) {
-				complete(&cmdptr->completion);
 				cmdptr->is_waiting = 0;
+				complete(&cmdptr->completion);
 			} else if (cmdptr->callback)
 				cmdptr->callback(sc, cmdptr);
 		}
@@ -4614,8 +4855,10 @@ static int mpi3mr_complete_admin_cmd(struct mpi3mr_softc *sc)
 	mtx_lock_spin(&sc->admin_reply_lock);
 	if (sc->admin_in_use == false) {
 		sc->admin_in_use = true;
+		sc->admin_pend = false;
 		mtx_unlock_spin(&sc->admin_reply_lock);
 	} else {
+		sc->admin_pend = true;
 		mtx_unlock_spin(&sc->admin_reply_lock);
 		return 0;
 	}
@@ -4632,7 +4875,8 @@ static int mpi3mr_complete_admin_cmd(struct mpi3mr_softc *sc)
 	}
 
 	do {
-		sc->admin_req_ci = reply_desc->RequestQueueCI;
+		if (reply_desc->RequestQueueCI < sc->num_admin_reqs)
+			sc->admin_req_ci = reply_desc->RequestQueueCI;
 		mpi3mr_process_admin_reply_desc(sc, reply_desc, &reply_dma);
 		if (reply_dma)
 			mpi3mr_repost_reply_buf(sc, reply_dma);
@@ -4716,7 +4960,8 @@ void mpi3mr_process_op_reply_desc(struct mpi3mr_softc *sc,
 		status_desc = (Mpi3StatusReplyDescriptor_t *)reply_desc;
 		host_tag = status_desc->HostTag;
 		ioc_status = status_desc->IOCStatus;
-		if (ioc_status & MPI3_IOCSTATUS_STATUS_MASK)
+		if (ioc_status &
+		    MPI3_IOCSTATUS_LOG_INFO_AVAILABLE)
 			ioc_loginfo = status_desc->IOCLogInfo;
 		ioc_status &= MPI3_IOCSTATUS_STATUS_MASK;
 		break;
@@ -4742,7 +4987,8 @@ void mpi3mr_process_op_reply_desc(struct mpi3mr_softc *sc,
 		resp_data = scsi_reply->ResponseData;
 		sense_buf = mpi3mr_get_sensebuf_virt_addr(sc,
 		    scsi_reply->SenseDataBufferAddress);
-		if (ioc_status & MPI3_IOCSTATUS_STATUS_MASK)
+		if (ioc_status &
+		    MPI3_IOCSTATUS_LOG_INFO_AVAILABLE)
 			ioc_loginfo = scsi_reply->IOCLogInfo;
 		ioc_status &= MPI3_IOCSTATUS_STATUS_MASK;
 		if (sense_state == MPI3_SCSI_STATE_SENSE_BUFF_Q_EMPTY)
@@ -4756,11 +5002,27 @@ void mpi3mr_process_op_reply_desc(struct mpi3mr_softc *sc,
 	default:
 		break;
 	}
-	
-	cm = sc->cmd_list[host_tag];
 
-	if (cm->state == MPI3MR_CMD_STATE_FREE)
+	if (host_tag >= sc->max_host_ios ||
+	    sc->cmd_list[host_tag] == NULL ||
+	    sc->cmd_list[host_tag]->state == MPI3MR_CMD_STATE_FREE ||
+	    sc->cmd_list[host_tag]->ccb == NULL) {
+
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+			      "Invalid IO completion: no matching command for host_tag %u\n",
+			      host_tag);
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "reply_desc_type=%u tag=%u "
+		    "ioc_status=0x%04x loginfo=0x%08x scsi_state=0x%02x "
+		    "scsi_status=0x%02x xfer_count=%u resp_data=0x%08x\n",
+		    reply_desc_type, host_tag, ioc_status, ioc_loginfo,
+		    scsi_state, scsi_status, xfer_count, resp_data);
+
+		sc->invalid_io_comp = true;
 		goto out;
+	}
+
+	cm = sc->cmd_list[host_tag];
 
 	cam_sc = sc->cam_sc;
 	ccb = cm->ccb;
@@ -4829,7 +5091,7 @@ void mpi3mr_process_op_reply_desc(struct mpi3mr_softc *sc,
 				}
 			}
 			
-			} else if (target->io_divert) {
+			} else if (target && target->io_divert) {
 			ioc_pend_data_len = mpi3mr_atomic_read(&sc->pend_large_data_sz);
 			if (!tg) {
 				if (ratelimit % 1000) {
@@ -4917,8 +5179,9 @@ void mpi3mr_process_op_reply_desc(struct mpi3mr_softc *sc,
 		 * tell CAM that the volume is not there.  We want volumes to
 		 * be enumerated until they are deleted/removed, not just
 		 * failed.
+		 * Use looked-up target with null check; cm->targ may be freed.
 		 */
-		if (cm->targ->devinfo == 0)
+		if (target != NULL && target->devinfo == 0)
 			mpi3mr_set_ccbstatus(ccb, CAM_REQ_CMP);
 		else
 			mpi3mr_set_ccbstatus(ccb, CAM_DEV_NOT_THERE);
@@ -5031,7 +5294,26 @@ out_success:
 		xpt_freeze_devq(ccb->ccb_h.path, /*count*/ 1);
 	}
 
-	mpi3mr_atomic_dec(&cm->targ->outstanding);
+	/* Use looked-up target; only decrement if still in list (cm->targ may be freed). */
+	if (target != NULL) {
+		if (mpi3mr_atomic_read(&target->outstanding) > 0)
+			mpi3mr_atomic_dec(&target->outstanding);
+
+		if (!target->exposed_to_os && target->pending_remove) {
+			bool do_free = false;
+
+			mtx_lock_spin(&sc->target_lock);
+			if ((mpi3mr_atomic_read(&target->outstanding) == 0) &&
+			    target->pending_remove) {
+				TAILQ_REMOVE(&sc->cam_sc->tgt_list, target, tgt_next);
+				target->pending_remove = false;
+				do_free = true;
+			}
+			mtx_unlock_spin(&sc->target_lock);
+			if (do_free)
+				free(target, M_MPI3MR);
+		}
+	}
 	mpi3mr_cmd_done(sc, cm);
 	mpi3mr_dprint(sc, MPI3MR_TRACE, "Completion IO path :"
 		" cdb[0]: %x targetid: 0x%x SMID: %x ioc_status: 0x%x ioc_loginfo: 0x%x scsi_status: 0x%x "
@@ -5090,8 +5372,12 @@ int mpi3mr_complete_io_cmd(struct mpi3mr_softc *sc,
 
 	do {
 		req_qid = reply_desc->RequestQueueID;
-		sc->op_req_q[req_qid - 1].ci =
-		    reply_desc->RequestQueueCI;
+		if (req_qid && (req_qid <= sc->num_queues)) {
+			struct mpi3mr_op_req_queue *op_req_q =
+			    &sc->op_req_q[req_qid - 1];
+			if (reply_desc->RequestQueueCI < op_req_q->num_reqs)
+				op_req_q->ci = reply_desc->RequestQueueCI;
+		}
 
 		mpi3mr_process_op_reply_desc(sc, reply_desc, &reply_dma);
 		mpi3mr_atomic_dec(&op_reply_q->pend_ios);
@@ -5251,6 +5537,7 @@ mpi3mr_get_command(struct mpi3mr_softc *sc)
 	cmd->data_dir = 0;
 	cmd->ccb = NULL;
 	cmd->targ = NULL;
+	cmd->targ_dev_handle = MPI3MR_INVALID_DEV_HANDLE;
 	cmd->state = MPI3MR_CMD_STATE_BUSY;
 	cmd->data = NULL;
 	cmd->length = 0;
@@ -5274,6 +5561,7 @@ mpi3mr_release_command(struct mpi3mr_cmd *cmd)
 	TAILQ_INSERT_HEAD(&(sc->cmd_list_head), cmd, next);
 	cmd->state = MPI3MR_CMD_STATE_FREE;
 	cmd->req_qidx = 0;
+	cmd->targ_dev_handle = MPI3MR_INVALID_DEV_HANDLE;
 	mpi3mr_dprint(sc, MPI3MR_TRACE, "Release command SMID: 0x%x\n", cmd->hosttag);
 	mtx_unlock(&sc->cmd_pool_lock);
 
@@ -5322,6 +5610,17 @@ static void mpi3mr_free_ioctl_dma_memory(struct mpi3mr_softc *sc)
 			bus_dma_tag_destroy(mem_desc->tag);
 	}
 	
+	if (sc->nvme_encap_prp_list && sc->nvme_encap_prp_list_dma) {
+		bus_dmamap_unload(sc->nvme_encap_prp_list_dmatag,
+		    sc->nvme_encap_prp_list_dma_dmamap);
+		bus_dmamem_free(sc->nvme_encap_prp_list_dmatag,
+		    sc->nvme_encap_prp_list,
+		    sc->nvme_encap_prp_list_dma_dmamap);
+		sc->nvme_encap_prp_list = NULL;
+		if (sc->nvme_encap_prp_list_dmatag != NULL)
+			bus_dma_tag_destroy(sc->nvme_encap_prp_list_dmatag);
+	}
+
 	sc->ioctl_sges_allocated = false;
 }
 
@@ -5592,28 +5891,38 @@ static int mpi3mr_process_cfg_req(struct mpi3mr_softc *sc,
 	return retval;
 }
 
-int mpi3mr_cfg_get_driver_pg1(struct mpi3mr_softc *sc)
+int
+mpi3mr_cfg_get_driver_pg1(struct mpi3mr_softc *sc)
 {
-	int retval;
 	Mpi3DriverPage1_t driver_pg1 = {0};
 	Mpi3ConfigPageHeader_t cfg_hdr = {0};
 	Mpi3ConfigRequest_t cfg_req = {0};
+	int retval;
+
+	sc->ts_update_interval = MPI3MR_TSUPDATE_INTERVAL;
+	sc->skip_dev_shutdown_on_unload = false;
 
 	cfg_req.Action = MPI3_CONFIG_ACTION_PAGE_HEADER;
-	retval = mpi3mr_process_cfg_req(sc, &cfg_req, NULL, &cfg_hdr, sizeof(cfg_hdr));
+	retval = mpi3mr_process_cfg_req(sc, &cfg_req, NULL,
+					&cfg_hdr, sizeof(cfg_hdr));
 	if (retval)
-		goto error;
+		return (retval);
 
 	cfg_req.Action = MPI3_CONFIG_ACTION_READ_CURRENT;
-	retval = mpi3mr_process_cfg_req(sc, &cfg_req, &cfg_hdr, &driver_pg1, sizeof(driver_pg1));
+	retval = mpi3mr_process_cfg_req(sc, &cfg_req, &cfg_hdr,
+					&driver_pg1, sizeof(driver_pg1));
+	if (retval)
+		return (retval);
 
-error:
-	if (!retval && driver_pg1.TimeStampUpdate)
+	if (driver_pg1.TimeStampUpdate)
 		sc->ts_update_interval = driver_pg1.TimeStampUpdate;
-	else
-		sc->ts_update_interval = MPI3MR_TSUPDATE_INTERVAL;
 
-	return retval;
+	sc->skip_dev_shutdown_on_unload =
+		(driver_pg1.Flags &
+		 MPI3_DRIVER1_FLAGS_DEVICE_SHUTDOWN_ON_UNLOAD_DISABLE) ?
+		true : false;
+
+	return (0);
 }
 
 void
@@ -5652,6 +5961,8 @@ mpi3mr_destory_mtx(struct mpi3mr_softc *sc)
 
 	if (mtx_initialized(&sc->ioctl_cmds.completion.lock))
 		mtx_destroy(&sc->ioctl_cmds.completion.lock);
+	if (lock_initialized(&sc->ioctl_sx.lock_object))
+		sx_destroy(&sc->ioctl_sx);
 	
 	if (mtx_initialized(&sc->host_tm_cmds.completion.lock))
 		mtx_destroy(&sc->host_tm_cmds.completion.lock);
@@ -5702,13 +6013,25 @@ mpi3mr_free_mem(struct mpi3mr_softc *sc)
 	struct mpi3mr_op_req_queue *op_req_q;
 	struct mpi3mr_op_reply_queue *op_reply_q;
 	struct mpi3mr_irq_context *irq_ctx;
-	
+
+	mpi3mr_flush_delayed_cmd_lists(sc);
+
 	if (sc->cmd_list) {
+		for (i = 1; i < sc->max_host_ios; i++) {
+			if (sc->cmd_list[i] && sc->cmd_list[i]->dmamap)
+				bus_dmamap_destroy(sc->buffer_dmat,
+				    sc->cmd_list[i]->dmamap);
+		}
 		for (i = 0; i < sc->max_host_ios; i++) {
 			free(sc->cmd_list[i], M_MPI3MR);
 		}
 		free(sc->cmd_list, M_MPI3MR);
 		sc->cmd_list = NULL;
+	}
+
+	if (sc->buffer_dmat != NULL) {
+		bus_dma_tag_destroy(sc->buffer_dmat);
+		sc->buffer_dmat = NULL;
 	}
 
 	if (sc->pel_seq_number && sc->pel_seq_number_dma) {
@@ -5994,6 +6317,8 @@ static void mpi3mr_memset_buffers(struct mpi3mr_softc *sc)
 
 	memset(sc->admin_req, 0, sc->admin_req_q_sz);
 	memset(sc->admin_reply, 0, sc->admin_reply_q_sz);
+	sc->admin_in_use = false;
+	sc->admin_pend = false;
 
 	memset(sc->init_cmds.reply, 0, sc->reply_sz);
 	memset(sc->cfg_cmds.reply, 0, sc->reply_sz);
@@ -6101,11 +6426,12 @@ static void mpi3mr_rfresh_tgtdevs(struct mpi3mr_softc *sc)
 
 }
 
-static void mpi3mr_flush_io(struct mpi3mr_softc *sc)
+void mpi3mr_flush_io(struct mpi3mr_softc *sc)
 {
 	int i;
 	struct mpi3mr_cmd *cmd = NULL;
 	union ccb *ccb = NULL;
+	struct mpi3mr_target *target;
 
 	for (i = 0; i < sc->max_host_ios; i++) {
 		cmd = sc->cmd_list[i];
@@ -6115,7 +6441,27 @@ static void mpi3mr_flush_io(struct mpi3mr_softc *sc)
 				ccb = (union ccb *)(cmd->ccb);
 				ccb->ccb_h.status = CAM_SCSI_BUS_RESET;
 				mpi3mr_atomic_dec(&sc->fw_outstanding);
-				mpi3mr_atomic_dec(&cmd->targ->outstanding);
+				target = mpi3mr_find_target_by_dev_handle(sc->cam_sc,
+				    cmd->targ_dev_handle);
+				if (target != NULL) {
+					if (mpi3mr_atomic_read(&target->outstanding) > 0)
+						mpi3mr_atomic_dec(&target->outstanding);
+
+					if (!target->exposed_to_os && target->pending_remove) {
+						bool do_free = false;
+
+						mtx_lock_spin(&sc->target_lock);
+						if ((mpi3mr_atomic_read(&target->outstanding) == 0) &&
+						    target->pending_remove) {
+							TAILQ_REMOVE(&sc->cam_sc->tgt_list, target, tgt_next);
+							target->pending_remove = false;
+							do_free = true;
+						}
+						mtx_unlock_spin(&sc->target_lock);
+						if (do_free)
+							free(target, M_MPI3MR);
+					}
+				}
 				mpi3mr_cmd_done(sc, cmd);
 			} else {
 				cmd->ccb = NULL;
@@ -6161,7 +6507,7 @@ static int mpi3mr_issue_reset(struct mpi3mr_softc *sc, U16 reset_type,
 	U16 reset_reason)
 {
 	int retval = -1;
-	U8 unlock_retry_count = 0;
+	U8 unlock_retry_count = 0, i;
 	U32 host_diagnostic = 0, ioc_status, ioc_config, scratch_pad0;
 	U32 timeout = MPI3MR_RESET_ACK_TIMEOUT * 10;
 
@@ -6209,11 +6555,17 @@ static int mpi3mr_issue_reset(struct mpi3mr_softc *sc, U16 reset_type,
 		mpi3mr_regwrite(sc, MPI3_SYSIF_WRITE_SEQUENCE_OFFSET,
 			MPI3_SYSIF_WRITE_SEQUENCE_KEY_VALUE_6TH);
 
-		DELAY(1000); /* delay in usec */
-		host_diagnostic = mpi3mr_regread(sc, MPI3_SYSIF_HOST_DIAG_OFFSET);
-		mpi3mr_dprint(sc, MPI3MR_INFO,
-		    "wrote magic sequence: retry_count(%d), host_diagnostic(0x%08x)\n",
-		    unlock_retry_count, host_diagnostic);
+		for (i = 0; i < 5; i++) {
+			host_diagnostic = mpi3mr_regread(sc,
+			    MPI3_SYSIF_HOST_DIAG_OFFSET);
+			mpi3mr_dprint(sc, MPI3MR_INFO,
+			    "wrote magic sequence: retry_count(%d), host_diagnostic(0x%08x)\n",
+			    unlock_retry_count, host_diagnostic);
+			if (host_diagnostic &
+			    MPI3_SYSIF_HOST_DIAG_DIAG_WRITE_ENABLE)
+				break;
+			DELAY(200); /* delay in usec */
+		}
 	} while (!(host_diagnostic & MPI3_SYSIF_HOST_DIAG_DIAG_WRITE_ENABLE));
 
 	if (reset_type == MPI3_SYSIF_HOST_DIAG_RESET_ACTION_DIAG_FAULT)
@@ -6304,7 +6656,7 @@ inline void mpi3mr_cleanup_event_taskq(struct mpi3mr_softc *sc)
 int mpi3mr_soft_reset_handler(struct mpi3mr_softc *sc,
 	U16 reset_reason, bool snapdump)
 {
-	int retval = 0, i = 0;
+	int retval = 0, i = 0, pend_limit = 0;
 	enum mpi3mr_iocstate ioc_state;
 	
 	mpi3mr_dprint(sc, MPI3MR_INFO, "soft reset invoked: reason code: %s\n",
@@ -6344,15 +6696,27 @@ int mpi3mr_soft_reset_handler(struct mpi3mr_softc *sc,
 
 	if (sc->timestamp_thread_active)
 		wakeup(&sc->timestamp_chan);
+	/*
+	 * pend_ioctls includes the reset ioctl itself. When reset is
+	 * triggered from ioctl, wait only for other ioctls to complete.
+	 */
+	if (reset_reason == MPI3MR_RESET_FROM_IOCTL)
+		pend_limit = 1;
 
-	while (mpi3mr_atomic_read(&sc->pend_ioctls) && (i < PEND_IOCTLS_COMP_WAIT_TIME)) {
+	while ((mpi3mr_atomic_read(&sc->pend_ioctls) > pend_limit) &&
+	       (i < PEND_IOCTLS_COMP_WAIT_TIME)) {
 		ioc_state = mpi3mr_get_iocstate(sc);
 		if (ioc_state == MRIOC_STATE_FAULT)
 			break;
+
 		i++;
 		if (!(i % 5)) {
 			mpi3mr_dprint(sc, MPI3MR_INFO,
-			    "[%2ds]waiting for IOCTL to be finished from %s\n", i, __func__);
+				      "[%2ds]waiting for IOCTLs to be finished "
+				      "(pending=%u) from %s\n",
+				      i,
+				      mpi3mr_atomic_read(&sc->pend_ioctls),
+				      __func__);
 		}
 		DELAY(1000 * 1000);
 	}
@@ -6380,6 +6744,7 @@ int mpi3mr_soft_reset_handler(struct mpi3mr_softc *sc,
 		goto out;
 	}
 
+	mpi3mr_flush_delayed_cmd_lists(sc);
 	mpi3mr_flush_drv_cmds(sc);
 	mpi3mr_flush_io(sc);
 	mpi3mr_invalidate_devhandles(sc);
@@ -6399,6 +6764,7 @@ int mpi3mr_soft_reset_handler(struct mpi3mr_softc *sc,
 
 	DELAY((1000 * 1000) * 10);
 out:
+	sc->invalid_io_comp = false;
 	if (!retval) {
 		sc->diagsave_timeout = 0;
 		sc->reset_in_progress = 0;
@@ -6446,7 +6812,7 @@ out:
  */
 static void mpi3mr_issue_ioc_shutdown(struct mpi3mr_softc *sc)
 {
-	U32 ioc_config, ioc_status;
+	U32 ioc_config, ioc_status, shutdown_action;
 	U8 retval = 1, retry = 0;
 	U32 timeout = MPI3MR_DEFAULT_SHUTDOWN_TIME * 10;
 
@@ -6463,9 +6829,17 @@ static void mpi3mr_issue_ioc_shutdown(struct mpi3mr_softc *sc)
 		return;
 	}
 
+	shutdown_action = MPI3_SYSIF_IOC_CONFIG_SHUTDOWN_NORMAL;
+
+	if (!sc->skip_dev_shutdown_on_unload)
+		shutdown_action |=
+		    MPI3_SYSIF_IOC_CONFIG_DEVICE_SHUTDOWN_SEND_REQ;
+	else
+		mpi3mr_dprint(sc, MPI3MR_INFO,
+			      "Skip Sending DEVICE_SHUTDOWN_SEND_REQ (DriverPg1 disables shutdown-on-unload)\n");
+
 	ioc_config = mpi3mr_regread(sc, MPI3_SYSIF_IOC_CONFIG_OFFSET);
-	ioc_config |= MPI3_SYSIF_IOC_CONFIG_SHUTDOWN_NORMAL;
-	ioc_config |= MPI3_SYSIF_IOC_CONFIG_DEVICE_SHUTDOWN_SEND_REQ;
+	ioc_config |= shutdown_action;
 
 	mpi3mr_regwrite(sc, MPI3_SYSIF_IOC_CONFIG_OFFSET, ioc_config);
 
@@ -6495,8 +6869,7 @@ static void mpi3mr_issue_ioc_shutdown(struct mpi3mr_softc *sc)
 				break;
 			
 			ioc_config = mpi3mr_regread(sc, MPI3_SYSIF_IOC_CONFIG_OFFSET);
-			ioc_config |= MPI3_SYSIF_IOC_CONFIG_SHUTDOWN_NORMAL;
-			ioc_config |= MPI3_SYSIF_IOC_CONFIG_DEVICE_SHUTDOWN_SEND_REQ;
+			ioc_config |= shutdown_action;
 			
 			mpi3mr_regwrite(sc, MPI3_SYSIF_IOC_CONFIG_OFFSET, ioc_config);
 			
