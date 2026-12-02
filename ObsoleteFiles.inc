@@ -51,6 +51,9 @@
 #   xargs -n1 | sort | uniq -d;
 # done
 
+# 20261201: mbuf_test removed
+OLD_FILES+=usr/tests/sys/sys/mbuf_test
+
 # 20261201: Removal of pnpinfo(8)
 OLD_FILES+=usr/share/man/man8/pnpinfo.8.gz
 OLD_FILES+=usr/sbin/pnpinfo
@@ -121,6 +124,7 @@ OLD_FILES+=usr/share/man/man4/glxiic.4.gz
 
 # 20261201: Retire vte(4)
 OLD_FILES+=usr/share/man/man4/vte.4.gz
+OLD_FILES+=usr/share/man/man4/if_vte.4.gz
 
 # 20261201: Retire vpd(4)
 OLD_FILES+=usr/share/man/man4/i386/vpd.4.gz

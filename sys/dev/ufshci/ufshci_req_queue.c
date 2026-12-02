@@ -398,15 +398,10 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 		req->request_upiu.header.task_tag,
 	    ("response task_tag does not match request task_tag\n"));
 
-	if (!retry) {
-		if (req->payload_valid) {
-			bus_dmamap_sync(req_queue->dma_tag_payload,
-			    tr->payload_dma_map,
-			    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
-		}
-		/* Copy response from the command descriptor */
-		if (req->cb_fn)
-			req->cb_fn(req->cb_arg, &cpl, error);
+	if (!retry && req->payload_valid) {
+		bus_dmamap_sync(req_queue->dma_tag_payload,
+		    tr->payload_dma_map,
+		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 	}
 
 	mtx_lock(&hwq->qlock);
@@ -418,26 +413,35 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 		req->retries++;
 		ufshci_req_queue_submit_tracker(req_queue, tr,
 		    req->data_direction);
-	} else {
-		if (req->payload_valid) {
-			bus_dmamap_unload(req_queue->dma_tag_payload,
-			    tr->payload_dma_map);
-		}
-
-		/* Clear tracker */
-		ufshci_free_request(req);
-		tr->req = NULL;
-		tr->slot_state = UFSHCI_SLOT_STATE_FREE;
-
-		TAILQ_REMOVE(&hwq->outstanding_tr, tr, tailq);
-		TAILQ_INSERT_HEAD(&hwq->free_tr, tr, tailq);
-
-		/* A slot came free, so the next held I/O can go out. */
-		if (req_queue->ctrlr->io_ready && !req_queue->ctrlr->is_failed)
-			ufshci_req_queue_submit_queued(hwq);
+		mtx_unlock(&hwq->qlock);
+		return;
 	}
 
-	mtx_unlock(&tr->hwq->qlock);
+	if (req->payload_valid) {
+		bus_dmamap_unload(req_queue->dma_tag_payload,
+		    tr->payload_dma_map);
+	}
+
+	/*
+	 * Free the slot before the callback. CAM sends its next request
+	 * from inside the callback, and with every slot in use that
+	 * request needs this one.
+	 */
+	tr->req = NULL;
+	tr->slot_state = UFSHCI_SLOT_STATE_FREE;
+
+	TAILQ_REMOVE(&hwq->outstanding_tr, tr, tailq);
+	TAILQ_INSERT_HEAD(&hwq->free_tr, tr, tailq);
+
+	/* A slot came free, so the next held I/O can go out. */
+	if (req_queue->ctrlr->io_ready && !req_queue->ctrlr->is_failed)
+		ufshci_req_queue_submit_queued(hwq);
+
+	mtx_unlock(&hwq->qlock);
+
+	if (req->cb_fn)
+		req->cb_fn(req->cb_arg, &cpl, error);
+	ufshci_free_request(req);
 }
 
 bool
@@ -585,6 +589,8 @@ ufshci_req_queue_timeout_recovery(struct ufshci_controller *ctrlr,
 	 * Step 5. All previous commands were timeout.
 	 * Recovery failed, reset the host controller.
 	 */
+	mtx_assert(&hwq->recovery_lock, MA_OWNED);
+
 	ufshci_printf(ctrlr,
 	    "Recovery step 5: Resetting controller due to a timeout.\n");
 	hwq->recovery_state = RECOVERY_WAITING;
@@ -640,8 +646,13 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 			return;
 		}
 
-		/* Abort Task failed. Perform recovery steps 2-5 */
+		/*
+		 * Abort Task failed. Perform recovery steps 2-5 under the
+		 * recovery lock, as the watchdog does.
+		 */
+		mtx_lock(&tr->hwq->recovery_lock);
 		ufshci_req_queue_timeout_recovery(tr->hwq->ctrlr, tr->hwq);
+		mtx_unlock(&tr->hwq->recovery_lock);
 	} else {
 		mtx_unlock(&tr->hwq->qlock);
 	}
@@ -936,10 +947,17 @@ _ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,
 		return (0);
 	}
 
+	/*
+	 * EBUSY means that no tracker is free. CAM retries an I/O request,
+	 * so do not log it. A full task management queue means that aborts
+	 * piled up.
+	 */
 	error = req_queue->qops.reserve_slot(req_queue, &tr,
 	    req->is_admin);
 	if (error != 0) {
-		ufshci_printf(req_queue->ctrlr, "Failed to get tracker");
+		if (req_queue->is_task_mgmt)
+			ufshci_printf(req_queue->ctrlr,
+			    "no free task management slot\n");
 		return (error);
 	}
 	KASSERT(tr, ("There is no tracker allocated."));
