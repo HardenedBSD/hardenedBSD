@@ -114,6 +114,7 @@ _Static_assert(offsetof(struct proc, p_comm) == 0x3e4,
 _Static_assert(offsetof(struct proc, p_emuldata) == 0x4d0,
     "struct proc KBI p_emuldata");
 #endif
+<<<<<<< HEAD
 #ifdef __i386__
 _Static_assert(offsetof(struct thread, td_flags) == 0x9c,
     "struct thread KBI td_flags");
@@ -135,6 +136,8 @@ _Static_assert(offsetof(struct proc, p_emuldata) == 0x31c,
     "struct proc KBI p_emuldata");
 #endif
 #endif /* PAX */
+=======
+>>>>>>> rad/freebsd/current/main
 
 SDT_PROVIDER_DECLARE(proc);
 SDT_PROBE_DEFINE(proc, , , lwp__exit);

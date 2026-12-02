@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Copyright (c) 2017 Dell EMC
- * Copyright (c) 2000-2001, 2003 David O'Brien
+ * Copyright (c) 2000-2001, 2003, 2026 David O'Brien
  * Copyright (c) 1995-1996 Søren Schmidt
  * Copyright (c) 1996 Peter Wemm
  * All rights reserved.
@@ -147,6 +147,79 @@ SYSCTL_INT(ELF_NODE_OID, OID_AUTO,
 static int __elfN(vdso) = 0;
 #endif
 
+<<<<<<< HEAD
+=======
+#if __ELF_WORD_SIZE == 32 && defined(__amd64__)
+int i386_read_exec = 0;
+SYSCTL_INT(ELF_NODE_OID, OID_AUTO, read_exec, CTLFLAG_RW, &i386_read_exec, 0,
+    "enable execution from readable segments");
+#endif
+
+static u_long __elfN(pie_base) = ET_DYN_LOAD_ADDR;
+static int
+sysctl_pie_base(SYSCTL_HANDLER_ARGS)
+{
+	u_long val;
+	int error;
+
+	val = __elfN(pie_base);
+	error = sysctl_handle_long(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if ((val & PAGE_MASK) != 0)
+		return (EINVAL);
+	__elfN(pie_base) = val;
+	return (0);
+}
+SYSCTL_PROC(ELF_NODE_OID, OID_AUTO, pie_base,
+    CTLTYPE_ULONG | CTLFLAG_MPSAFE | CTLFLAG_RW, NULL, 0,
+    sysctl_pie_base, "LU",
+    "PIE load base without randomization");
+
+SYSCTL_NODE(ELF_NODE_OID, OID_AUTO, aslr,
+    CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
+    "");
+#define	ASLR_NODE_OID	__CONCAT(ELF_NODE_OID, _aslr)
+
+/*
+ * Enable ASLR by default for 64-bit non-PIE binaries.  32-bit architectures
+ * have limited address space (which can cause issues for applications with
+ * high memory use) so we leave it off there.
+ */
+static int __elfN(aslr_enabled) = __ELF_WORD_SIZE == 64;
+SYSCTL_INT(ASLR_NODE_OID, OID_AUTO, enable, CTLFLAG_RWTUN,
+    &__elfN(aslr_enabled), 0,
+    ELF_ABI_NAME ": enable address map randomization");
+
+/*
+ * Enable ASLR by default for 64-bit PIE binaries.
+ */
+static int __elfN(pie_aslr_enabled) = __ELF_WORD_SIZE == 64;
+SYSCTL_INT(ASLR_NODE_OID, OID_AUTO, pie_enable, CTLFLAG_RWTUN,
+    &__elfN(pie_aslr_enabled), 0,
+    ELF_ABI_NAME ": enable address map randomization for PIE binaries");
+
+/*
+ * Sbrk is deprecated and it can be assumed that in most cases it will not be
+ * used anyway. This setting is valid only with ASLR enabled, and allows ASLR
+ * to use the bss grow region.
+ */
+static int __elfN(aslr_honor_sbrk) = 0;
+SYSCTL_INT(ASLR_NODE_OID, OID_AUTO, honor_sbrk, CTLFLAG_RW,
+    &__elfN(aslr_honor_sbrk), 0,
+    ELF_ABI_NAME ": assume sbrk is used");
+
+static int __elfN(aslr_stack) = __ELF_WORD_SIZE == 64;
+SYSCTL_INT(ASLR_NODE_OID, OID_AUTO, stack, CTLFLAG_RWTUN,
+    &__elfN(aslr_stack), 0,
+    ELF_ABI_NAME ": enable stack address randomization");
+
+static int __elfN(aslr_shared_page) = __ELF_WORD_SIZE == 64;
+SYSCTL_INT(ASLR_NODE_OID, OID_AUTO, shared_page, CTLFLAG_RWTUN,
+    &__elfN(aslr_shared_page), 0,
+    ELF_ABI_NAME ": enable shared page address randomization");
+
+>>>>>>> rad/freebsd/current/main
 static int __elfN(sigfastblock) = 1;
 SYSCTL_INT(ELF_NODE_OID, OID_AUTO, sigfastblock,
     CTLFLAG_RWTUN, &__elfN(sigfastblock), 0,
@@ -918,6 +991,14 @@ __elfN(enforce_limits)(struct image_params *imgp, const Elf_Ehdr *hdr,
 	return (0);
 }
 
+/*
+ * Maximum size of the PT_INTERP segment.  Linux accepts up to its POSIX
+ * PATH_MAX (4096) bytes, and some toolchains (e.g. the Yocto/Poky relocatable
+ * SDK) NUL-pad the interpreter path out to that size so that it can be
+ * rewritten in place.  The path itself must still fit in MAXPATHLEN.
+ */
+#define	PT_INTERP_SEG_MAXSZ	MAX(MAXPATHLEN, 4096)
+
 static int
 __elfN(get_interp)(struct image_params *imgp, const Elf_Phdr *phdr,
     char **interpp, bool *free_interpp)
@@ -930,7 +1011,7 @@ __elfN(get_interp)(struct image_params *imgp, const Elf_Phdr *phdr,
 	ASSERT_VOP_LOCKED(imgp->vp, __func__);
 
 	/* Path to interpreter */
-	if (phdr->p_filesz < 2 || phdr->p_filesz > MAXPATHLEN) {
+	if (phdr->p_filesz < 2 || phdr->p_filesz > PT_INTERP_SEG_MAXSZ) {
 		uprintf("Invalid PT_INTERP\n");
 		return (ENOEXEC);
 	}
@@ -2367,9 +2448,7 @@ __elfN(note_threadmd)(void *arg, struct sbuf *sb, size_t *sizep)
 	*sizep = size;
 }
 
-#ifdef KINFO_PROC_SIZE
 CTASSERT(sizeof(struct kinfo_proc) == KINFO_PROC_SIZE);
-#endif
 
 static void
 __elfN(note_procstat_proc)(void *arg, struct sbuf *sb, size_t *sizep)
@@ -2394,9 +2473,7 @@ __elfN(note_procstat_proc)(void *arg, struct sbuf *sb, size_t *sizep)
 	*sizep = size;
 }
 
-#ifdef KINFO_FILE_SIZE
 CTASSERT(sizeof(struct kinfo_file) == KINFO_FILE_SIZE);
-#endif
 
 static void
 note_procstat_files(void *arg, struct sbuf *sb, size_t *sizep)
@@ -2446,9 +2523,7 @@ note_procstat_files(void *arg, struct sbuf *sb, size_t *sizep)
 	}
 }
 
-#ifdef KINFO_VMENTRY_SIZE
 CTASSERT(sizeof(struct kinfo_vmentry) == KINFO_VMENTRY_SIZE);
-#endif
 
 static void
 note_procstat_vmmap(void *arg, struct sbuf *sb, size_t *sizep)
@@ -2852,6 +2927,13 @@ __elfN(trans_prot)(Elf_Word flags)
 		prot |= VM_PROT_WRITE;
 	if (flags & PF_R)
 		prot |= VM_PROT_READ;
+<<<<<<< HEAD
+=======
+#if __ELF_WORD_SIZE == 32 && defined(__amd64__)
+	if (i386_read_exec && (flags & PF_R))
+		prot |= VM_PROT_EXECUTE;
+#endif
+>>>>>>> rad/freebsd/current/main
 	return (prot);
 }
 
