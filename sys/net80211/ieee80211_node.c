@@ -92,7 +92,8 @@ static void node_cleanup(struct ieee80211_node *);
 static void node_free(struct ieee80211_node *);
 static void node_age(struct ieee80211_node *);
 static net80211_rssi_t node_getrssi(const struct ieee80211_node *);
-static void node_getsignal(const struct ieee80211_node *, net80211_rssi_t *, int8_t *);
+static void node_getsignal(const struct ieee80211_node *, net80211_rssi_t *,
+	    net80211_nf_t *);
 static void node_getmimoinfo(const struct ieee80211_node *,
 	struct ieee80211_mimo_info *);
 
@@ -1354,7 +1355,8 @@ node_getrssi(const struct ieee80211_node *ni)
 }
 
 static void
-node_getsignal(const struct ieee80211_node *ni, net80211_rssi_t *rssi, int8_t *noise)
+node_getsignal(const struct ieee80211_node *ni, net80211_rssi_t *rssi,
+    net80211_nf_t *noise)
 {
 	*rssi = node_getrssi(ni);
 	*noise = ni->ni_noise;
@@ -1426,6 +1428,7 @@ ieee80211_alloc_node(struct ieee80211_node_table *nt,
 {
 	struct ieee80211com *ic = nt->nt_ic;
 	struct ieee80211_node *ni;
+	int i;
 
 	ni = ic->ic_node_alloc(vap, macaddr);
 	if (ni == NULL) {
@@ -1449,7 +1452,11 @@ ieee80211_alloc_node(struct ieee80211_node_table *nt,
 	ni->ni_txpower = ic->ic_txpowlimit;	/* max power */
 	ni->ni_txparms = &vap->iv_txparms[ieee80211_chan2mode(ic->ic_curchan)];
 	ieee80211_crypto_resetkey(vap, &ni->ni_ucastkey, IEEE80211_KEYIX_NONE);
-	ni->ni_avgrssi = IEEE80211_RSSI_DUMMY_MARKER;
+	IEEE80211_RSSI_LPF_INIT(ni->ni_avgrssi);
+	for (i = 0; i < IEEE80211_MAX_CHAINS; i++) {
+		IEEE80211_RSSI_LPF_INIT(ni->ni_mimo_rssi_ctl[i]);
+		IEEE80211_RSSI_LPF_INIT(ni->ni_mimo_rssi_ext[i]);
+	}
 	ni->ni_inact_reload = nt->nt_inact_init;
 	ni->ni_inact = ni->ni_inact_reload;
 	ni->ni_ath_defkeyix = 0x7fff;
@@ -3126,7 +3133,8 @@ ieee80211_getrssi(struct ieee80211vap *vap)
 }
 
 void
-ieee80211_getsignal(struct ieee80211vap *vap, net80211_rssi_t *rssi, int8_t *noise)
+ieee80211_getsignal(struct ieee80211vap *vap, net80211_rssi_t *rssi,
+    net80211_nf_t *noise)
 {
 
 	if (vap->iv_bss == NULL)		/* NB: shouldn't happen */
