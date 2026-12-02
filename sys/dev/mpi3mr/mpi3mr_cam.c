@@ -74,6 +74,7 @@
 #include <cam/scsi/scsi_all.h>
 #include <cam/scsi/scsi_message.h>
 #include <cam/scsi/smp_all.h>
+#include <cam/scsi/scsi_da.h>
 
 #include <dev/nvme/nvme.h>
 #include "mpi/mpi30_api.h"
@@ -98,7 +99,14 @@ extern int
 mpi3mr_register_events(struct mpi3mr_softc *sc);
 extern void mpi3mr_add_sg_single(void *paddr, U8 flags, U32 length,
     bus_addr_t dma_addr);
-
+static __inline void
+mpi3mr_complete_ccb_with_sense(union ccb *ccb,
+			       uint8_t sense_key,
+			       uint8_t asc,
+			       uint8_t ascq);
+static __inline bool
+mpi3mr_block_sata_cmd(struct mpi3mr_target *targ,
+		      union ccb *ccb);
 static U32 event_count;
 
 static
@@ -108,9 +116,21 @@ inline void mpi3mr_divert_ws(Mpi3SCSIIORequest_t *req,
 {
 	U8 unmap = 0, ndob = 0;
 	U32 num_blocks = 0;
-	U8 opcode = scsiio_cdb_ptr(csio)[0];
-	U16 service_action = ((scsiio_cdb_ptr(csio)[8] << 8) | scsiio_cdb_ptr(csio)[9]);
+	U8 opcode;
+	U16 service_action;
 
+	if (csio->cdb_len < 10)
+		return;
+
+	opcode = scsiio_cdb_ptr(csio)[0];
+	service_action = ((scsiio_cdb_ptr(csio)[8] << 8) |
+	    scsiio_cdb_ptr(csio)[9]);
+
+	if (opcode == VARIABLE_LEN_CDB && csio->cdb_len < 32)
+		return;
+
+	if (opcode == WRITE_SAME_16 && csio->cdb_len < 16)
+		return;
 
 	if (opcode == WRITE_SAME_16 ||
 	   (opcode == VARIABLE_LEN_CDB &&
@@ -177,6 +197,15 @@ static void mpi3mr_prepare_sgls(void *arg,
 
 	KASSERT(nsegs <= sc->max_sgl_entries && nsegs > 0,
 	    ("%s: bad SGE count: %d\n", device_get_nameunit(sc->mpi3mr_dev), nsegs));
+	if (__predict_false(nsegs <= 0 || nsegs > sc->max_sgl_entries)) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "%s: invalid SGE count %d (max %u)\n",
+		    __func__, nsegs, sc->max_sgl_entries);
+		mpi3mr_set_ccbstatus(ccb, CAM_REQ_CMP_ERR);
+		mpi3mr_release_command(cm);
+		xpt_done(ccb);
+		return;
+	}
 	KASSERT(scsiio_req->DataLength != 0,
 	    ("%s: Data segments (%d), but DataLength == 0\n",
 		device_get_nameunit(sc->mpi3mr_dev), nsegs));
@@ -319,7 +348,19 @@ static bool mpi3mr_allow_unmap_to_fw(struct mpi3mr_softc *sc,
 	uint16_t param_list_len, block_desc_len, trunc_param_len = 0;
 
 	csio = &ccb->csio;
-	param_list_len = (uint16_t) ((scsiio_cdb_ptr(csio)[7] << 8) | scsiio_cdb_ptr(csio)[8]);
+
+	if (csio->cdb_len < 10) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "%s: UNMAP CDB received with invalid cdb_len: %d\n",
+		    __func__, csio->cdb_len);
+		mpi3mr_complete_ccb_with_sense(ccb,
+					      SSD_KEY_ILLEGAL_REQUEST,
+					      0x24, 0x00);
+		return (false);
+	}
+
+	param_list_len = (uint16_t)((scsiio_cdb_ptr(csio)[7] << 8) |
+	    scsiio_cdb_ptr(csio)[8]);
 
 	switch(pci_get_revid(sc->mpi3mr_dev)) {
 	case SAS4116_CHIP_REV_A0:
@@ -338,17 +379,9 @@ static bool mpi3mr_allow_unmap_to_fw(struct mpi3mr_softc *sc,
 			    "%s: CDB received with invalid param_list_len: %d\n",
 			    __func__, param_list_len);
 			mpi3mr_print_cdb(ccb);
-			scsi_set_sense_data(&ccb->csio.sense_data,
-				/*sense_format*/ SSD_TYPE_FIXED,
-				/*current_error*/ 1,
-				/*sense_key*/ SSD_KEY_ILLEGAL_REQUEST,
-				/*asc*/ 0x1A,
-				/*ascq*/ 0x00,
-				/*extra args*/ SSD_ELEM_NONE);
-			ccb->csio.scsi_status = SCSI_STATUS_CHECK_COND;
-			ccb->ccb_h.status =
-			    CAM_SCSI_STATUS_ERROR |
-			    CAM_AUTOSNS_VALID;
+			mpi3mr_complete_ccb_with_sense(ccb,
+						      SSD_KEY_ILLEGAL_REQUEST,
+						      0x1A, 0x00);
 			return false;
 		}
 
@@ -357,18 +390,9 @@ static bool mpi3mr_allow_unmap_to_fw(struct mpi3mr_softc *sc,
 			    "%s: CDB received with param_list_len: %d bufflen: %d\n",
 			    __func__, param_list_len, csio->dxfer_len);
 			mpi3mr_print_cdb(ccb);
-			scsi_set_sense_data(&ccb->csio.sense_data,
-				/*sense_format*/ SSD_TYPE_FIXED,
-				/*current_error*/ 1,
-				/*sense_key*/ SSD_KEY_ILLEGAL_REQUEST,
-				/*asc*/ 0x1A,
-				/*ascq*/ 0x00,
-				/*extra args*/ SSD_ELEM_NONE);
-			ccb->csio.scsi_status = SCSI_STATUS_CHECK_COND;
-			ccb->ccb_h.status =
-			    CAM_SCSI_STATUS_ERROR |
-			    CAM_AUTOSNS_VALID;
-			xpt_done(ccb);
+			mpi3mr_complete_ccb_with_sense(ccb,
+						      SSD_KEY_ILLEGAL_REQUEST,
+						      0x1A, 0x00);
 			return false;
 		}
 		
@@ -379,18 +403,9 @@ static bool mpi3mr_allow_unmap_to_fw(struct mpi3mr_softc *sc,
 			    "%s: Invalid descriptor length in param list: %d\n",
 			    __func__, block_desc_len);
 			mpi3mr_print_cdb(ccb);
-			scsi_set_sense_data(&ccb->csio.sense_data,
-				/*sense_format*/ SSD_TYPE_FIXED,
-				/*current_error*/ 1,
-				/*sense_key*/ SSD_KEY_ILLEGAL_REQUEST,
-				/*asc*/ 0x26,
-				/*ascq*/ 0x00,
-				/*extra args*/ SSD_ELEM_NONE);
-			ccb->csio.scsi_status = SCSI_STATUS_CHECK_COND;
-			ccb->ccb_h.status =
-			    CAM_SCSI_STATUS_ERROR |
-			    CAM_AUTOSNS_VALID;
-			xpt_done(ccb);
+			mpi3mr_complete_ccb_with_sense(ccb,
+						      SSD_KEY_ILLEGAL_REQUEST,
+						      0x26, 0x00);
 			return false;
 		}
 
@@ -400,21 +415,22 @@ static bool mpi3mr_allow_unmap_to_fw(struct mpi3mr_softc *sc,
 			    "%s: Truncating param_list_len(%d) to block_desc_len+8(%d)\n",
 			    __func__, param_list_len, (block_desc_len + 8));
 			param_list_len = block_desc_len + 8;
-			scsiio_cdb_ptr(csio)[7] = (param_list_len >> 8) | 0xff;
-			scsiio_cdb_ptr(csio)[8] = param_list_len | 0xff;
+			scsiio_cdb_ptr(csio)[7] = (param_list_len >> 8) & 0xff;
+			scsiio_cdb_ptr(csio)[8] = param_list_len & 0xff;
 			mpi3mr_print_cdb(ccb);
 		}
 		break;
 
 	case SAS4116_CHIP_REV_B0:
 		if ((param_list_len > 24) && ((param_list_len - 8) & 0xF)) {
-			trunc_param_len -= (param_list_len - 8) & 0xF;
+			trunc_param_len = param_list_len -
+			    ((param_list_len - 8) & 0xF);
 			mpi3mr_print_cdb(ccb);
 			mpi3mr_dprint(sc, MPI3MR_INFO,
 			    "%s: Truncating param_list_len from (%d) to (%d)\n",
 			    __func__, param_list_len, trunc_param_len);
-			scsiio_cdb_ptr(csio)[7] = (param_list_len >> 8) | 0xff;
-			scsiio_cdb_ptr(csio)[8] = param_list_len | 0xff;
+			scsiio_cdb_ptr(csio)[7] = (trunc_param_len >> 8) & 0xff;
+			scsiio_cdb_ptr(csio)[8] = trunc_param_len & 0xff;
 			mpi3mr_print_cdb(ccb);
 		}
 		break;
@@ -547,13 +563,13 @@ mpi3mr_issue_tm(struct mpi3mr_softc *sc, struct mpi3mr_cmd *cmd,
 	}
 	ccb = cmd->ccb;
 
-	tgtdev = cmd->targ;
+	tgtdev = mpi3mr_find_target_by_dev_handle(sc->cam_sc, cmd->targ_dev_handle);
 	if (tgtdev == NULL)  {
 		mpi3mr_dprint(sc, MPI3MR_ERROR, "Device does not exist target ID:0x%x,"
 			      "TM is not required\n", ccb->ccb_h.target_id);
 		return retval;
 	}
-	if (tgtdev->dev_removed == 1)  {
+	if (tgtdev->dev_removed == 1 || tgtdev->pending_remove)  {
 		mpi3mr_dprint(sc, MPI3MR_ERROR, "Device(0x%x) is removed, TM is not required\n",
 			      ccb->ccb_h.target_id);
 		return retval;
@@ -767,18 +783,17 @@ static int mpi3mr_target_reset(struct mpi3mr_cmd *cmd)
 
 	sc = cmd->sc;
 	
-	target = cmd->targ;
+	target = mpi3mr_find_target_by_dev_handle(sc->cam_sc, cmd->targ_dev_handle);
 	if (target == NULL)  {
-		mpi3mr_dprint(sc, MPI3MR_XINFO, "Device does not exist for target:0x%p,"
-			      "target reset is not required\n", target);
-		return retval;
+		mpi3mr_dprint(sc, MPI3MR_XINFO, "Device does not exist for target handle:0x%x,"
+			      "target reset is not required\n", cmd->targ_dev_handle);
+		return (retval);
 	}
 	
 	mpi3mr_dprint(sc, MPI3MR_INFO,
 		      "attempting target reset on target(%d)\n", target->per_id);
 
-	
-	if (mpi3mr_atomic_read(&target->outstanding)) {
+	if (!mpi3mr_atomic_read(&target->outstanding)) {
 		mpi3mr_dprint(sc, MPI3MR_INFO,
 			      "no outstanding IOs on the target(%d),"
 			      " target reset not required.\n", target->per_id);
@@ -791,7 +806,7 @@ static int mpi3mr_target_reset(struct mpi3mr_cmd *cmd)
 		      "target reset is %s for target(%d)\n", ((retval == 0) ? "SUCCESS" : "FAILED"),
 		      target->per_id);
 
-	return retval;
+	return (retval);
 }
 
 /**
@@ -883,7 +898,7 @@ mpi3mr_scsiio_timeout(void *data)
 	 * TMs are not supported for IO timeouts on VD/LD, so directly issue controller reset
 	 * with max timeout for outstanding IOs to complete is 180sec.
 	 */
-	targ_dev = cmd->targ;
+	targ_dev = mpi3mr_find_target_by_dev_handle(sc->cam_sc, cmd->targ_dev_handle);
 	if (targ_dev && (targ_dev->dev_type == MPI3_DEVICE_DEVFORM_VD)) {
 		if (mpi3mr_wait_for_host_io(sc, MPI3MR_RAID_ERRREC_RESET_TIMEOUT))
 			trigger_reset_from_watchdog(sc, MPI3MR_TRIGGER_SOFT_RESET, MPI3MR_RESET_FROM_SCSIIO_TIMEOUT);
@@ -912,18 +927,17 @@ mpi3mr_scsiio_timeout(void *data)
 	return;
 }
 
-void int_to_lun(unsigned int lun, U8 *req_lun)
+void int_to_lun(uint64_t lun, U8 *req_lun)
 {
 	int i;
-	
-	memset(req_lun, 0, sizeof(*req_lun));
+
+	memset(req_lun, 0, 8);
 
 	for (i = 0; i < sizeof(lun); i += 2) {
 		req_lun[i] = (lun >> 8) & 0xFF;
 		req_lun[i+1] = lun & 0xFF;
 		lun = lun >> 16;
 	}
-
 }
 
 static U16 get_req_queue_index(struct mpi3mr_softc *sc)
@@ -939,6 +953,87 @@ static U16 get_req_queue_index(struct mpi3mr_softc *sc)
 	}
 	
 	return reply_q_index;
+}
+
+static __inline void
+mpi3mr_complete_ccb_with_sense(union ccb *ccb,
+			      uint8_t sense_key,
+			      uint8_t asc,
+			      uint8_t ascq)
+{
+	struct ccb_scsiio *csio = &ccb->csio;
+
+	scsi_set_sense_data(&csio->sense_data,
+			    SSD_TYPE_FIXED,
+			    1,
+			    sense_key,
+			    asc, ascq,
+			    SSD_ELEM_NONE);
+
+	csio->scsi_status = SCSI_STATUS_CHECK_COND;
+	ccb->ccb_h.status = CAM_SCSI_STATUS_ERROR | CAM_AUTOSNS_VALID;
+	xpt_done(ccb);
+}
+
+
+/*
+ * Checks if OS issued an unsupported commands to SATA device.
+ * If unsupported: builds sense data, completes CCB, and returns true.
+ * If supported: returns false and caller continues normal flow.
+ */
+static __inline bool
+mpi3mr_block_sata_cmd(struct mpi3mr_target *targ,
+		      union ccb *ccb)
+{
+	struct ccb_scsiio *csio = &ccb->csio;
+	uint16_t dev_info;
+	uint8_t *cdb;
+	uint8_t op, sa;
+
+	/*
+	 * dev_spec is a union; the sassata_inf member is only valid for
+	 * SAS/SATA form-factor targets.  Reading it for PCIe/VD targets would
+	 * be a type-confused access, so gate on the device type first.
+	 */
+	if (targ->dev_type != MPI3_DEVICE_DEVFORM_SAS_SATA)
+		return (false);
+
+	dev_info = targ->dev_spec.sassata_inf.dev_info;
+	if (!(dev_info & MPI3_SAS_DEVICE_INFO_STP_SATA_TARGET))
+		return (false);
+
+	/*
+	 * Use scsiio_cdb_ptr() so the CDB is read correctly whether it is
+	 * inline (cdb_bytes) or passed by pointer (CAM_CDB_POINTER).
+	 */
+	cdb = scsiio_cdb_ptr(csio);
+	if (cdb == NULL)
+		return (false);
+	op = cdb[0];
+	sa = cdb[1] & 0x1F;
+
+	switch (op) {
+	case ZBC_IN:
+		if (sa == ZBC_IN_SA_REPORT_ZONES) {
+			mpi3mr_complete_ccb_with_sense(ccb,
+			    SSD_KEY_ILLEGAL_REQUEST, 0x24, 0x00);
+			return (true);
+		}
+		return (false);
+	case SERVICE_ACTION_IN:
+		if (sa == GET_PHYSICAL_ELEMENT_STATUS) {
+			mpi3mr_complete_ccb_with_sense(ccb,
+			    SSD_KEY_ILLEGAL_REQUEST, 0x24, 0x00);
+			return (true);
+		}
+		return (false);
+	case SECURITY_PROTOCOL_IN:
+		mpi3mr_complete_ccb_with_sense(ccb,
+		    SSD_KEY_ILLEGAL_REQUEST, 0x20, 0x00);
+		return (true);
+	default:
+		return (false);
+	}
 }
 
 static void
@@ -984,7 +1079,7 @@ mpi3mr_action_scsiio(struct mpi3mr_cam_softc *cam_sc, union ccb *ccb)
 		xpt_done(ccb);
 		return;
 	}
-	
+
 	if (targ && targ->is_hidden)  {
 		mpi3mr_dprint(sc, MPI3MR_XINFO, "Device with target ID: 0x%x is hidden\n",
 			      csio->ccb_h.target_id);
@@ -993,7 +1088,7 @@ mpi3mr_action_scsiio(struct mpi3mr_cam_softc *cam_sc, union ccb *ccb)
 		return;
 	}
 
-	if (targ->dev_removed == 1)  {
+	if (targ->dev_removed == 1 || targ->pending_remove)  {
 		mpi3mr_dprint(sc, MPI3MR_XINFO, "Device with target ID: 0x%x is removed\n", csio->ccb_h.target_id);
 		mpi3mr_set_ccbstatus(ccb, CAM_DEV_NOT_THERE);
 		xpt_done(ccb);
@@ -1007,6 +1102,9 @@ mpi3mr_action_scsiio(struct mpi3mr_cam_softc *cam_sc, union ccb *ccb)
 		xpt_done(ccb);
 		return;
 	}
+
+	if (mpi3mr_block_sata_cmd(targ, ccb))
+		return;
 
 	if (mpi3mr_atomic_read(&targ->block_io) ||
 		(sc->reset_in_progress == 1) || (sc->prepare_for_reset == 1)) {
@@ -1078,6 +1176,17 @@ mpi3mr_action_scsiio(struct mpi3mr_cam_softc *cam_sc, union ccb *ccb)
 		break;
 	}
 
+	if (csio->cdb_len > sizeof(req->CDB.CDB32)) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "%s: cdb_len %u exceeds CDB32 capacity (%zu), "
+		    "rejecting CCB\n", __func__, csio->cdb_len,
+		    sizeof(req->CDB.CDB32));
+		ccb->ccb_h.status = CAM_REQ_INVALID;
+		xpt_done(ccb);
+		mpi3mr_release_command(cm);
+		return;
+	}
+
 	if (csio->cdb_len > 16)
 		mpi_control |= MPI3_SCSIIO_FLAGS_CDB_GREATER_THAN_16;
 
@@ -1121,11 +1230,22 @@ mpi3mr_action_scsiio(struct mpi3mr_cam_softc *cam_sc, union ccb *ccb)
 		KASSERT(csio->cdb_len <= IOCDBLEN,
 		    ("cdb_len %d is greater than IOCDBLEN but CAM_CDB_POINTER "
 		    "is not set", csio->cdb_len));
+		if (csio->cdb_len > IOCDBLEN) {
+			mpi3mr_dprint(sc, MPI3MR_ERROR,
+			    "%s: cdb_len %u exceeds inline CDB capacity (%d) "
+			    "without CAM_CDB_POINTER set, rejecting CCB\n",
+			    __func__, csio->cdb_len, IOCDBLEN);
+			ccb->ccb_h.status = CAM_REQ_INVALID;
+			xpt_done(ccb);
+			mpi3mr_release_command(cm);
+			return;
+		}
 		bcopy(csio->cdb_io.cdb_bytes, &req->CDB.CDB32[0],csio->cdb_len);
 	}
 
 	cm->length = csio->dxfer_len;
 	cm->targ = targ;
+	cm->targ_dev_handle = targ->dev_handle;
 	int_to_lun(csio->ccb_h.target_lun, req->LUN);
 	cm->ccb = ccb;
 	csio->ccb_h.qos.sim_data = sbinuptime();
@@ -1547,12 +1667,12 @@ static void
 mpi3mr_freeup_events(struct mpi3mr_softc *sc)
 {
 	struct mpi3mr_fw_event_work *fw_event = NULL;
-	mtx_lock(&sc->mpi3mr_mtx);
+	mtx_lock(&sc->fwevt_lock);
 	while ((fw_event = TAILQ_FIRST(&sc->cam_sc->ev_queue)) != NULL) {
 		TAILQ_REMOVE(&sc->cam_sc->ev_queue, fw_event, ev_link);
 		mpi3mr_fw_event_free(sc, fw_event);
 	}
-	mtx_unlock(&sc->mpi3mr_mtx);
+	mtx_unlock(&sc->fwevt_lock);
 }
 
 static void
@@ -1819,7 +1939,7 @@ void mpi3mr_add_device(struct mpi3mr_softc *sc, U16 per_id)
 
 	if (!target->exposed_to_os && !sc->reset_in_progress) {
 		mpi3mr_rescan_target(sc, target);
-		mpi3mr_dprint(sc, MPI3MR_INFO,
+		mpi3mr_dprint(sc, MPI3MR_EVENT,
 			"Added device persistent_id: %d dev_handle: %d\n", per_id, target->dev_handle);
 		target->exposed_to_os = 1;
 	}
@@ -1832,7 +1952,6 @@ int mpi3mr_remove_device_from_os(struct mpi3mr_softc *sc, U16 handle)
 {
 	int retval = 0;
 	struct mpi3mr_target *target;
-	unsigned int target_outstanding;
 
 	mpi3mr_dprint(sc, MPI3MR_EVENT,
 		"Removing Device (dev_handle: %d)\n", handle);
@@ -1841,8 +1960,8 @@ int mpi3mr_remove_device_from_os(struct mpi3mr_softc *sc, U16 handle)
 	
 	if (!target) {
 		mpi3mr_dprint(sc, MPI3MR_INFO,
-			"Device (persistent_id: %d dev_handle: %d) is already removed from driver's list\n",
-			target->per_id, handle);
+			"Device (dev_handle: %d) is already removed from driver's list\n",
+			handle);
 		mpi3mr_rescan_target(sc, NULL);
 		retval = -1;
 		goto out;
@@ -1850,22 +1969,50 @@ int mpi3mr_remove_device_from_os(struct mpi3mr_softc *sc, U16 handle)
 
 	target->flags |= MPI3MRSAS_TARGET_INREMOVAL;
 
-	target_outstanding = mpi3mr_atomic_read(&target->outstanding);
-	if (target_outstanding) {
-		mpi3mr_dprint(sc, MPI3MR_ERROR, "there are [%2d] outstanding IOs on target: %d "
-			      "Poll reply queue once\n", target_outstanding, target->per_id);
- 		mpi3mr_poll_pend_io_completions(sc);
-		target_outstanding = mpi3mr_atomic_read(&target->outstanding);
-		if (target_outstanding) {
-			target_outstanding = mpi3mr_atomic_read(&target->outstanding);
-			mpi3mr_dprint(sc, MPI3MR_ERROR, "[%2d] outstanding IOs present on target: %d "
-			    "despite poll\n", target_outstanding, target->per_id);
+	if (mpi3mr_atomic_read(&target->outstanding)) {
+		int wait_loops;
+		/* ~2 seconds total: 100 * (hz/50) ticks */
+		const int max_wait_loops = 100;
+		const int wait_ticks = (hz / 50) > 0 ? (hz / 50) : 1;
+
+		mpi3mr_dprint(sc, MPI3MR_EVENT,
+		    "there are [%2d] outstanding IOs on target: %d, "
+		    "Poll reply queue once\n",
+		    mpi3mr_atomic_read(&target->outstanding), target->per_id);
+		mpi3mr_poll_pend_io_completions(sc);
+		mpi3mr_dprint(sc, MPI3MR_EVENT,
+		    "after poll: [%2d] outstanding on target: %d\n",
+		    mpi3mr_atomic_read(&target->outstanding), target->per_id);
+		if (mpi3mr_atomic_read(&target->outstanding)) {
+			mpi3mr_dprint(sc, MPI3MR_EVENT,
+			    "[%2d] outstanding IOs present on target: %d "
+			    "despite poll, waiting and retrying\n",
+			    mpi3mr_atomic_read(&target->outstanding),
+			    target->per_id);
+			for (wait_loops = 0; wait_loops < max_wait_loops &&
+			    mpi3mr_atomic_read(&target->outstanding) != 0;
+			    wait_loops++) {
+				pause("mpi3mr_drain", wait_ticks);
+				mpi3mr_poll_pend_io_completions(sc);
+				mpi3mr_dprint(sc, MPI3MR_EVENT,
+				    "after poll (loop %d): [%2d] outstanding on "
+				    "target: %d\n",
+				    wait_loops + 1,
+				    mpi3mr_atomic_read(&target->outstanding),
+				    target->per_id);
+			}
+			if (mpi3mr_atomic_read(&target->outstanding))
+				mpi3mr_dprint(sc, MPI3MR_EVENT,
+				    "[%2d] outstanding IOs still on target: %d "
+				    "after wait\n",
+				    mpi3mr_atomic_read(&target->outstanding),
+				    target->per_id);
 		}
- 	}
+	}
 
 	if (target->exposed_to_os && !sc->reset_in_progress) {
 		mpi3mr_rescan_target(sc, target);
-		mpi3mr_dprint(sc, MPI3MR_INFO,
+		mpi3mr_dprint(sc, MPI3MR_EVENT,
 			"Removed device(persistent_id: %d dev_handle: %d)\n", target->per_id, handle);
 		target->exposed_to_os = 0;
 	}
@@ -1878,11 +2025,22 @@ out:
 void mpi3mr_remove_device_from_list(struct mpi3mr_softc *sc,
 	struct mpi3mr_target *target, bool must_delete)
 {
-	if ((must_delete == false) &&
-	    (target->state != MPI3MR_DEV_REMOVE_HS_COMPLETED))
-		return;
+	if (must_delete == false) {
+		if ((target->state != MPI3MR_DEV_REMOVE_HS_COMPLETED) &&
+		    (!target->dev_removed))
+			return;
+	}
 
 	mtx_lock_spin(&sc->target_lock);
+	if (mpi3mr_atomic_read(&target->outstanding) > 0) {
+		target->pending_remove = true;
+		mtx_unlock_spin(&sc->target_lock);
+		mpi3mr_dprint(sc, MPI3MR_INFO,
+		    "%s: target %d has [%2d] outstanding IOs, deferring list removal\n",
+		    __func__, target->per_id,
+		    mpi3mr_atomic_read(&target->outstanding));
+		return;
+	}
 	TAILQ_REMOVE(&sc->cam_sc->tgt_list, target, tgt_next);
 	mtx_unlock_spin(&sc->target_lock);
 
@@ -1914,6 +2072,13 @@ static void mpi3mr_devstatuschg_evt_bh(struct mpi3mr_softc *sc,
 	
 
 
+	if (fwevt->event_data_size < sizeof(Mpi3EventDataDeviceStatusChange_t)) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "%s: DEVICE_STATUS_CHANGE event data too small (%u < %zu)\n",
+		    __func__, fwevt->event_data_size,
+		    sizeof(Mpi3EventDataDeviceStatusChange_t));
+		return;
+	}
 	dev_handle = le16toh(evtdata->DevHandle);
 	mpi3mr_dprint(sc, MPI3MR_INFO,
 	    "%s :device status change: handle(0x%04x): reason code(0x%x)\n",
@@ -1930,7 +2095,7 @@ static void mpi3mr_devstatuschg_evt_bh(struct mpi3mr_softc *sc,
 		cleanup = 1;
 		break;
 	default:
-		mpi3mr_dprint(sc, MPI3MR_INFO, "%s :Unhandled reason code(0x%x)\n", __func__,
+		mpi3mr_dprint(sc, MPI3MR_XINFO, "%s :Unhandled reason code(0x%x)\n", __func__,
 		    evtdata->ReasonCode);
 		break;
 	}
@@ -2003,11 +2168,25 @@ mpi3mr_fw_work(struct mpi3mr_softc *sc, struct mpi3mr_fw_event_work *fw_event)
 	{
 		Mpi3DevicePage0_t *dev_pg0 =
 			(Mpi3DevicePage0_t *) fw_event->event_data;
-		mpi3mr_add_device(sc, dev_pg0->PersistentID);
+		if (fw_event->event_data_size < sizeof(Mpi3DevicePage0_t)) {
+			mpi3mr_dprint(sc, MPI3MR_ERROR,
+			    "%s: DEVICE_ADDED event data too small (%u < %zu)\n",
+			    __func__, fw_event->event_data_size,
+			    sizeof(Mpi3DevicePage0_t));
+			break;
+		}
+		mpi3mr_add_device(sc, le16toh(dev_pg0->PersistentID));
 		break;
 	}
 	case MPI3_EVENT_DEVICE_INFO_CHANGED:
 	{
+		if (fw_event->event_data_size < sizeof(Mpi3DevicePage0_t)) {
+			mpi3mr_dprint(sc, MPI3MR_ERROR,
+			    "%s: DEVICE_INFO_CHANGED event data too small (%u < %zu)\n",
+			    __func__, fw_event->event_data_size,
+			    sizeof(Mpi3DevicePage0_t));
+			break;
+		}
 		mpi3mr_devinfochg_evt_bh(sc,
 		    (Mpi3DevicePage0_t *) fw_event->event_data);
 		break;
@@ -2087,6 +2266,12 @@ mpi3mr_cam_attach(struct mpi3mr_softc *sc)
 	mpi3mr_dprint(sc, MPI3MR_XINFO, "Starting CAM Attach\n");
 
 	cam_sc = malloc(sizeof(struct mpi3mr_cam_softc), M_MPI3MR, M_WAITOK|M_ZERO);
+	if (!cam_sc) {
+		mpi3mr_dprint(sc, MPI3MR_ERROR,
+		    "Failed to allocate memory for controller CAM instance\n");
+		return (ENOMEM);
+	}
+
 	cam_sc->maxtargets = sc->facts.max_perids + 1;
 
 	TAILQ_INIT(&cam_sc->tgt_list);
