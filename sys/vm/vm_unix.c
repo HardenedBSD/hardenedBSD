@@ -53,7 +53,7 @@
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
 #include <sys/systm.h>
-#if defined(__amd64__) || defined(__i386__) /* for i386_read_exec */
+#if defined(__amd64__) /* for i386_read_exec */
 #include <machine/md_var.h>
 #endif
 

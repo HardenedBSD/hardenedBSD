@@ -12,8 +12,6 @@ SUBDIR_PARALLEL=
 SUBDIR=${MODULES_OVERRIDE}
 .else
 SUBDIR=	\
-	${_3dfx} \
-	${_3dfx_linux} \
 	${_aac} \
 	${_aacraid} \
 	accf_data \
@@ -133,8 +131,6 @@ SUBDIR=	\
 	${_fxp} \
 	gem \
 	geom \
-	${_glxiic} \
-	${_glxsb} \
 	gpio \
 	${_gve} \
 	${_hfsts} \
@@ -333,7 +329,6 @@ SUBDIR=	\
 	procfs \
 	proto \
 	pseudofs \
-	${_pst} \
 	${_pt} \
 	pty  \
 	puc \
@@ -368,7 +363,6 @@ SUBDIR=	\
 	${_s3} \
 	${_safe} \
 	safexcel \
-	${_sbni} \
 	scc \
 	${_sctp} \
 	sdhci \
@@ -430,7 +424,6 @@ SUBDIR=	\
 	${_vmm} \
 	${_vmware} \
 	vr \
-	vte \
 	${_wbwd} \
 	${_wdatwd} \
 	wlan \
@@ -545,12 +538,12 @@ SUBDIR+=	fdt
 
 # Linuxulator
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
-    ${MACHINE_CPUARCH} == "i386" || ${MACHINE_ARCH:Mpowerpc64*}
+    ${MACHINE_ARCH:Mpowerpc64*}
 SUBDIR+=	linprocfs
 SUBDIR+=	linsysfs
 SUBDIR+=	linux_ntsync
 .endif
-.if ${MACHINE_CPUARCH} == "amd64" || ${MACHINE_CPUARCH} == "i386"
+.if ${MACHINE_CPUARCH} == "amd64"
 SUBDIR+=	linux
 .endif
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || ${MACHINE_ARCH:Mpowerpc64*}
@@ -560,7 +553,7 @@ SUBDIR+=	linux_common
 
 # LinuxKPI based wireless drivers.
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
-    ${MACHINE_CPUARCH} == "i386" || ${MACHINE_CPUARCH} == "riscv"
+    ${MACHINE_CPUARCH} == "riscv"
 _iwlwifi=	iwlwifi
 _rtw88=		rtw88
 # rtw89 currently cannot be compiled without ACPI (seems also broken in Linux).
@@ -581,8 +574,18 @@ _rdma=		rdma
 .endif
 
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
-    ${MACHINE_CPUARCH} == "i386" || ${MACHINE_ARCH:Mpowerpc64*} != ""
+    ${MACHINE_ARCH:Mpowerpc64*} != ""
+_ice=		ice
+.if ${MK_SOURCELESS_UCODE} != "no"
+_ice_ddp=	ice_ddp
+.endif
 _ipmi=		ipmi
+.if ${MK_OFED} != "no" || defined(ALL_MODULES)
+.if ${MK_INET_SUPPORT} != "no" && ${MK_INET6_SUPPORT} != "no"
+_irdma=		irdma
+.endif
+.endif
+_ixl=		ixl
 _mlx4=		mlx4
 _mlx5=		mlx5
 .if (${MK_INET_SUPPORT} != "no" && ${MK_INET6_SUPPORT} != "no") || \
@@ -596,19 +599,19 @@ _mlx5ib=	mlx5ib
 .endif
 .endif
 
-.if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
-    ${MACHINE_CPUARCH} == "i386"
+.if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64"
 _acpi=		acpi
 _aq=		aq
 _ena=		ena
 _gve=		gve
+_hwt=		hwt
 _igc=		igc
+_ufshci=	ufshci
 _vmware=	vmware
 .endif
 
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
-    ${MACHINE_CPUARCH} == "i386" || ${MACHINE_ARCH} == "armv7" || \
-	${MACHINE_ARCH:Mpowerpc64*} != ""
+    ${MACHINE_ARCH} == "armv7" || ${MACHINE_ARCH:Mpowerpc64*} != ""
 _ossl=		ossl
 .endif
 
@@ -682,20 +685,6 @@ _mpi3mr=mpi3mr
 _genet=		genet
 .endif
 
-.if ${MACHINE_CPUARCH} == "amd64" || ${MACHINE_CPUARCH} == "aarch64" || \
-	${MACHINE_ARCH:Mpowerpc64*} != ""
-_ice=		ice
-.if ${MK_SOURCELESS_UCODE} != "no"
-_ice_ddp=	ice_ddp
-.endif
-.if ${MK_OFED} != "no" || defined(ALL_MODULES)
-.if ${MK_INET_SUPPORT} != "no" && ${MK_INET6_SUPPORT} != "no"
-_irdma=		irdma
-.endif
-.endif
-_ixl=		ixl
-.endif
-
 .if ${MACHINE_CPUARCH} == "aarch64"
 _spe=		spe
 .endif
@@ -757,65 +746,52 @@ _rockchip=	rockchip
 _imx=		imx
 .endif
 
-.if ${MACHINE_CPUARCH} == "i386" || ${MACHINE_CPUARCH} == "amd64"
-_agp=		agp
-_bios=		bios
-.if ${MK_SOURCELESS_UCODE} != "no"
-_bxe=		bxe
-.endif
-_cardbus=	cardbus
-_cbb=		cbb
-_cpuctl=	cpuctl
-_cpufreq=	cpufreq
-_dpms=		dpms
-_em=		em
-_et=		et
-_ftgpio=	ftgpio
-_ftwd=		ftwd
-_exca=		exca
-_io=		io
-_itwd=		itwd
-_ix=		ix
-_ixv=		ixv
-.if ${MK_SOURCELESS_UCODE} != "no"
-_lio=		lio
-.endif
-_mana=		mana
-_nctgpio=	nctgpio
-_ncthwm=	ncthwm
-_ntb=		ntb
-_ocs_fc=	ocs_fc
-_p2sb=		p2sb
-_qat_c2xxx=	qat_c2xxx
-_qat_c2xxxfw=	qat_c2xxxfw
-_safe=		safe
-_speaker=	speaker
-_splash=	splash
-_syscons=	syscons
-_wbwd=		wbwd
-_wdatwd=	wdatwd
-
+.if ${MACHINE_CPUARCH} == "amd64"
 _aac=		aac
 _aacraid=	aacraid
 _adlngpio=	adlngpio
 .if ${MK_CRYPT} != "no" || defined(ALL_MODULES)
 _aesni=		aesni
 .endif
+_agp=		agp
 _amd_ecc_inject=amd_ecc_inject
+_amdgpio=	amdgpio
 _amdsmu=	amdsmu
 _amdsbwd=	amdsbwd
 _amdsmn=	amdsmn
 _amdtemp=	amdtemp
+.if !empty(COMPAT_FREEBSD32_ENABLED)
+_aout=		aout
+.endif
+_apple_bce=	apple_bce
 _arcmsr=	arcmsr
+_asmc=		asmc
+_bios=		bios
 .if ${MK_CRYPT} != "no" || defined(ALL_MODULES)
 _blake2=	blake2
 .endif
+.if ${MK_SOURCELESS_UCODE} != "no"
+_bxe=		bxe
+.endif
 _bytgpio=	bytgpio
+_cardbus=	cardbus
+_cbb=		cbb
+_ccp=		ccp
 _chvgpio=	chvgpio
 _ciss=		ciss
 _chromebook_platform=	chromebook_platform
 _coreboot=	coreboot
 _coretemp=	coretemp
+_cpuctl=	cpuctl
+_cpufreq=	cpufreq
+_dpms=		dpms
+_em=		em
+_enic=		enic
+_et=		et
+_exca=		exca
+_ftgpio=	ftgpio
+_ftwd=		ftwd
+_hfsts=		hfsts
 .if ${MK_SOURCELESS_HOST} != "no" && empty(KCSAN_ENABLED)
 _hpt27xx=	hpt27xx
 .endif
@@ -826,37 +802,86 @@ _hptnr=		hptnr
 _hptrr=		hptrr
 .endif
 _hyperv=	hyperv
+_iavf=		iavf
 _ichwd=		ichwd
 _ida=		ida
 _intel_pmc=	intel_pmc
 _intelspi=	intelspi
+_io=		io
+_ioat=		ioat
 _ips=		ips
 _isci=		isci
+_itwd=		itwd
 _ipw=		ipw
+.if ${MK_SOURCELESS_UCODE} != "no"
+_ipwfw=		ipwfw
+.endif
 _iwi=		iwi
+.if ${MK_SOURCELESS_UCODE} != "no"
+_iwifw=		iwifw
+.endif
 _iwm=		iwm
 _iwn=		iwn
 .if ${MK_SOURCELESS_UCODE} != "no"
-_ipwfw=		ipwfw
-_iwifw=		iwifw
 _iwnfw=		iwnfw
 .endif
+_iwx=		iwx
+_ix=		ix
+_ixl=		ixl
+_ixv=		ixv
+.if ${MK_SOURCELESS_UCODE} != "no"
+_lio=		lio
+.endif
+_mana=		mana
+_nctgpio=	nctgpio
+_ncthwm=	ncthwm
 _nfe=		nfe
+_ntb=		ntb
+_nvdimm=	nvdimm
 _nvram=		nvram
+_ocs_fc=	ocs_fc
 .if ${MK_CRYPT} != "no" || defined(ALL_MODULES)
 _padlock=	padlock
 _padlock_rng=	padlock_rng
+.endif
+_p2sb=		p2sb
+_pchtherm =	pchtherm
+_pms=		pms
+_pt=		pt
+.if ${MK_CRYPT} != "no" || defined(ALL_MODULES)
 _rdrand_rng=	rdrand_rng
 _rdseed_rng=	rdseed_rng
 .endif
-_pchtherm = pchtherm
+_qat=		qat
+.if ${MK_SOURCELESS_UCODE} != "no"
+_qatfw=		qatfw
+.endif
+_qat_c2xxx=	qat_c2xxx
+_qat_c2xxxfw=	qat_c2xxxfw
+_qlxge=		qlxge
+_qlxgb=		qlxgb
+.if ${MK_SOURCELESS_UCODE} != "no"
+_qlxgbe=	qlxgbe
+_qlnx=		qlnx
+.endif
 _s3=		s3
+_safe=		safe
 _sdhci_acpi=	sdhci_acpi
+_sfxge=		sfxge
+_sgx=		sgx
+_sgx_linux=	sgx_linux
+_smartpqi=	smartpqi
+_speaker=	speaker
+_splash=	splash
+_sume=		sume
 _superio=	superio
+_syscons=	syscons
 _tglhgpio=	tglhgpio
 _vesa=		vesa
 _viawd=		viawd
 _vmd=		vmd
+_wbwd=		wbwd
+_wdatwd=	wdatwd
 _wpi=		wpi
 .if ${MK_SOURCELESS_UCODE} != "no"
 _wpifw=		wpifw
@@ -867,40 +892,6 @@ _wtap=		wtap
 _x86bios=	x86bios
 .endif
 
-.if ${MACHINE_CPUARCH} == "amd64"
-_amdgpio=	amdgpio
-_apple_bce=	apple_bce
-_asmc=		asmc
-_ccp=		ccp
-_enic=		enic
-_hfsts=		hfsts
-_iavf=		iavf
-_ioat=		ioat
-_iwx=		iwx
-_ixl=		ixl
-_nvdimm=	nvdimm
-_pms=		pms
-_pt=		pt
-_qat=		qat
-.if ${MK_SOURCELESS_UCODE} != "no"
-_qatfw=		qatfw
-.endif
-_qlxge=		qlxge
-_qlxgb=		qlxgb
-_sume=		sume
-.if ${MK_SOURCELESS_UCODE} != "no"
-_qlxgbe=	qlxgbe
-_qlnx=		qlnx
-.endif
-_sfxge=		sfxge
-_smartpqi=	smartpqi
-_p2sb=		p2sb
-.endif
-
-.if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64"
-_hwt=		hwt
-.endif
-
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
     ${MACHINE_CPUARCH} == "riscv"
 .if ${MK_BHYVE} != "no" || defined(ALL_MODULES)
@@ -908,17 +899,6 @@ _hwt=		hwt
 _vmm=		vmm
 .endif
 .endif
-.endif
-
-.if ${MACHINE_CPUARCH} == "i386"
-# XXX some of these can move to the general case when de-i386'ed
-# XXX some of these can move now, but are untested on other architectures.
-_3dfx=		3dfx
-_3dfx_linux=	3dfx_linux
-_glxiic=	glxiic
-_glxsb=		glxsb
-_pst=		pst
-_sbni=		sbni
 .endif
 
 .if ${MACHINE_ARCH} == "armv7"
@@ -956,10 +936,6 @@ _neta=		neta
 # LLVM 10 crashes when building if_malo_pci.c, fixed in LLVM11:
 # https://bugs.llvm.org/show_bug.cgi?id=44351
 _malo=	malo
-.endif
-
-.if ${MACHINE_CPUARCH} == "amd64" || ${MACHINE_CPUARCH} == "aarch64"
-_ufshci=ufshci
 .endif
 
 SUBDIR+=${MODULES_EXTRA}

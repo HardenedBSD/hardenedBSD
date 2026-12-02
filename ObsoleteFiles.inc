@@ -51,6 +51,107 @@
 #   xargs -n1 | sort | uniq -d;
 # done
 
+# 20261201: mbuf_test removed
+OLD_FILES+=usr/tests/sys/sys/mbuf_test
+
+# 20261201: Removal of pnpinfo(8)
+OLD_FILES+=usr/share/man/man8/pnpinfo.8.gz
+OLD_FILES+=usr/sbin/pnpinfo
+
+# 20261201: Removal of i386 kernel and i386-only drivers
+.if ${MACHINE} == "i386"
+OLD_FILES+=usr/include/machine/acpica_machdep.h
+OLD_FILES+=usr/include/machine/apm_segments.h
+OLD_FILES+=usr/include/machine/bus.h
+OLD_FILES+=usr/include/machine/bus_dma.h
+OLD_FILES+=usr/include/machine/clock.h
+OLD_FILES+=usr/include/machine/cputypes.h
+OLD_FILES+=usr/include/machine/db_machdep.h
+OLD_FILES+=usr/include/machine/dump.h
+OLD_FILES+=usr/include/machine/elan_mmcr.h
+OLD_FILES+=usr/include/machine/fdt.h
+OLD_FILES+=usr/include/machine/fpu.h
+OLD_FILES+=usr/include/machine/frame.h
+OLD_FILES+=usr/include/machine/gdb_machdep.h
+OLD_FILES+=usr/include/machine/in_cksum.h
+OLD_FILES+=usr/include/machine/intr_machdep.h
+OLD_FILES+=usr/include/machine/iodev.h
+OLD_FILES+=usr/include/machine/iommu.h
+OLD_FILES+=usr/include/machine/kdb.h
+OLD_FILES+=usr/include/machine/kexec.h
+OLD_FILES+=usr/include/machine/md_var.h
+OLD_FILES+=usr/include/machine/memdev.h
+OLD_FILES+=usr/include/machine/nexusvar.h
+OLD_FILES+=usr/include/machine/ofw_machdep.h
+OLD_FILES+=usr/include/machine/pcb_ext.h
+OLD_FILES+=usr/include/machine/pci_cfgreg.h
+OLD_FILES+=usr/include/machine/pmap_base.h
+OLD_FILES+=usr/include/machine/pmap_nopae.h
+OLD_FILES+=usr/include/machine/resource.h
+OLD_FILES+=usr/include/machine/sf_buf.h
+OLD_FILES+=usr/include/machine/smapi.h
+OLD_FILES+=usr/include/machine/smp.h
+OLD_FILES+=usr/include/machine/tss.h
+.endif
+OLD_FILES+=usr/include/i386/md_var.h
+OLD_FILES+=usr/share/man/man4/i386/CPU_ELAN.4.gz
+OLD_FILES+=usr/share/man/man4/i386/CPU_SOEKRIS.4.gz
+OLD_FILES+=usr/share/man/man4/i386/PAE.4.gz
+OLD_FILES+=usr/share/man/man4/i386/longrun.4.gz
+OLD_FILES+=usr/share/man/man4/i386/npx.4.gz
+OLD_FILES+=usr/share/man/man4/i386/pae.4.gz
+OLD_FILES+=usr/share/man/man4/i386/pnp.4.gz
+OLD_FILES+=usr/share/man/man4/i386/pnpbios.4.gz
+OLD_FILES+=usr/share/man/man4/i386/smapi.4.gz
+OLD_DIRS+=usr/share/man/man4/i386
+OLD_FILES+=usr/share/man/man4/CPU_ELAN.4.gz
+OLD_FILES+=usr/share/man/man4/CPU_SOEKRIS.4.gz
+OLD_FILES+=usr/share/man/man4/PAE.4.gz
+OLD_FILES+=usr/share/man/man4/longrun.4.gz
+OLD_FILES+=usr/share/man/man4/npx.4.gz
+OLD_FILES+=usr/share/man/man4/pae.4.gz
+OLD_FILES+=usr/share/man/man4/pnp.4.gz
+OLD_FILES+=usr/share/man/man4/pnpbios.4.gz
+OLD_FILES+=usr/share/man/man4/smapi.4.gz
+
+# 20261201: Retire glxsb(4)
+OLD_FILES+=usr/share/man/man4/i386/glxsb.4.gz
+OLD_FILES+=usr/share/man/man4/glxsb.4.gz
+
+# 20261201: Retire glxiic(4)
+OLD_FILES+=usr/share/man/man4/i386/glxiic.4.gz
+OLD_FILES+=usr/share/man/man4/glxiic.4.gz
+
+# 20261201: Retire vte(4)
+OLD_FILES+=usr/share/man/man4/vte.4.gz
+OLD_FILES+=usr/share/man/man4/if_vte.4.gz
+
+# 20261201: Retire vpd(4)
+OLD_FILES+=usr/share/man/man4/i386/vpd.4.gz
+OLD_FILES+=usr/share/man/man4/vpd.4.gz
+
+# 20261201: Retire sbni(4)
+OLD_FILES+=usr/share/man/man4/i386/if_sbni.4.gz
+OLD_FILES+=usr/share/man/man4/i386/sbni.4.gz
+OLD_FILES+=usr/share/man/man4/if_sbni.4.gz
+OLD_FILES+=usr/share/man/man4/sbni.4.gz
+
+# 20261201: Retire pst(4)
+OLD_FILES+=usr/share/man/man4/pst.4.gz
+
+# 20261201: Retire pcf(4)
+OLD_FILES+=usr/share/man/man4/pcf.4.gz
+
+# 20261201: Retire pbio(4)
+OLD_FILES+=usr/include/dev/pbio/pbioio.h
+OLD_DIRS+=usr/include/dev/pbio
+OLD_FILES+=usr/share/man/man4/i386/pbio.4.gz
+OLD_FILES+=usr/share/man/man4/pbio.4.gz
+
+# 20261201: Retire tdfx(4)
+OLD_FILES+=usr/share/man/man4/tdfx.4.gz
+OLD_FILES+=usr/share/man/man4/tdfx_linux.4.gz
+
 # 20261120: uefisign(8) -> efisign(8) collateral damage
 OLD_FILES+=usr/share/examples/uefisign/uefikeys
 OLD_DIRS+=usr/share/examples/uefisign

@@ -722,7 +722,6 @@ IOMMU			opt_iommu.h
 
 # ISA support
 DEV_ISA			opt_isa.h
-ISAPNP			opt_dontuse.h
 
 # various 'device presence' options
 DEV_BPF			opt_bpf.h
@@ -949,6 +948,7 @@ RCTL		opt_global.h
 
 # HardenedBSD general hardening features
 HARDEN_KLD	opt_pax.h
+HBSD_FILESYSTEM_HARDENING		opt_pax.h
 
 # PaX-inspired hardening features
 PAX		opt_pax.h

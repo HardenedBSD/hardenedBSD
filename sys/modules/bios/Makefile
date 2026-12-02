@@ -1,9 +1,5 @@
 #
 
-SUBDIR=	smbios vpd
-
-.if ${MACHINE_ARCH} == "i386"
-SUBDIR+=	smapi
-.endif
+SUBDIR=	smbios
 
 .include <bsd.subdir.mk>

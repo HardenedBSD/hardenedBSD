@@ -78,8 +78,8 @@ __DEFAULT_YES_OPTIONS+=	RETPOLINE
 __DEFAULT_NO_OPTIONS+=	RETPOLINE
 .endif
 
-# EFI doesn't exist on powerpc and is broken on i386
-.if ${MACHINE:Mpowerpc} || ${MACHINE} == "i386"
+# EFI doesn't exist on powerpc
+.if ${MACHINE:Mpowerpc}
 BROKEN_OPTIONS+=EFI
 .endif
 
@@ -88,7 +88,7 @@ BROKEN_OPTIONS+=EFI
 BROKEN_OPTIONS+=KERNEL_BIN
 .endif
 
-.if ${MACHINE_CPUARCH} == "i386" || ${MACHINE_CPUARCH} == "amd64"
+.if ${MACHINE_CPUARCH} == "amd64"
 __DEFAULT_NO_OPTIONS += FDT
 .else
 __DEFAULT_YES_OPTIONS += FDT
