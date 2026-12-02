@@ -1,0 +1,9 @@
+#
+# HARDENEDBSD -- Main HardenedBSD kernel configuration
+
+include GENERIC
+include HARDENEDBSD-CORE
+
+ident		HARDENEDBSD-KMSAN
+
+options KMSAN
