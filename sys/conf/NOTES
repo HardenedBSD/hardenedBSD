@@ -2868,6 +2868,7 @@ options 	PAX_SYSCTLS	# Run-time settings for PAX and Hardening
 options 	PAX_JAIL_SUPPORT	# Allow to override PAX settings per jail
 options 	PAX_INSECURE_MODE	# Allow to override INVARIANTS enforcements
 options 	HBSD_DEBUG
+options 	HBSD_FILESYSTEM_HARDENING	# Harden filesystem internals
 
 # zstd support
 # This enables support for Zstandard compression for core dumps,
