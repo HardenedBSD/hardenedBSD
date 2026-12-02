@@ -234,14 +234,14 @@ struct ieee80211_node {
 	struct ieee80211_key	ni_ucastkey;	/* unicast key */
 
 	/* hardware */
-	uint32_t		ni_avgrssi;	/* recv ssi state */
-	int8_t			ni_noise;	/* noise floor */
+	net80211_avgrssi_t	ni_avgrssi;	/* recv ssi state */
+	net80211_nf_t		ni_noise;	/* noise floor */
 
 	/* mimo statistics */
-	uint32_t		ni_mimo_rssi_ctl[IEEE80211_MAX_CHAINS];
-	uint32_t		ni_mimo_rssi_ext[IEEE80211_MAX_CHAINS];
-	uint8_t			ni_mimo_noise_ctl[IEEE80211_MAX_CHAINS];
-	uint8_t			ni_mimo_noise_ext[IEEE80211_MAX_CHAINS];
+	net80211_avgrssi_t	ni_mimo_rssi_ctl[IEEE80211_MAX_CHAINS];
+	net80211_avgrssi_t	ni_mimo_rssi_ext[IEEE80211_MAX_CHAINS];
+	net80211_nf_t		ni_mimo_noise_ctl[IEEE80211_MAX_CHAINS];
+	net80211_nf_t		ni_mimo_noise_ext[IEEE80211_MAX_CHAINS];
 	uint8_t			ni_mimo_chains;
 
 	/* header */
@@ -359,10 +359,14 @@ MALLOC_DECLARE(M_80211_NODE_IE);
  * each sample incorporated with IEEE80211_RSSI_LPF.  Use IEEE80211_RSSI_GET
  * to extract the current value.
  *
- * Note that we assume rssi data are in the range [-127..127] and we
+ * Note that we assume and cap rssi data are in the range [-127..127] and we
  * discard values <-20.  This is consistent with assumptions throughout
  * net80211 that signal strength data are in .5 dBm units relative to
  * the current noise floor (linear, not log).
+ *
+ * Note: this doesn't take into account ieee80211_rssi_t and whatever size
+ * it is.  It currenly assumes the input rssi is an int8_t so the math is
+ * bounded to fit in a uint32_t.
  */
 #define IEEE80211_RSSI_LPF_LEN		10
 #define	IEEE80211_RSSI_DUMMY_MARKER	127
@@ -373,7 +377,7 @@ MALLOC_DECLARE(M_80211_NODE_IE);
     (((x) != IEEE80211_RSSI_DUMMY_MARKER) ? (((x) * ((len) - 1) + (y)) / (len)) : (y))
 #define IEEE80211_RSSI_LPF(x, y) do {					\
     if ((y) >= -20) {							\
-    	x = _IEEE80211_RSSI_LPF((x), IEEE80211_RSSI_IN((y)), 		\
+	x = _IEEE80211_RSSI_LPF((x), IEEE80211_RSSI_IN((MIN(y, 127))),	\
 		IEEE80211_RSSI_LPF_LEN);				\
     }									\
 } while (0)
@@ -381,6 +385,10 @@ MALLOC_DECLARE(M_80211_NODE_IE);
 	((((x) % (mul)) >= ((mul)/2)) ? ((x) + ((mul) - 1)) / (mul) : (x)/(mul))
 #define	IEEE80211_RSSI_GET(x) \
 	IEEE80211_RSSI_EP_RND(x, IEEE80211_RSSI_EP_MULTIPLIER)
+#define	IEEE80211_RSSI_LPF_INIT(x)					\
+		do {							\
+			(x) = IEEE80211_RSSI_DUMMY_MARKER;		\
+		} while (0)
 
 void	ieee80211_node_attach(struct ieee80211com *);
 void	ieee80211_node_lateattach(struct ieee80211com *);
@@ -529,7 +537,8 @@ struct ieee80211_node *ieee80211_add_neighbor(struct ieee80211vap *,
 void	ieee80211_node_join(struct ieee80211_node *,int);
 void	ieee80211_node_leave(struct ieee80211_node *);
 net80211_rssi_t	ieee80211_getrssi(struct ieee80211vap *);
-void	ieee80211_getsignal(struct ieee80211vap *, net80211_rssi_t *, int8_t *);
+void	ieee80211_getsignal(struct ieee80211vap *, net80211_rssi_t *,
+	    net80211_nf_t *);
 
 /* TX sequence space related routines */
 ieee80211_seq	ieee80211_tx_seqno_fetch_incr(struct ieee80211_node *,
