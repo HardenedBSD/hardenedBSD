@@ -72,16 +72,10 @@ __DEFAULT_NO_OPTIONS = \
 BROKEN_OPTIONS+= OFED
 .endif
 
-<<<<<<< HEAD
 .if ${MACHINE_CPUARCH} == "amd64"
 __DEFAULT_YES_OPTIONS+=	RETPOLINE
 .else
 __DEFAULT_NO_OPTIONS+=	RETPOLINE
-=======
-# Things that don't work based on toolchain support.
-.if ${MACHINE} != "amd64"
-BROKEN_OPTIONS+= KERNEL_RETPOLINE
->>>>>>> rad/freebsd/current/main
 .endif
 
 # EFI doesn't exist on powerpc

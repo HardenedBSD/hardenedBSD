@@ -746,48 +746,7 @@ _rockchip=	rockchip
 _imx=		imx
 .endif
 
-<<<<<<< HEAD
-.if ${MACHINE_CPUARCH} == "i386" || ${MACHINE_CPUARCH} == "amd64"
-_agp=		agp
-_bios=		bios
-.if ${MK_SOURCELESS_UCODE} != "no"
-_bxe=		bxe
-.endif
-_cardbus=	cardbus
-_cbb=		cbb
-_cpuctl=	cpuctl
-_cpufreq=	cpufreq
-_dpms=		dpms
-_em=		em
-_et=		et
-_ftgpio=	ftgpio
-_ftwd=		ftwd
-_exca=		exca
-_io=		io
-_itwd=		itwd
-_ix=		ix
-_ixv=		ixv
-.if ${MK_SOURCELESS_UCODE} != "no"
-_lio=		lio
-.endif
-_mana=		mana
-_nctgpio=	nctgpio
-_ncthwm=	ncthwm
-_ntb=		ntb
-_ocs_fc=	ocs_fc
-_p2sb=		p2sb
-_qat_c2xxx=	qat_c2xxx
-_qat_c2xxxfw=	qat_c2xxxfw
-_safe=		safe
-_speaker=	speaker
-_splash=	splash
-_syscons=	syscons
-_wbwd=		wbwd
-_wdatwd=	wdatwd
-
-=======
 .if ${MACHINE_CPUARCH} == "amd64"
->>>>>>> rad/freebsd/current/main
 _aac=		aac
 _aacraid=	aacraid
 _adlngpio=	adlngpio
@@ -933,43 +892,6 @@ _wtap=		wtap
 _x86bios=	x86bios
 .endif
 
-<<<<<<< HEAD
-.if ${MACHINE_CPUARCH} == "amd64"
-_amdgpio=	amdgpio
-_apple_bce=	apple_bce
-_asmc=		asmc
-_ccp=		ccp
-_enic=		enic
-_hfsts=		hfsts
-_iavf=		iavf
-_ioat=		ioat
-_iwx=		iwx
-_ixl=		ixl
-_nvdimm=	nvdimm
-_pms=		pms
-_pt=		pt
-_qat=		qat
-.if ${MK_SOURCELESS_UCODE} != "no"
-_qatfw=		qatfw
-.endif
-_qlxge=		qlxge
-_qlxgb=		qlxgb
-_sume=		sume
-.if ${MK_SOURCELESS_UCODE} != "no"
-_qlxgbe=	qlxgbe
-_qlnx=		qlnx
-.endif
-_sfxge=		sfxge
-_smartpqi=	smartpqi
-_p2sb=		p2sb
-.endif
-
-.if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64"
-_hwt=		hwt
-.endif
-
-=======
->>>>>>> rad/freebsd/current/main
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
     ${MACHINE_CPUARCH} == "riscv"
 .if ${MK_BHYVE} != "no" || defined(ALL_MODULES)

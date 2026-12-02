@@ -177,15 +177,9 @@ kern_break(struct thread *td, uintptr_t *addr)
 		}
 #endif
 		prot = VM_PROT_RW;
-<<<<<<< HEAD
 		maxprot = VM_PROT_ALL;
 #ifdef PAX_NOEXEC
 		pax_noexec_nx(td->td_proc, &prot, &maxprot);
-=======
-#if defined(COMPAT_FREEBSD32) && defined(__amd64__)
-		if (i386_read_exec && SV_PROC_FLAG(td->td_proc, SV_ILP32))
-			prot |= VM_PROT_EXECUTE;
->>>>>>> rad/freebsd/current/main
 #endif
 		rv = vm_map_insert(map, NULL, 0, old, new, prot, maxprot, 0);
 		if (rv == KERN_SUCCESS && (map->flags & MAP_WIREFUTURE) != 0) {
