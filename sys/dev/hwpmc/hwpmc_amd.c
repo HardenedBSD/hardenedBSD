@@ -606,9 +606,14 @@ amd_can_assign_pmc(int ri, struct pmc *pm, const struct pmc_op_pmcallocate *a)
 		return (EXTERROR(EINVAL,
 		    "AMD L3, DF and UMC counters support only system counting"));
 
-	if (((caps & PMC_CAP_PRECISE) != 0) &&
-	    ((pd->pd_caps & PMC_CAP_PRECISE) == 0))
-		return (EINVAL);
+	/*
+	 * pmc_allocate() checks the capabilities against the class only,
+	 * and the class has those of the core counters.
+	 */
+	if ((caps & ~pd->pd_caps) != 0)
+		return (EXTERROR(EINVAL,
+		    "AMD PMC row %ju does not support capabilities %#jx",
+		    (uintmax_t)ri, (uintmax_t)(caps & ~pd->pd_caps)));
 
 	/* PMC_F_EV_PMU: config comes from pmu-events tables. */
 	if ((a->pm_flags & PMC_F_EV_PMU) != 0) {
@@ -621,6 +626,15 @@ amd_can_assign_pmc(int ri, struct pmc *pm, const struct pmc_op_pmcallocate *a)
 			    amd_pmcdesc[ri].pm_subclass, caps))));
 		return (0);
 	}
+
+	/*
+	 * From here: validation for 'legacy' events via amd_event_codes[].
+	 */
+
+	/* The legacy event table has only core events. */
+	if (amd_pmcdesc[ri].pm_subclass != PMC_AMD_SUB_CLASS_CORE)
+		return (EXTERROR(EINVAL,
+		    "AMD L3, DF and UMC counters need a pmu-events event"));
 
 	pe = a->pm_ev;
 	config = allowed_unitmask = 0;
@@ -673,6 +687,10 @@ amd_allocate_pmc(int cpu __unused, int ri, struct pmc *pm,
 		    ri, (uintmax_t)config);
 		return (0);
 	}
+
+	/*
+	 * From here: 'legacy' event configuration via amd_event_codes[].
+	 */
 
 	pe = a->pm_ev;
 	config = allowed_unitmask = 0;
@@ -1638,7 +1656,8 @@ pmc_amd_initialize(void)
 			amd_core_npmcs = EXTPERFMON_CORE_PMCS(regs[1]);
 			amd_df_npmcs = EXTPERFMON_DF_PMCS(regs[1]);
 			amd_umc_npmcs = EXTPERFMON_UMC_PMCS(regs[1]);
-			pmcs_per_umc = amd_umc_npmcs / popcntq(regs[2]);
+			if (regs[2] != 0)
+				pmcs_per_umc = amd_umc_npmcs / popcntq(regs[2]);
 		}
 
 		/*
@@ -1660,6 +1679,8 @@ pmc_amd_initialize(void)
 		amd_l3_npmcs = 0;
 	if ((amd_feature2 & AMDID2_PNXC) == 0)
 		amd_df_npmcs = 0;
+	if (pmcs_per_umc == 0)
+		amd_umc_npmcs = 0;
 
 	pmc_amd_initialize_umc(pmcs_per_umc);
 

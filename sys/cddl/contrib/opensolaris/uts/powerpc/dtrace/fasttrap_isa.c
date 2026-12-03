@@ -37,12 +37,12 @@
 #include <sys/sysent.h>
 
 #define OP(x)	((x) >> 26)
-#define OPX(x)	(((x) >> 2) & 0x3FF)
+#define OPX(x)	(((x) >> 1) & 0x3FF)
 #define OP_BO(x) (((x) & 0x03E00000) >> 21)
 #define OP_BI(x) (((x) & 0x001F0000) >> 16)
 #define OP_RS(x) (((x) & 0x03E00000) >> 21)
 #define OP_RA(x) (((x) & 0x001F0000) >> 16)
-#define OP_RB(x) (((x) & 0x0000F100) >> 11)
+#define OP_RB(x) (((x) & 0x0000F800) >> 11)
 
 int
 fasttrap_tracepoint_install(proc_t *p, fasttrap_tracepoint_t *tp)
@@ -128,9 +128,8 @@ fasttrap_tracepoint_init(proc_t *p, fasttrap_tracepoint_t *tp, uintptr_t pc,
 		break;
 	case 16:
 		tp->ftt_type = FASTTRAP_T_BC;
-		tp->ftt_dest = instr & 0x0000FFFC; /* Extract target address */
-		if (instr & 0x00008000)
-			tp->ftt_dest |= 0xFFFF0000;
+		/* Sign extend the 16-bit target field to the full width. */
+		tp->ftt_dest = (int16_t)(instr & 0x0000FFFC);
 		/* Use as offset if not absolute address. */
 		if (!(instr & 0x02))
 			tp->ftt_dest += pc;
@@ -139,9 +138,9 @@ fasttrap_tracepoint_init(proc_t *p, fasttrap_tracepoint_t *tp, uintptr_t pc,
 		break;
 	case 18:
 		tp->ftt_type = FASTTRAP_T_B;
-		tp->ftt_dest = instr & 0x03FFFFFC; /* Extract target address */
-		if (instr & 0x02000000)
-			tp->ftt_dest |= 0xFC000000;
+		/* Sign extend the 26-bit target field to the full width. */
+		tp->ftt_dest = (int32_t)((instr & 0x03FFFFFC) |
+		    ((instr & 0x02000000) ? 0xFC000000 : 0));
 		/* Use as offset if not absolute address. */
 		if (!(instr & 0x02))
 			tp->ftt_dest += pc;
@@ -154,7 +153,7 @@ fasttrap_tracepoint_init(proc_t *p, fasttrap_tracepoint_t *tp, uintptr_t pc,
 			tp->ftt_bi = OP_BI(instr);
 			break;
 		case 16:	/* bclr */
-			tp->ftt_type = FASTTRAP_T_BCTR;
+			tp->ftt_type = FASTTRAP_T_BLR;
 			tp->ftt_bo = OP_BO(instr);
 			tp->ftt_bi = OP_BI(instr);
 			break;
@@ -166,6 +165,10 @@ fasttrap_tracepoint_init(proc_t *p, fasttrap_tracepoint_t *tp, uintptr_t pc,
 			tp->ftt_type = FASTTRAP_T_NOP;
 		break;
 	};
+
+	/* There is no single step for the common case on powerpc. */
+	if (tp->ftt_type == FASTTRAP_T_COMMON)
+		return (-1);
 
 	/*
 	 * We don't know how this tracepoint is going to be used, but in case
