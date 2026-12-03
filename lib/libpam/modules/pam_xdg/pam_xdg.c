@@ -51,10 +51,6 @@
 
 #define	XDG_MAX_SESSION		100 /* Arbitrary limit because we need one */
 
-#ifndef REMOVEDIR_MAX_RECUR
-#define REMOVEDIR_MAX_RECUR 1000
-#endif
-
 static int
 _pam_xdg_open(pam_handle_t *pamh, int flags __unused,
     int argc __unused, const char *argv[] __unused)
@@ -137,9 +133,8 @@ _pam_xdg_open(pam_handle_t *pamh, int flags __unused,
 	}
 
 	/* Setup the environment variable */
-	runtime_dir = NULL;
 	rv = asprintf(&runtime_dir, "XDG_RUNTIME_DIR=%s/%s", RUNTIME_DIR_PREFIX, user);
-	if (rv < 0 || runtime_dir == NULL) {
+	if (rv < 0) {
 		PAM_VERBOSE_ERROR("asprintf failed %d\n", rv);
 		rv = PAM_SESSION_ERR;
 		goto out;
@@ -153,9 +148,8 @@ _pam_xdg_open(pam_handle_t *pamh, int flags __unused,
 
 	/* Setup the session count file */
 	for (i = 0; i < XDG_MAX_SESSION; i++) {
-		xdg_session_file = NULL;
 		rv = asprintf(&xdg_session_file, "%s/xdg_session.%d", user, i);
-		if (rv < 0 || xdg_session_file == NULL) {
+		if (rv < 0) {
 			PAM_VERBOSE_ERROR("asprintf failed %d\n", rv);
 			rv = PAM_SESSION_ERR;
 			goto out;
@@ -199,30 +193,16 @@ out:
  * without a limit.
  */
 static int
-<<<<<<< HEAD
-remove_dir(int fd, size_t max_recursions)
-=======
 remove_dir(int fd, dev_t dev, uid_t uid, int depth)
->>>>>>> rad/freebsd/current/main
 {
-	int res;
 	DIR *dirp;
 	struct dirent *dp;
 	struct stat sb;
 	int cfd, error, pfd;
 
-<<<<<<< HEAD
-	if (!max_recursions) {
-		return (-1);
-	}
-
-	dirp = fdopendir(fd);
-	if (dirp == NULL)
-=======
 	if (depth > XDG_MAX_DEPTH || fstat(fd, &sb) == -1 ||
 	    sb.st_dev != dev || (sb.st_uid != uid && sb.st_uid != 0)) {
 		close(fd);
->>>>>>> rad/freebsd/current/main
 		return (-1);
 	}
 	dirp = fdopendir(fd);
@@ -232,25 +212,6 @@ remove_dir(int fd, dev_t dev, uid_t uid, int depth)
 	}
 	pfd = dirfd(dirp);
 
-<<<<<<< HEAD
-	res = 0;
-	while ((dp = readdir(dirp)) != NULL) {
-		if (dp->d_type == DT_DIR) {
-			int dirfd;
-
-			if (strcmp(dp->d_name, ".") == 0 ||
-			    strcmp(dp->d_name, "..") == 0)
-				continue;
-			dirfd = openat(fd, dp->d_name, 0);
-			if (remove_dir(dirfd, max_recursions-1)) {
-				res = -1;
-			}
-			close(dirfd);
-			unlinkat(fd, dp->d_name, AT_REMOVEDIR);
-			if (res) {
-				break;
-			}
-=======
 	error = 0;
 	while ((dp = readdir(dirp)) != NULL) {
 		if (strcmp(dp->d_name, ".") == 0 ||
@@ -263,7 +224,6 @@ remove_dir(int fd, dev_t dev, uid_t uid, int depth)
 				error = -1;
 			if (unlinkat(pfd, dp->d_name, AT_REMOVEDIR) == -1)
 				error = -1;
->>>>>>> rad/freebsd/current/main
 			continue;
 		}
 		if (unlinkat(pfd, dp->d_name, 0) == -1)
@@ -271,11 +231,7 @@ remove_dir(int fd, dev_t dev, uid_t uid, int depth)
 	}
 	closedir(dirp);
 
-<<<<<<< HEAD
-	return (res);
-=======
 	return (error);
->>>>>>> rad/freebsd/current/main
 }
 
 static int
@@ -397,18 +353,10 @@ _pam_xdg_close(pam_handle_t *pamh __unused, int flags __unused,
 	 */
 	if (i == 0) {
 		if (openpam_get_option(pamh, "linger") == NULL || !uid_has_procs(passwd->pw_uid)) {
-<<<<<<< HEAD
-			if (remove_dir(rt_dir, REMOVEDIR_MAX_RECUR)) {
-				PAM_VERBOSE_ERROR("Can't cleanup %s/%s\n", runtime_dir_prefix, user);
-				rv = PAM_SESSION_ERR;
-				goto out;
-			}
-=======
 			/* remove_dir() consumes the descriptor */
 			dev = fstat(rt_dir, &sb) == 0 ? sb.st_dev : (dev_t)-1;
 			remove_dir(rt_dir, dev, passwd->pw_uid, 0);
 			rt_dir = -1;
->>>>>>> rad/freebsd/current/main
 			if (unlinkat(rt_dir_prefix, user, AT_REMOVEDIR) != 0) {
 				PAM_VERBOSE_ERROR("Can't cleanup %s/%s\n", runtime_dir_prefix, user);
 				rv = PAM_SESSION_ERR;

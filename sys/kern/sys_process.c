@@ -1993,7 +1993,6 @@ ptrace_action(struct thread *td, int req, bool pd_mode, pid_t pid, int pfd,
 #ifndef PAX_HARDENING
 		if ((pc->pc_flags & PC_ALL) != 0)
 			tcq->tc_flags |= SVC_ALL;
-<<<<<<< HEAD
 #else
 		tcq->tc_flags &= (~SVC_ALL);
 #endif
@@ -2002,11 +2001,9 @@ ptrace_action(struct thread *td, int req, bool pd_mode, pid_t pid, int pfd,
 		thread_run_flash(td2);
 		while ((td2->td_dbgflags & TDB_COREDUMPREQ) != 0)
 			msleep(p, &p->p_mtx, PPAUSE, "crdmp", 0);
-=======
 
 		ptrace_signal_remotereq(td2, p, TDB_COREDUMPREQ, tcq, "crdmp");
 
->>>>>>> rad/freebsd/current/main
 		error = tcq->tc_error;
 coredump_cleanup_locked:
 		PROC_UNLOCK(p);
