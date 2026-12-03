@@ -167,6 +167,17 @@ struct l_statfs64 {
 	l_long		f_spare[4];
 };
 
+/*
+ * Socket options that PowerPC numbers differently from the generic ABI,
+ * see the matching #ifndef in <compat/linux/linux_socket.h>.
+ */
+#define	LINUX_SO_RCVLOWAT	16
+#define	LINUX_SO_SNDLOWAT	17
+#define	LINUX_SO_RCVTIMEO	18
+#define	LINUX_SO_SNDTIMEO	19
+#define	LINUX_SO_PASSCRED	20
+#define	LINUX_SO_PEERCRED	21
+
 /* sigaction flags */
 #define	LINUX_SA_NOCLDSTOP	0x00000001
 #define	LINUX_SA_NOCLDWAIT	0x00000002
@@ -304,8 +315,12 @@ struct linux_ltchars {
 #define	LINUX_TIOCSPGRP_PPC	_IOW('t', 118, int)
 #define	LINUX_TIOCGPGRP_PPC	_IOR('t', 119, int)
 
-#define	LINUX_IOCTL_TERMIO_PPC_MIN	LINUX_TCGETS_PPC
-#define	LINUX_IOCTL_TERMIO_PPC_MAX	LINUX_TIOCSPGRP_PPC
+/*
+ * linux_ioctl() matches handlers on the low 16 bits of the command.  The
+ * range spans the 'f' and 't' groups, which PowerPC encodes the BSD way.
+ */
+#define	LINUX_IOCTL_PPC_MIN		(FIOCLEX & 0xffff)
+#define	LINUX_IOCTL_PPC_MAX		(LINUX_TIOCGPGRP_PPC & 0xffff)
 
 struct l_func_desc {
 	unsigned long addr;

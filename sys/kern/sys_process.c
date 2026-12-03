@@ -1094,6 +1094,20 @@ ptrace_sel_coredump_thread(struct proc *p)
 	return (NULL);
 }
 
+static void
+ptrace_signal_remotereq(struct thread *td, struct proc *p, int flag, void *arg,
+    const char *wmesg)
+{
+	KASSERT((td->td_dbgflags & TDB_REMOTEREQ) == 0,
+	    ("%s: proc %d tid %d", __func__, p->p_pid, td->td_tid));
+
+	td->td_remotereq = arg;
+	td->td_dbgflags |= flag;
+	thread_run_flash(td);
+	while ((td->td_dbgflags & (flag | TDB_INREMOTEREQ)) != 0)
+		msleep(p, &p->p_mtx, PPAUSE, wmesg, 0);
+}
+
 int
 ptrace_action(struct thread *td, int req, bool pd_mode, pid_t pid, int pfd,
     lwpid_t lwpid, void *addr, int data)
@@ -1970,9 +1984,6 @@ ptrace_action(struct thread *td, int req, bool pd_mode, pid_t pid, int pfd,
 			error = EBUSY;
 			goto coredump_cleanup_locked;
 		}
-		KASSERT((td2->td_dbgflags & (TDB_COREDUMPREQ |
-		    TDB_SCREMOTEREQ)) == 0,
-		    ("proc %d tid %d req coredump", p->p_pid, td2->td_tid));
 
 		tcq->tc_vp = fp->f_vnode;
 		tcq->tc_limit = pc->pc_limit == 0 ? OFF_MAX : pc->pc_limit;
@@ -1982,6 +1993,7 @@ ptrace_action(struct thread *td, int req, bool pd_mode, pid_t pid, int pfd,
 #ifndef PAX_HARDENING
 		if ((pc->pc_flags & PC_ALL) != 0)
 			tcq->tc_flags |= SVC_ALL;
+<<<<<<< HEAD
 #else
 		tcq->tc_flags &= (~SVC_ALL);
 #endif
@@ -1990,6 +2002,11 @@ ptrace_action(struct thread *td, int req, bool pd_mode, pid_t pid, int pfd,
 		thread_run_flash(td2);
 		while ((td2->td_dbgflags & TDB_COREDUMPREQ) != 0)
 			msleep(p, &p->p_mtx, PPAUSE, "crdmp", 0);
+=======
+
+		ptrace_signal_remotereq(td2, p, TDB_COREDUMPREQ, tcq, "crdmp");
+
+>>>>>>> rad/freebsd/current/main
 		error = tcq->tc_error;
 coredump_cleanup_locked:
 		PROC_UNLOCK(p);
@@ -2030,15 +2047,9 @@ coredump_cleanup_nofp:
 			error = ESRCH;
 			break;
 		}
-		KASSERT((td2->td_dbgflags & (TDB_COREDUMPREQ |
-		    TDB_SCREMOTEREQ)) == 0,
-		    ("proc %d tid %d req coredump", p->p_pid, td2->td_tid));
 
-		td2->td_remotereq = tsr;
-		td2->td_dbgflags |= TDB_SCREMOTEREQ;
-		thread_run_flash(td2);
-		while ((td2->td_dbgflags & TDB_SCREMOTEREQ) != 0)
-			msleep(p, &p->p_mtx, PPAUSE, "pscrx", 0);
+		ptrace_signal_remotereq(td2, p, TDB_SCREMOTEREQ, tsr, "pscrx");
+
 		error = 0;
 		memcpy(&pscr->pscr_ret, &tsr->ts_ret, sizeof(tsr->ts_ret));
 		free(tsr, M_TEMP);
