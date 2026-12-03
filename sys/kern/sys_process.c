@@ -1996,11 +1996,6 @@ ptrace_action(struct thread *td, int req, bool pd_mode, pid_t pid, int pfd,
 #else
 		tcq->tc_flags &= (~SVC_ALL);
 #endif
-		td2->td_remotereq = tcq;
-		td2->td_dbgflags |= TDB_COREDUMPREQ;
-		thread_run_flash(td2);
-		while ((td2->td_dbgflags & TDB_COREDUMPREQ) != 0)
-			msleep(p, &p->p_mtx, PPAUSE, "crdmp", 0);
 
 		ptrace_signal_remotereq(td2, p, TDB_COREDUMPREQ, tcq, "crdmp");
 
