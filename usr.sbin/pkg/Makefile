@@ -3,7 +3,7 @@
 PACKAGE=	pkg-bootstrap
 
 PROG=	pkg
-SRCS=	pkg.c rsa.c dns_utils.c config.c ecc.c hash.c
+SRCS=	pkg.c rsa.c dns_utils.c config.c ecc.c hash.c mldsa.c
 MAN=	pkg.7
 
 CONFS=		HardenedBSD.conf
