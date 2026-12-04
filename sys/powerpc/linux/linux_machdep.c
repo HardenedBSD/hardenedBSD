@@ -47,10 +47,12 @@
 #include <powerpc/linux/linux.h>
 #include <powerpc/linux/linux_proto.h>
 #include <compat/linux/linux_dtrace.h>
+#include <compat/linux/linux_emul.h>
 #include <compat/linux/linux_fork.h>
+#include <compat/linux/linux_futex.h>
 #include <compat/linux/linux_ioctl.h>
+#include <compat/linux/linux_ipc.h>
 #include <compat/linux/linux_misc.h>
-#include <compat/linux/linux_mmap.h>
 #include <compat/linux/linux_util.h>
 
 #include <sys/elf_common.h>	/* EM_PPC64 */
@@ -68,13 +70,258 @@
 #define	LINUX_ARCH_PPC64	(EM_PPC64 | LINUX_AUDIT_ARCH_64BIT)
 #endif
 
+/*
+ * Read-modify-write helpers for FUTEX_WAKE_OP.  They return the old value
+ * of the userland word through oldval.
+ */
+enum futex_rmw {
+	FUTEX_RMW_XCHG,
+	FUTEX_RMW_ADD,
+	FUTEX_RMW_OR,
+	FUTEX_RMW_AND,
+	FUTEX_RMW_XOR,
+};
+
+static int
+futex_rmw(enum futex_rmw op, int oparg, uint32_t *uaddr, int *oldval)
+{
+	uint32_t new, old;
+	int rv;
+
+	if (fueword32(uaddr, (int32_t *)&old) != 0)
+		return (EFAULT);
+	do {
+		switch (op) {
+		case FUTEX_RMW_XCHG:
+			new = oparg;
+			break;
+		case FUTEX_RMW_ADD:
+			new = old + oparg;
+			break;
+		case FUTEX_RMW_OR:
+			new = old | oparg;
+			break;
+		case FUTEX_RMW_AND:
+			new = old & oparg;
+			break;
+		case FUTEX_RMW_XOR:
+			new = old ^ oparg;
+			break;
+		}
+		/* A failed compare leaves the current value in old. */
+		rv = casueword32(uaddr, old, &old, new);
+		if (rv == -1)
+			return (EFAULT);
+	} while (rv != 0);
+	*oldval = old;
+	return (0);
+}
 
 int
-linux_mmap(struct thread *td, struct linux_mmap_args *uap)
+futex_xchgl(int oparg, uint32_t *uaddr, int *oldval)
 {
 
-	return (linux_mmap_common(td, PTROUT(uap->addr), uap->len, uap->prot,
-	    uap->flags, uap->fd, uap->pgoff));
+	return (futex_rmw(FUTEX_RMW_XCHG, oparg, uaddr, oldval));
+}
+
+int
+futex_addl(int oparg, uint32_t *uaddr, int *oldval)
+{
+
+	return (futex_rmw(FUTEX_RMW_ADD, oparg, uaddr, oldval));
+}
+
+int
+futex_orl(int oparg, uint32_t *uaddr, int *oldval)
+{
+
+	return (futex_rmw(FUTEX_RMW_OR, oparg, uaddr, oldval));
+}
+
+int
+futex_andl(int oparg, uint32_t *uaddr, int *oldval)
+{
+
+	return (futex_rmw(FUTEX_RMW_AND, oparg, uaddr, oldval));
+}
+
+int
+futex_xorl(int oparg, uint32_t *uaddr, int *oldval)
+{
+
+	return (futex_rmw(FUTEX_RMW_XOR, oparg, uaddr, oldval));
+}
+
+/*
+ * PowerPC has dedicated send(2) and recv(2) system calls, where the other
+ * 64-bit architectures have their C library use sendto(2) and recvfrom(2).
+ */
+int
+linux_send(struct thread *td, struct linux_send_args *args)
+{
+	struct linux_sendto_args sa = {
+		.s = args->s,
+		.msg = args->msg,
+		.len = args->len,
+		.flags = args->flags,
+		.to = PTROUT(NULL),
+		.tolen = 0,
+	};
+
+	return (linux_sendto(td, &sa));
+}
+
+int
+linux_recv(struct thread *td, struct linux_recv_args *args)
+{
+	struct linux_recvfrom_args ra = {
+		.s = args->s,
+		.buf = args->buf,
+		.len = args->len,
+		.flags = args->flags,
+		.from = PTROUT(NULL),
+		.fromlen = PTROUT(NULL),
+	};
+
+	return (linux_recvfrom(td, &ra));
+}
+
+/*
+ * The C library goes through the ipc(2) multiplexer for all of System V
+ * IPC, the direct system calls only appeared in Linux 5.1.
+ */
+struct l_ipc_kludge {
+	l_uintptr_t	msgp;
+	l_long		msgtyp;
+};
+
+int
+linux_ipc(struct thread *td, struct linux_ipc_args *args)
+{
+
+	switch (args->what & 0xFFFF) {
+	case LINUX_SEMOP:
+		return (kern_semop(td, args->arg1, PTRIN(args->ptr),
+		    args->arg2, NULL));
+	case LINUX_SEMGET: {
+		struct linux_semget_args a;
+
+		a.key = args->arg1;
+		a.nsems = args->arg2;
+		a.semflg = args->arg3;
+		return (linux_semget(td, &a));
+	}
+	case LINUX_SEMCTL: {
+		struct linux_semctl_args a;
+		int error;
+
+		a.semid = args->arg1;
+		a.semnum = args->arg2;
+		a.cmd = args->arg3;
+		error = copyin(PTRIN(args->ptr), &a.arg, sizeof(a.arg));
+		if (error != 0)
+			return (error);
+		return (linux_semctl(td, &a));
+	}
+	case LINUX_SEMTIMEDOP: {
+		struct linux_semtimedop_args a;
+
+		a.semid = args->arg1;
+		a.tsops = PTRIN(args->ptr);
+		a.nsops = args->arg2;
+		a.timeout = PTRIN(args->arg5);
+		return (linux_semtimedop(td, &a));
+	}
+	case LINUX_MSGSND: {
+		struct linux_msgsnd_args a;
+
+		a.msqid = args->arg1;
+		a.msgp = PTRIN(args->ptr);
+		a.msgsz = args->arg2;
+		a.msgflg = args->arg3;
+		return (linux_msgsnd(td, &a));
+	}
+	case LINUX_MSGRCV: {
+		struct linux_msgrcv_args a;
+
+		a.msqid = args->arg1;
+		a.msgsz = args->arg2;
+		a.msgflg = args->arg3;
+		if ((args->what >> 16) == 0) {
+			struct l_ipc_kludge tmp;
+			int error;
+
+			if (args->ptr == 0)
+				return (EINVAL);
+			error = copyin(PTRIN(args->ptr), &tmp, sizeof(tmp));
+			if (error != 0)
+				return (error);
+			a.msgp = PTRIN(tmp.msgp);
+			a.msgtyp = tmp.msgtyp;
+		} else {
+			a.msgp = PTRIN(args->ptr);
+			a.msgtyp = args->arg5;
+		}
+		return (linux_msgrcv(td, &a));
+	}
+	case LINUX_MSGGET: {
+		struct linux_msgget_args a;
+
+		a.key = args->arg1;
+		a.msgflg = args->arg2;
+		return (linux_msgget(td, &a));
+	}
+	case LINUX_MSGCTL: {
+		struct linux_msgctl_args a;
+
+		a.msqid = args->arg1;
+		a.cmd = args->arg2;
+		a.buf = PTRIN(args->ptr);
+		return (linux_msgctl(td, &a));
+	}
+	case LINUX_SHMAT: {
+		struct linux_shmat_args a;
+		l_uintptr_t addr;
+		int error;
+
+		a.shmid = args->arg1;
+		a.shmaddr = PTRIN(args->ptr);
+		a.shmflg = args->arg2;
+		error = linux_shmat(td, &a);
+		if (error != 0)
+			return (error);
+		addr = td->td_retval[0];
+		error = copyout(&addr, PTRIN(args->arg3), sizeof(addr));
+		td->td_retval[0] = 0;
+		return (error);
+	}
+	case LINUX_SHMDT: {
+		struct linux_shmdt_args a;
+
+		a.shmaddr = PTRIN(args->ptr);
+		return (linux_shmdt(td, &a));
+	}
+	case LINUX_SHMGET: {
+		struct linux_shmget_args a;
+
+		a.key = args->arg1;
+		a.size = args->arg2;
+		a.shmflg = args->arg3;
+		return (linux_shmget(td, &a));
+	}
+	case LINUX_SHMCTL: {
+		struct linux_shmctl_args a;
+
+		a.shmid = args->arg1;
+		a.cmd = args->arg2;
+		a.buf = PTRIN(args->ptr);
+		return (linux_shmctl(td, &a));
+	}
+	default:
+		break;
+	}
+
+	return (EINVAL);
 }
 
 int
@@ -190,8 +437,8 @@ static linux_ioctl_function_t linux_ioctl_ppc_handler;
 
 static struct linux_ioctl_handler linux_ioctls_ppc = {
 	.func = linux_ioctl_ppc_handler,
-	.low = FIOCLEX,
-	.high = LINUX_IOCTL_TERMIO_PPC_MAX
+	.low = LINUX_IOCTL_PPC_MIN,
+	.high = LINUX_IOCTL_PPC_MAX
 };
 DATA_SET(linux_ioctl_handler_set, linux_ioctls_ppc);
 
@@ -288,8 +535,6 @@ linux_ioctl_ppc_handler(struct thread *td, struct linux_ioctl_args *args)
 		args->cmd = LINUX_FIONREAD;
 		return (linux_ioctl_termio(td, args));
 	default:
-		return (ENOTTY);
+		return (ENOIOCTL);
 	}
-
-	return (ENOTTY);
 }

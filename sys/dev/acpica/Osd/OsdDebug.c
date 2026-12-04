@@ -39,11 +39,11 @@
 #include <ddb/ddb.h>
 #include <ddb/db_output.h>
 
-#include <contrib/dev/acpica/include/acpi.h>
-#include <contrib/dev/acpica/include/accommon.h>
-#include <contrib/dev/acpica/include/acdebug.h>
-
 #include <dev/acpica/acpivar.h>
+#ifdef ACPI_DEBUGGER
+/* For AcpiDbUserCommands(). */
+#include <contrib/dev/acpica/include/acdebug.h>
+#endif
 
 ACPI_STATUS
 AcpiOsGetLine(char *Buffer, UINT32 BufferLength, UINT32 *BytesRead)

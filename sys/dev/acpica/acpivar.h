@@ -31,8 +31,8 @@
 
 #ifdef _KERNEL
 
-#include "acpi_if.h"
-#include "bus_if.h"
+#include "opt_acpi.h"
+
 #include <sys/_eventhandler.h>
 #ifdef INTRNG
 #include <sys/intr.h>
@@ -47,6 +47,19 @@
 
 #include <machine/bus.h>
 #include <machine/resource.h>
+
+#include <contrib/dev/acpica/include/acpi.h>
+#ifdef ACPI_DEBUG_OUTPUT
+/*
+ * A lot of our implementation files use the internal ACPICA tracing facility
+ * for convenience (ACPI_FUNCTION_TRACE(), return_VOID, return_*(), etc.).  We
+ * may want to fix that at some point to avoid too much pollution.
+ */
+#include <contrib/dev/acpica/include/accommon.h>
+#endif
+
+#include "acpi_if.h"
+#include "bus_if.h"
 
 struct acpi_softc {
     device_t		acpi_dev;
