@@ -3338,7 +3338,7 @@
 		    _Out_ rlim_t *res
 		);
 	}
-590	AUE_NULL	STD {
+590	AUE_FCHROOT	STD {
 		int fchroot(
 		    int fd
 		);
@@ -3442,6 +3442,16 @@
 			int lwpid,
 			_Inout_opt_ _Contains_long_ptr_ void *addr,
 			int data
+		);
+	}
+606	AUE_CHALTROOT	STD {
+		int chaltroot(
+		    _In_z_opt_ const char *path
+		);
+	}
+607	AUE_FCHALTROOT	STD {
+		int fchaltroot(
+		    int fd
 		);
 	}
 
