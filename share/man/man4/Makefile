@@ -59,6 +59,7 @@ MAN=	aac.4 \
 	${_bxe.4} \
 	${_aout.4} \
 	${_apic.4} \
+	apex.4 \
 	${_apm.4} \
 	aq.4 \
 	arcmsr.4 \
@@ -195,6 +196,7 @@ MAN=	aac.4 \
 	fwip.4 \
 	fwohci.4 \
 	fxp.4 \
+	gasket.4 \
 	gdb.4 \
 	gem.4 \
 	genet.4 \

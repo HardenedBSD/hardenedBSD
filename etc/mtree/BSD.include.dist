@@ -205,6 +205,8 @@
         ..
         agp
         ..
+        apex
+        ..
         ciss
         ..
         coreboot
@@ -214,6 +216,8 @@
         filemon
         ..
         firewire
+        ..
+        gasket
         ..
         hid
         ..

@@ -185,6 +185,14 @@ HYPERVDIR=	${INCLUDEDIR}/dev/hyperv
 OPENCRYPTO=	cryptodev.h
 OPENCRYPTODIR=	${INCLUDEDIR}/crypto
 
+.PATH: ${SRCTOP}/sys/dev/gasket
+GASKET=		gasket_ioctl.h
+GASKETDIR=	${INCLUDEDIR}/dev/gasket
+
+.PATH: ${SRCTOP}/sys/dev/apex
+APEX=		apex_ioctl.h
+APEXDIR=	${INCLUDEDIR}/dev/apex
+
 .PATH: ${SRCTOP}/sys/dev/nvme
 NVME=		nvme.h
 NVMEDIR=	${INCLUDEDIR}/dev/nvme
@@ -259,6 +267,7 @@ WGDIR=		${INCLUDEDIR}/dev/wg
 INCSGROUPS=	INCS \
 		ACPICA \
 		AGP \
+		APEX \
 		BSM \
 		CAM \
 		CAMATA \
@@ -269,6 +278,7 @@ INCSGROUPS=	INCS \
 		CRYPTO \
 		EVDEV \
 		FS9660 \
+		GASKET \
 		HID \
 		HYPERV \
 		OPENCRYPTO \
