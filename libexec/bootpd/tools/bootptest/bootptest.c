@@ -45,6 +45,7 @@ char *usage = "bootptest [-h] server-name [vendor-data-template-file]";
 #include <sys/utsname.h>
 
 #include <net/if.h>
+#include <net/if_dl.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>			/* inet_ntoa */
 
@@ -52,10 +53,13 @@ char *usage = "bootptest [-h] server-name [vendor-data-template-file]";
 #include <unistd.h>
 #endif
 
+#include <ifaddrs.h>
 #include <err.h>
 #include <stdlib.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdbit.h>
+#include <stdint.h>
 #include <string.h>
 #include <errno.h>
 #include <ctype.h>
@@ -64,9 +68,6 @@ char *usage = "bootptest [-h] server-name [vendor-data-template-file]";
 
 #include "bootp.h"
 #include "bootptest.h"
-#include "getif.h"
-#include "getether.h"
-
 #include "patchlevel.h"
 
 static void send_request(int s);
@@ -99,7 +100,6 @@ u_short bootps_port, bootpc_port;
 struct sockaddr_in sin_server;	/* where to send requests */
 struct sockaddr_in sin_client;	/* for bind and listen */
 struct sockaddr_in sin_from;	/* Packet source */
-u_char eaddr[16];				/* Ethernet address */
 
 /*
  * General
@@ -124,7 +124,6 @@ short secs;						/* How long client has waited */
  * Initialization such as command-line processing is done, then
  * the receiver loop is started.  Die when interrupted.
  */
-
 int
 main(int argc, char **argv)
 {
@@ -309,21 +308,52 @@ main(int argc, char **argv)
 	 * Fill in the hardware address (or client IP address)
 	 */
 	if (use_hwa) {
-		struct ifreq *ifr;
+		/*
+		 * Find interface with best IPv4 matching address and use its
+		 * link level address.
+		 */
+		struct ifaddrs *ifa0, *ifa, *i;
+		struct sockaddr_dl *sdl;
+		u_int maxmatch = 7;	/* this many bits or less... */
 
-		ifr = getif(s, &sin_server.sin_addr);
-		if (!ifr) {
+		if (getifaddrs(&ifa0) != 0)
+			err(1, "getifaddrs()");
+
+		for (i = ifa0, ifa = NULL; i != NULL; i = i->ifa_next) {
+			struct sockaddr_in *sin;
+			u_int m;
+
+			if (i->ifa_addr->sa_family != AF_INET ||
+			    (i->ifa_flags & IFF_BROADCAST) == 0)
+				continue;
+			sin = (struct sockaddr_in *)i->ifa_addr;
+			m = stdc_leading_zeros(
+			    ntohl(sin_server.sin_addr.s_addr) ^
+			    ntohl(sin->sin_addr.s_addr));
+			if (m > maxmatch) {
+				maxmatch = m;
+				ifa = i;
+			}
+		}
+		if (ifa == NULL) {
 			printf("No interface for %s\n", servername);
 			exit(1);
 		}
-		if (getether(ifr->ifr_name, (char*)eaddr)) {
-			printf("Can not get ether addr for %s\n", ifr->ifr_name);
+		for (i = ifa0; i != NULL; i = i->ifa_next)
+			if (i->ifa_addr->sa_family == AF_LINK &&
+			    strcmp(i->ifa_name, ifa->ifa_name) == 0)
+				break;
+		if (i == NULL) {
+			printf("Can not get ether addr for %s\n",
+			    ifa->ifa_name);
 			exit(1);
 		}
 		/* Copy Ethernet address into request packet. */
+		sdl = (struct sockaddr_dl *)i->ifa_addr;
 		bp->bp_htype = 1;
 		bp->bp_hlen = 6;
-		bcopy(eaddr, bp->bp_chaddr, bp->bp_hlen);
+		bcopy(LLADDR(sdl), bp->bp_chaddr, bp->bp_hlen);
+		freeifaddrs(ifa0);
 	} else {
 		/* Fill in the client IP address. */
 		hep = gethostbyname(hostname);
@@ -371,7 +401,7 @@ main(int argc, char **argv)
 	 * Set globals needed by print_bootp
 	 * (called by send_request)
 	 */
-	packetp = (unsigned char *) eaddr;
+	packetp = (unsigned char *) bp->bp_chaddr;
 	snapend = (unsigned char *) sndbuf + snaplen;
 
 	/* Send a request once per second while waiting for replies. */

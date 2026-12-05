@@ -221,58 +221,8 @@ out:
 }
 
 static void
-pf_nvuint_8_array(const nvlist_t *nvl, const char *name, size_t maxelems,
-    uint8_t *numbers, size_t *nelems)
-{
-	const uint64_t *tmp;
-	size_t elems;
-
-	tmp = nvlist_get_number_array(nvl, name, &elems);
-	assert(elems <= maxelems);
-
-	for (size_t i = 0; i < elems; i++)
-		numbers[i] = tmp[i];
-
-	if (nelems)
-		*nelems = elems;
-}
-
-static void
 pf_nvuint_16_array(const nvlist_t *nvl, const char *name, size_t maxelems,
     uint16_t *numbers, size_t *nelems)
-{
-	const uint64_t *tmp;
-	size_t elems;
-
-	tmp = nvlist_get_number_array(nvl, name, &elems);
-	assert(elems <= maxelems);
-
-	for (size_t i = 0; i < elems; i++)
-		numbers[i] = tmp[i];
-
-	if (nelems)
-		*nelems = elems;
-}
-
-static void
-pf_nvuint_32_array(const nvlist_t *nvl, const char *name, size_t maxelems,
-    uint32_t *numbers, size_t *nelems)
-{
-	const uint64_t *tmp;
-	size_t elems;
-
-	tmp = nvlist_get_number_array(nvl, name, &elems);
-
-	for (size_t i = 0; i < elems && i < maxelems; i++)
-		numbers[i] = tmp[i];
-
-	if (nelems)
-		*nelems = elems;
-}
-
-static void
-pf_nvuint_64_array(const nvlist_t *nvl, const char *name, size_t maxelems,
-    uint64_t *numbers, size_t *nelems)
 {
 	const uint64_t *tmp;
 	size_t elems;
@@ -291,37 +241,6 @@ int
 pfctl_startstop(struct pfctl_handle *h, int start)
 {
 	return (pfctl_do_netlink_cmd(h, start ? PFNL_CMD_START : PFNL_CMD_STOP));
-}
-
-static void
-_pfctl_get_status_counters(const nvlist_t *nvl,
-    struct pfctl_status_counters *counters)
-{
-	const uint64_t		*ids, *counts;
-	const char *const	*names;
-	size_t id_len, counter_len, names_len;
-
-	ids = nvlist_get_number_array(nvl, "ids", &id_len);
-	counts = nvlist_get_number_array(nvl, "counters", &counter_len);
-	names = nvlist_get_string_array(nvl, "names", &names_len);
-	assert(id_len == counter_len);
-	assert(counter_len == names_len);
-
-	TAILQ_INIT(counters);
-
-	for (size_t i = 0; i < id_len; i++) {
-		struct pfctl_status_counter *c;
-
-		c = malloc(sizeof(*c));
-		if (c == NULL)
-			continue;
-
-		c->id = ids[i];
-		c->counter = counts[i];
-		c->name = strdup(names[i]);
-
-		TAILQ_INSERT_TAIL(counters, c, entry);
-	}
 }
 
 #define	_OUT(_field)	offsetof(struct pfctl_status_counter, _field)
@@ -471,59 +390,6 @@ out:
 	return (status);
 }
 
-struct pfctl_status *
-pfctl_get_status(int dev)
-{
-	struct pfctl_status	*status;
-	nvlist_t	*nvl;
-	size_t		 len;
-	const void	*chksum;
-
-	status = calloc(1, sizeof(*status));
-	if (status == NULL)
-		return (NULL);
-
-	nvl = nvlist_create(0);
-
-	if (pfctl_do_ioctl(dev, DIOCGETSTATUSNV, 4096, &nvl)) {
-		nvlist_destroy(nvl);
-		free(status);
-		return (NULL);
-	}
-
-	status->running = nvlist_get_bool(nvl, "running");
-	status->since = nvlist_get_number(nvl, "since");
-	status->debug = nvlist_get_number(nvl, "debug");
-	status->hostid = ntohl(nvlist_get_number(nvl, "hostid"));
-	status->states = nvlist_get_number(nvl, "states");
-	status->src_nodes = nvlist_get_number(nvl, "src_nodes");
-	status->syncookies_active = nvlist_get_bool(nvl, "syncookies_active");
-	status->reass = nvlist_get_number(nvl, "reass");
-
-	strlcpy(status->ifname, nvlist_get_string(nvl, "ifname"),
-	    IFNAMSIZ);
-	chksum = nvlist_get_binary(nvl, "chksum", &len);
-	assert(len == PF_MD5_DIGEST_LENGTH);
-	memcpy(status->pf_chksum, chksum, len);
-
-	_pfctl_get_status_counters(nvlist_get_nvlist(nvl, "counters"),
-	    &status->counters);
-	_pfctl_get_status_counters(nvlist_get_nvlist(nvl, "lcounters"),
-	    &status->lcounters);
-	_pfctl_get_status_counters(nvlist_get_nvlist(nvl, "fcounters"),
-	    &status->fcounters);
-	_pfctl_get_status_counters(nvlist_get_nvlist(nvl, "scounters"),
-	    &status->scounters);
-
-	pf_nvuint_64_array(nvl, "pcounters", 2 * 2 * 2,
-	    (uint64_t *)status->pcounters, NULL);
-	pf_nvuint_64_array(nvl, "bcounters", 2 * 2,
-	    (uint64_t *)status->bcounters, NULL);
-
-	nvlist_destroy(nvl);
-
-	return (status);
-}
 int
 pfctl_clear_status(struct pfctl_handle *h)
 {
@@ -689,159 +555,6 @@ pf_nvrule_addr_to_rule_addr(const nvlist_t *nvl, struct pf_rule_addr *addr)
 	pf_nvuint_16_array(nvl, "port", 2, addr->port, NULL);
 	addr->neg = nvlist_get_number(nvl, "neg");
 	addr->port_op = nvlist_get_number(nvl, "port_op");
-}
-
-static void
-pf_nvmape_to_mape(const nvlist_t *nvl, struct pf_mape_portset *mape)
-{
-	mape->offset = nvlist_get_number(nvl, "offset");
-	mape->psidlen = nvlist_get_number(nvl, "psidlen");
-	mape->psid = nvlist_get_number(nvl, "psid");
-}
-
-static void
-pf_nvpool_to_pool(const nvlist_t *nvl, struct pfctl_pool *pool)
-{
-	size_t len;
-	const void *data;
-
-	data = nvlist_get_binary(nvl, "key", &len);
-	assert(len == sizeof(pool->key));
-	memcpy(&pool->key, data, len);
-
-	pf_nvaddr_to_addr(nvlist_get_nvlist(nvl, "counter"), &pool->counter);
-
-	pool->tblidx = nvlist_get_number(nvl, "tblidx");
-	pf_nvuint_16_array(nvl, "proxy_port", 2, pool->proxy_port, NULL);
-	pool->opts = nvlist_get_number(nvl, "opts");
-
-	if (nvlist_exists_nvlist(nvl, "mape"))
-		pf_nvmape_to_mape(nvlist_get_nvlist(nvl, "mape"), &pool->mape);
-}
-
-static void
-pf_nvrule_uid_to_rule_uid(const nvlist_t *nvl, struct pf_rule_uid *uid)
-{
-	pf_nvuint_32_array(nvl, "uid", 2, uid->uid, NULL);
-	uid->op = nvlist_get_number(nvl, "op");
-}
-
-static void
-pf_nvdivert_to_divert(const nvlist_t *nvl, struct pfctl_rule *rule)
-{
-	pf_nvaddr_to_addr(nvlist_get_nvlist(nvl, "addr"), &rule->divert.addr);
-	rule->divert.port = nvlist_get_number(nvl, "port");
-}
-
-static void
-pf_nvrule_to_rule(const nvlist_t *nvl, struct pfctl_rule *rule)
-{
-	const uint64_t *skip;
-	const char *const *labels;
-	size_t skipcount, labelcount;
-
-	rule->nr = nvlist_get_number(nvl, "nr");
-
-	pf_nvrule_addr_to_rule_addr(nvlist_get_nvlist(nvl, "src"), &rule->src);
-	pf_nvrule_addr_to_rule_addr(nvlist_get_nvlist(nvl, "dst"), &rule->dst);
-
-	skip = nvlist_get_number_array(nvl, "skip", &skipcount);
-	assert(skip);
-	assert(skipcount == PF_SKIP_COUNT);
-	for (int i = 0; i < PF_SKIP_COUNT; i++)
-		rule->skip[i].nr = skip[i];
-
-	labels = nvlist_get_string_array(nvl, "labels", &labelcount);
-	assert(labelcount <= PF_RULE_MAX_LABEL_COUNT);
-	for (size_t i = 0; i < labelcount; i++)
-		strlcpy(rule->label[i], labels[i], PF_RULE_LABEL_SIZE);
-	rule->ridentifier = nvlist_get_number(nvl, "ridentifier");
-	strlcpy(rule->ifname, nvlist_get_string(nvl, "ifname"), IFNAMSIZ);
-	strlcpy(rule->qname, nvlist_get_string(nvl, "qname"), PF_QNAME_SIZE);
-	strlcpy(rule->pqname, nvlist_get_string(nvl, "pqname"), PF_QNAME_SIZE);
-	strlcpy(rule->tagname, nvlist_get_string(nvl, "tagname"),
-	    PF_TAG_NAME_SIZE);
-	strlcpy(rule->match_tagname, nvlist_get_string(nvl, "match_tagname"),
-	    PF_TAG_NAME_SIZE);
-
-	strlcpy(rule->overload_tblname, nvlist_get_string(nvl, "overload_tblname"),
-	    PF_TABLE_NAME_SIZE);
-
-	pf_nvpool_to_pool(nvlist_get_nvlist(nvl, "rpool"), &rule->rdr);
-
-	rule->evaluations = nvlist_get_number(nvl, "evaluations");
-	pf_nvuint_64_array(nvl, "packets", 2, rule->packets, NULL);
-	pf_nvuint_64_array(nvl, "bytes", 2, rule->bytes, NULL);
-
-	if (nvlist_exists_number(nvl, "timestamp")) {
-		rule->last_active_timestamp = nvlist_get_number(nvl, "timestamp");
-	}
-
-	rule->os_fingerprint = nvlist_get_number(nvl, "os_fingerprint");
-
-	rule->rtableid = nvlist_get_number(nvl, "rtableid");
-	pf_nvuint_32_array(nvl, "timeout", PFTM_MAX, rule->timeout, NULL);
-	rule->max_states = nvlist_get_number(nvl, "max_states");
-	rule->max_src_nodes = nvlist_get_number(nvl, "max_src_nodes");
-	rule->max_src_states = nvlist_get_number(nvl, "max_src_states");
-	rule->max_src_conn = nvlist_get_number(nvl, "max_src_conn");
-	rule->max_src_conn_rate.limit =
-	    nvlist_get_number(nvl, "max_src_conn_rate.limit");
-	rule->max_src_conn_rate.seconds =
-	    nvlist_get_number(nvl, "max_src_conn_rate.seconds");
-	rule->qid = nvlist_get_number(nvl, "qid");
-	rule->pqid = nvlist_get_number(nvl, "pqid");
-	rule->dnpipe = nvlist_get_number(nvl, "dnpipe");
-	rule->dnrpipe = nvlist_get_number(nvl, "dnrpipe");
-	rule->free_flags = nvlist_get_number(nvl, "dnflags");
-	rule->prob = nvlist_get_number(nvl, "prob");
-	rule->cuid = nvlist_get_number(nvl, "cuid");
-	rule->cpid = nvlist_get_number(nvl, "cpid");
-
-	rule->return_icmp = nvlist_get_number(nvl, "return_icmp");
-	rule->return_icmp6 = nvlist_get_number(nvl, "return_icmp6");
-	rule->max_mss = nvlist_get_number(nvl, "max_mss");
-	rule->scrub_flags = nvlist_get_number(nvl, "scrub_flags");
-
-	pf_nvrule_uid_to_rule_uid(nvlist_get_nvlist(nvl, "uid"), &rule->uid);
-	pf_nvrule_uid_to_rule_uid(nvlist_get_nvlist(nvl, "gid"),
-	    (struct pf_rule_uid *)&rule->gid);
-
-	rule->rule_flag = nvlist_get_number(nvl, "rule_flag");
-	rule->action = nvlist_get_number(nvl, "action");
-	rule->direction = nvlist_get_number(nvl, "direction");
-	rule->log = nvlist_get_number(nvl, "log");
-	rule->logif = nvlist_get_number(nvl, "logif");
-	rule->quick = nvlist_get_number(nvl, "quick");
-	rule->ifnot = nvlist_get_number(nvl, "ifnot");
-	rule->match_tag_not = nvlist_get_number(nvl, "match_tag_not");
-	rule->natpass = nvlist_get_number(nvl, "natpass");
-
-	rule->keep_state = nvlist_get_number(nvl, "keep_state");
-	rule->af = nvlist_get_number(nvl, "af");
-	rule->proto = nvlist_get_number(nvl, "proto");
-	rule->type = nvlist_get_number(nvl, "type");
-	rule->code = nvlist_get_number(nvl, "code");
-	rule->flags = nvlist_get_number(nvl, "flags");
-	rule->flagset = nvlist_get_number(nvl, "flagset");
-	rule->min_ttl = nvlist_get_number(nvl, "min_ttl");
-	rule->allow_opts = nvlist_get_number(nvl, "allow_opts");
-	rule->rt = nvlist_get_number(nvl, "rt");
-	rule->return_ttl  = nvlist_get_number(nvl, "return_ttl");
-	rule->tos = nvlist_get_number(nvl, "tos");
-	rule->set_tos = nvlist_get_number(nvl, "set_tos");
-	rule->anchor_relative = nvlist_get_number(nvl, "anchor_relative");
-	rule->anchor_wildcard = nvlist_get_number(nvl, "anchor_wildcard");
-
-	rule->flush = nvlist_get_number(nvl, "flush");
-	rule->prio = nvlist_get_number(nvl, "prio");
-	pf_nvuint_8_array(nvl, "set_prio", 2, rule->set_prio, NULL);
-
-	pf_nvdivert_to_divert(nvlist_get_nvlist(nvl, "divert"), rule);
-
-	rule->states_cur = nvlist_get_number(nvl, "states_cur");
-	rule->states_tot = nvlist_get_number(nvl, "states_tot");
-	rule->src_nodes = nvlist_get_number(nvl, "src_nodes");
 }
 
 static void
@@ -1483,14 +1196,6 @@ pfctl_get_rule_h(struct pfctl_handle *h, uint32_t nr, uint32_t ticket, const cha
 	    anchor_call, false));
 }
 
-int
-pfctl_get_rule(int dev, uint32_t nr, uint32_t ticket, const char *anchor,
-    uint32_t ruleset, struct pfctl_rule *rule, char *anchor_call)
-{
-	return (pfctl_get_clear_rule(dev, nr, ticket, anchor, ruleset, rule,
-	    anchor_call, false));
-}
-
 #define _OUT(_field)	offsetof(struct pf_addr_wrap, _field)
 static const struct snl_attr_parser ap_addr_wrap[] = {
 	{ .type = PF_AT_ADDR, .off = _OUT(v.a.addr), .cb = snl_attr_get_in6_addr },
@@ -1796,40 +1501,6 @@ pfctl_get_clear_rule_h(struct pfctl_handle *h, uint32_t nr, uint32_t ticket,
 out:
 	snl_clear_lb(&h->ss);
 	return (e.error);
-}
-
-int
-pfctl_get_clear_rule(int dev, uint32_t nr, uint32_t ticket,
-	    const char *anchor, uint32_t ruleset, struct pfctl_rule *rule,
-	    char *anchor_call, bool clear)
-{
-	nvlist_t *nvl;
-	int ret;
-
-	nvl = nvlist_create(0);
-	if (nvl == 0)
-		return (ENOMEM);
-
-	nvlist_add_number(nvl, "nr", nr);
-	nvlist_add_number(nvl, "ticket", ticket);
-	nvlist_add_string(nvl, "anchor", anchor);
-	nvlist_add_number(nvl, "ruleset", ruleset);
-
-	if (clear)
-		nvlist_add_bool(nvl, "clear_counter", true);
-
-	if ((ret = pfctl_do_ioctl(dev, DIOCGETRULENV, 8192, &nvl)) != 0)
-		goto out;
-
-	pf_nvrule_to_rule(nvlist_get_nvlist(nvl, "rule"), rule);
-
-	if (anchor_call)
-		strlcpy(anchor_call, nvlist_get_string(nvl, "anchor_call"),
-		    MAXPATHLEN);
-
-out:
-	nvlist_destroy(nvl);
-	return (ret);
 }
 
 int
