@@ -55,6 +55,7 @@
 #include <sys/mutex.h>
 #include <sys/rwlock.h>
 #include <sys/sysctl.h>
+#include <sys/taskqueue.h>
 #include <sys/vmmeter.h>
 
 #include <security/mac/mac_framework.h>
@@ -1117,6 +1118,7 @@ ffs_mountfs(struct vnode *odevvp, struct mount *mp, struct thread *td)
 #ifdef UFS_EXTATTR
 	ufs_extattr_uepm_init(&ump->um_extattr);
 #endif
+
 	/*
 	 * Set FS local "last mounted on" information (NULL pad)
 	 */
@@ -1175,6 +1177,7 @@ out:
 		free(fs->fs_si, M_UFSMNT);
 		free(fs, M_UFSMNT);
 	}
+	taskqueue_drain(taskqueue_thread, &mp->mnt_bdflush_task);
 	if (cp != NULL)
 		g_vfs_close_unlocked(cp);
 	if (ump != NULL) {
@@ -1290,6 +1293,7 @@ ffs_unmount(struct mount *mp, int mntflags)
 		taskqueue_free(ump->um_trim_tq);
 		free (ump->um_trimhash, M_TRIM);
 	}
+	taskqueue_drain(taskqueue_thread, &mp->mnt_bdflush_task);
 	vn_lock(ump->um_devvp, LK_EXCLUSIVE | LK_RETRY);
 	g_topology_lock();
 	g_vfs_close(ump->um_cp);

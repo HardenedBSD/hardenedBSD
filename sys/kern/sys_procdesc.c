@@ -393,13 +393,14 @@ procdesc_close_tail(struct file *fp, struct proc *p)
  * procdesc_close() - last close on a process descriptor.  If the process is
  * still running, terminate with SIGKILL (unless PDF_DAEMON is set) and let
  * its reaper clean up the mess; if not, we have to clean up the zombie
- * ourselves.
+ * ourselves, unless it is parked at its debugger.
  */
 static int
 procdesc_close(struct file *fp, struct thread *td)
 {
 	struct procdesc *pd;
 	struct proc *p;
+	bool parked;
 
 	KASSERT(fp->f_type == DTYPE_PROCDESC, ("procdesc_close: !procdesc"));
 
@@ -434,15 +435,31 @@ procdesc_close(struct file *fp, struct thread *td)
 			p->p_procdesc = NULL;
 			pd->pd_pid = -1;
 			procdesc_free(pd);
-			if (p->p_state == PRS_ZOMBIE) {
+
+			/*
+			 * A zombie which a debugger got via a ptrace
+			 * 'attach' is parked on the debugger's children
+			 * list.  The debugger holds none of its zombie
+			 * references, but can wait for it, and the wait
+			 * gives the zombie to the real parent.  Once the
+			 * last reference is dropped, proc_reap() would
+			 * give it to the real parent right away, and a
+			 * parent which forked it with PD_NOWAITPID cannot
+			 * wait for it.  Handle a parked zombie as a
+			 * traced live process below.
+			 */
+			parked = p->p_state == PRS_ZOMBIE &&
+			    proc_realparent(p) != p->p_pptr;
+			if (p->p_state == PRS_ZOMBIE && !parked) {
 				proc_reap(curthread, p, NULL, 0,
 				    PZOMBIEREF_PROCDESC);
 				goto out;
 			}
 
 			/*
-			 * Not a zombie, and no more opened process
-			 * descriptors. Clear PZOMBIEREF_PROCDESC
+			 * Not a zombie, or a zombie parked at its
+			 * debugger, and no more opened process
+			 * descriptors.  Clear PZOMBIEREF_PROCDESC
 			 * since right now nobody would call
 			 * proc_reap(p, PZOMBIEREF_PROCDESC).  The
 			 * flag is re-added if pdopenpid() is called.
@@ -460,14 +477,24 @@ procdesc_close(struct file *fp, struct thread *td)
 				 * (usually init(8)) so that there's
 				 * someone to pick up the pieces;
 				 * finally, terminate with prejudice.
+				 * A traced process or a parked zombie
+				 * stays with the debugger, and only gets
+				 * the reaper as the real parent.  The
+				 * debugger's wait gives the zombie to the
+				 * reaper, which proc_reparent() lets wait.
 				 */
 				p->p_sigparent = SIGCHLD;
-				if ((p->p_flag & P_TRACED) == 0) {
-					proc_reparent(p, p->p_reaper, true);
+				if ((p->p_flag & P_TRACED) != 0 || parked) {
+					reaper_adopt(p);
+				} else if (p->p_pptr == p->p_reaper) {
+					/*
+					 * The reaper is already the parent.
+					 * proc_reparent() would not re-enable
+					 * waitpid(2), so grant the reference.
+					 */
+					p->p_zombieref |= PZOMBIEREF_PARENT;
 				} else {
-					proc_clear_orphan(p);
-					p->p_oppid = p->p_reaper->p_pid;
-					proc_add_orphan(p, p->p_reaper);
+					proc_reparent(p, p->p_reaper, true);
 				}
 			}
 
@@ -809,20 +836,28 @@ kern_pddupfd(struct thread *td, int pdfd, int fd, int flags)
 	uint8_t fd_flags;
 	int error, fdr;
 
-	sx_slock(&proctree_lock);
-	error = fget_procdesc(td, pdfd, &cap_pddupfd_rights, EINVAL, &pfp,
-	    NULL, &p);
-	if (error == 0) {
-		if ((p->p_flag & P_WEXIT) != 0) {
-			error = ESRCH;
-			PROC_UNLOCK(p);
-		} else {
-			_PHOLD(p);
+	if (pdfd == PD_DUPFD_ME) {
+		error = 0;
+		p = curproc;
+		pfp = NULL;
+		PROC_LOCK(p);
+		_PHOLD(p);
+	} else {
+		sx_slock(&proctree_lock);
+		error = fget_procdesc(td, pdfd, &cap_pddupfd_rights, EINVAL,
+		    &pfp, NULL, &p);
+		if (error == 0) {
+			if ((p->p_flag & P_WEXIT) != 0) {
+				error = ESRCH;
+				PROC_UNLOCK(p);
+			} else {
+				_PHOLD(p);
+			}
 		}
+		sx_sunlock(&proctree_lock);
+		if (error != 0)
+			goto out;
 	}
-	sx_sunlock(&proctree_lock);
-	if (error != 0)
-		goto out;
 	AUDIT_ARG_PROCESS(p);
 	PROC_LOCK_ASSERT(p, MA_OWNED);
 
@@ -835,27 +870,53 @@ kern_pddupfd(struct thread *td, int pdfd, int fd, int flags)
 	 */
 	execve_block_wait(td, p);
 	error = p_candebug(td, p);
+	if (error != 0)
+		goto out1;
 
-	if (error == 0) {
-		PROC_UNLOCK(p);
-		error = fget_remote(td, p, fd, &fcaps, &fd_flags, &fp);
-		if (error == 0) {
-			if ((fp->f_ops->fo_flags & DFLAG_PASSABLE) == 0) {
-				error = EOPNOTSUPP;
-			} else {
-				error = finstall_refed(td, fp, &fdr, O_CLOEXEC |
-				    ((fd_flags & FD_RESOLVE_BENEATH) != 0 ?
-				    O_RESOLVE_BENEATH : 0), &fcaps);
-			}
-			if (error != 0) {
-				fdrop(fp, td);
-				filecaps_free(&fcaps);
-			} else {
-				td->td_retval[0] = fdr;
-			}
+	PROC_UNLOCK(p);
+	filecaps_fill(&fcaps);
+	fcaps.fc_nioctls = 0;
+	fp = NULL;
+	if (fd == PD_DUPFD_EXECUTABLE) {
+		if (p->p_textvp == NULL) {
+			error = ENOENT;
+			goto out2;
 		}
-		PROC_LOCK(p);
+		fd_flags = 0;
+		cap_rights_init(&fcaps.fc_rights, CAP_READ, CAP_SEEK,
+		    CAP_FCNTL, CAP_FSTAT, CAP_FEXECVE, CAP_MMAP_R, CAP_MMAP_X);
+		error = falloc_noinstall(td, &fp);
+		if (error != 0)
+			goto out2;
+		vget(p->p_textvp, LK_EXCLUSIVE | LK_RETRY);
+		error = vn_open_vnode(p->p_textvp, FREAD, td->td_ucred,
+		    td, fp);
+		if (error == 0) {
+			VOP_UNLOCK(p->p_textvp);
+			finit_open(fp, p->p_textvp, FREAD);
+		} else {
+			vput(p->p_textvp);
+		}
+	} else {
+		error = fget_remote(td, p, fd, &fcaps, &fd_flags, &fp);
+		if (error == 0 && (fp->f_ops->fo_flags & DFLAG_PASSABLE) == 0)
+			error = EOPNOTSUPP;
 	}
+	if (error == 0) {
+		error = finstall_refed(td, fp, &fdr, O_CLOEXEC |
+		    ((fd_flags & FD_RESOLVE_BENEATH) != 0 ?
+		    O_RESOLVE_BENEATH : 0), &fcaps);
+	}
+	if (error != 0) {
+		if (fp != NULL)
+			fdrop(fp, td);
+		filecaps_free(&fcaps);
+	} else {
+		td->td_retval[0] = fdr;
+	}
+out2:
+	PROC_LOCK(p);
+out1:
 	execve_unblock(td, p);
 	_PRELE(p);
 	PROC_UNLOCK(p);

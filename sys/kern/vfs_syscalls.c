@@ -1076,6 +1076,7 @@ sys_fchroot(struct thread *td, struct fchroot_args *uap)
 	int error;
 	uint8_t fdflags;
 
+	AUDIT_ARG_FD(uap->fd);
 	error = getvnode_path(td, uap->fd, &cap_fchroot_rights, &fdflags, &fp);
 	if (error != 0)
 		return (error);
@@ -1087,6 +1088,7 @@ sys_fchroot(struct thread *td, struct fchroot_args *uap)
 	vrefact(vp);
 	fdrop(fp, td);
 	vn_lock(vp, LK_SHARED | LK_RETRY);
+	AUDIT_ARG_VNODE1(vp);
 	error = kern_chroot(td, vp);
 	return (error);
 }
@@ -1217,7 +1219,7 @@ openflags(int *flagsp)
 	return (0);
 }
 
-static void
+void
 finit_open(struct file *fp, struct vnode *vp, int flags)
 {
 	/*
@@ -5391,4 +5393,93 @@ sys_copy_file_range(struct thread *td, struct copy_file_range_args *uap)
 	if (error == 0 && uap->outoffp != NULL)
 		error = copyout(outoffp, uap->outoffp, sizeof(off_t));
 	return (error);
+}
+
+static int
+disable_altdir(struct thread *td)
+{
+#ifdef MAC
+	int error;
+
+	error = mac_vnode_check_chaltroot(td->td_ucred, NULL);
+	if (error != 0)
+		return (error);
+#endif
+	pwd_altroot_clear(td);
+	return (0);
+}
+
+static int
+change_altdir(struct thread *td, struct vnode *vp)
+{
+	int error;
+
+	if (vp->v_type != VDIR) {
+		error = ENOTDIR;
+	} else {
+#ifdef MAC
+		error = mac_vnode_check_chaltroot(td->td_ucred, vp);
+		if (error == 0)
+#endif
+			error = VOP_ACCESS(vp, VEXEC, td->td_ucred, td);
+	}
+	VOP_UNLOCK(vp);
+	if (error == 0)
+		error = pwd_altroot(td, vp);
+	vrele(vp);
+	return (error);
+}
+
+int
+sys_chaltroot(struct thread *td, struct chaltroot_args *uap)
+{
+	struct nameidata nd;
+	int error;
+
+	error = chroot_check_priv(td);
+	if (error != 0)
+		return (error);
+
+	if (uap->path == NULL)
+		return (disable_altdir(td));
+
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | LOCKSHARED | AUDITVNODE1,
+	    UIO_USERSPACE, uap->path);
+	error = namei(&nd);
+	if (error != 0)
+		return (error);
+	NDFREE_PNBUF(&nd);
+	return (change_altdir(td, nd.ni_vp));
+}
+
+int
+sys_fchaltroot(struct thread *td, struct fchaltroot_args *uap)
+{
+	struct vnode *vp;
+	struct file *fp;
+	int error;
+	uint8_t fdflags;
+
+	AUDIT_ARG_FD(uap->fd);
+
+	error = chroot_check_priv(td);
+	if (error != 0)
+		return (error);
+
+	if (uap->fd == FCHALTROOT_DISABLE)
+		return (disable_altdir(td));
+
+	error = getvnode_path(td, uap->fd, &cap_fchroot_rights, &fdflags, &fp);
+	if (error != 0)
+		return (error);
+	if ((fdflags & UF_RESOLVE_BENEATH) != 0) {
+		fdrop(fp, td);
+		return (ENOTCAPABLE);
+	}
+	vp = fp->f_vnode;
+	vrefact(vp);
+	fdrop(fp, td);
+	vn_lock(vp, LK_SHARED | LK_RETRY);
+	AUDIT_ARG_VNODE1(vp);
+	return (change_altdir(td, vp));
 }
