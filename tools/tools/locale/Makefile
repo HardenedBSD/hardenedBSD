@@ -1,14 +1,11 @@
 # See https://wiki.freebsd.org/LocaleNewApproach
 # Taken from FreeBSD svn [base]/user/edwin/locale/cldr
 #
-# needs:
-# devel/p5-Tie-IxHash
-#
 # Modified by John Marino to suit DragonFly needs
 #
 
-CLDRVERSION=	48.2
-UCDVERSION=	17.0.0
+CLDRVERSION=	49
+UCDVERSION=	18.0.0
 
 .if ${.CURDIR} == ${.OBJDIR}
 .error Do make obj first.
@@ -22,10 +19,13 @@ ETCDIR=		${BASEDIR}/etc
 TOOLSDIR=	${BASEDIR}/tools
 PATCHDIR=	${BASEDIR}/patch
 UNIDIR=		${.OBJDIR:tA}/unicode
+FLUA?=		/usr/libexec/flua
+CLDR2DEF=	${FLUA} ${TOOLSDIR}/cldr2def.lua
 
-PKGS=	openjdk11 p5-Tie-IxHash p5-Text-Iconv utf8proc
+PKGS=	openjdk11 utf8proc
 tools-test:
 	@pkg info -e ${PKGS} || ( echo required packages: ${PKGS}; exit 1 )
+	@[ -x ${FLUA} ] || ( echo "${FLUA} not found"; exit 1 )
 
 KNOWN=		monetdef numericdef msgdef colldef ctypedef # timedef
 TYPES?=		${KNOWN}
@@ -92,7 +92,7 @@ post-install:
 CLEANDIRS+=	${t} ${t}.draft
 ${t}: ${ETCDIR}/alternativemonths.conf
 	mkdir -p ${t} ${t}.draft && \
-	perl -I ${TOOLSDIR} ${TOOLSDIR}/cldr2def.pl \
+	${CLDR2DEF} \
 		--unidir=${UNIDIR:tA} \
 		--etc=${ETCDIR:tA} \
 		--locales="${BASE_LOCALES_OF_INTEREST}" \
@@ -151,9 +151,9 @@ ${UNIDIR}/posix: ${UNIDIR}
 	ln -s -f ../posix ${.TARGET}
 clean-posix:
 	rm -rf posix ${UNIDIR}/posix
-${UNIDIR}/posix/xx_Comm_C.UTF-8.src: ${UNIDIR}/posix
-	perl -I ${TOOLSDIR} ${TOOLSDIR}/utf8-rollup.pl \
-	    --unidir=${UNIDIR}
+UTF8ROLLUP=	${FLUA} ${TOOLSDIR}/utf8-rollup.lua
+${UNIDIR}/posix/xx_Comm_C.UTF-8.src: ${UNIDIR}/posix ${TOOLSDIR}/utf8-rollup.lua
+	${UTF8ROLLUP} ${UNIDIR}
 post-posixcm: ${UNIDIR}/posix/xx_Comm_C.UTF-8.src
 .for enc in ${ENCODINGS}
 posixcm: posix/${enc}.cm
@@ -174,7 +174,6 @@ posix/${area}.UTF-8.src:
 
 # generate widths.txt using the data from libut8proc
 GETWIDTHS=${TOOLSDIR}/getwidths
-MKWIDTHS=${TOOLSDIR}/mkwidths.pl
 WIDTHS=	${ETCDIR}/final-maps/widths.txt
 
 U8CFLAGS!=pkgconf --cflags libutf8proc
@@ -186,6 +185,6 @@ CLEANFILES+=${TOOLSDIR}/getwidths
 
 widths:	${WIDTHS}
 ${WIDTHS}: posixcm ${GETWIDTHS}
-	${GETWIDTHS} | ${MKWIDTHS} ${.OBJDIR}/posix/UTF-8.cm ${.TARGET}
+	${GETWIDTHS} ${.OBJDIR}/posix/UTF-8.cm ${.TARGET}
 
 .include <bsd.obj.mk>
