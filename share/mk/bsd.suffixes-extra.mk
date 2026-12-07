@@ -58,14 +58,6 @@ PIEFLAG?=-fpie
 	    ${ACFLAGS} \
 	    -c ${.IMPSRC} -o ${.TARGET}
 
-<<<<<<< HEAD
-=======
-.asm.pieo:
-	${CC:N${CCACHE_BIN}} -x assembler-with-cpp ${PIEFLAG} -DPIC \
-	    ${SHARED_CFLAGS} ${CFLAGS} ${ACFLAGS} \
-	    -c ${.IMPSRC} -o ${.TARGET}
-
->>>>>>> rad/freebsd/current/main
 .S.pico:
 	${CC:N${CCACHE_BIN}} ${PICFLAG} -DPIC \
 	    ${SHARED_CFLAGS} ${CFLAGS} ${ACFLAGS} \
@@ -78,12 +70,4 @@ PIEFLAG?=-fpie
 	    ${ACFLAGS} \
 	    -c ${.IMPSRC} -o ${.TARGET}
 
-<<<<<<< HEAD
-=======
-.S.pieo:
-	${CC:N${CCACHE_BIN}} ${PIEFLAG} -DPIC \
-	    ${SHARED_CFLAGS} ${CFLAGS} ${ACFLAGS} \
-	    -c ${.IMPSRC} -o ${.TARGET}
-
->>>>>>> rad/freebsd/current/main
 .endif	# !target(__<bsd.suffixes-extra.mk>__)
