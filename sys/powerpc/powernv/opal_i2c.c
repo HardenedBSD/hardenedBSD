@@ -37,8 +37,8 @@
 #include <sys/mbuf.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
-#include <sys/mutex.h>
 #include <sys/rman.h>
+#include <sys/sx.h>
 #include <machine/bus.h>
 
 #include <vm/vm.h>
@@ -60,7 +60,7 @@ struct opal_i2c_softc
 	device_t dev;
 	device_t iicbus;
 	uint32_t opal_id;
-	struct mtx sc_mtx;
+	struct sx sc_lock;
 };
 
 /* OPAL I2C request */
@@ -99,11 +99,10 @@ static device_method_t opal_i2c_methods[] = {
 	DEVMETHOD_END
 };
 
-#define	I2C_LOCK(_sc)		mtx_lock(&(_sc)->sc_mtx)
-#define	I2C_UNLOCK(_sc)		mtx_unlock(&(_sc)->sc_mtx)
+#define	I2C_LOCK(_sc)		sx_xlock(&(_sc)->sc_lock)
+#define	I2C_UNLOCK(_sc)		sx_xunlock(&(_sc)->sc_lock)
 #define	I2C_LOCK_INIT(_sc) \
-	mtx_init(&_sc->sc_mtx, device_get_nameunit(_sc->dev), \
-	    "i2c", MTX_DEF)
+	sx_init(&(_sc)->sc_lock, device_get_nameunit((_sc)->dev))
 
 static driver_t opal_i2c_driver = {
 	"iichb",
@@ -156,6 +155,28 @@ opal_get_async_rc(struct opal_msg msg)
 		return OPAL_PARAMETER;
 	else
 		return htobe64(msg.params[1]);
+}
+
+static int
+opal_i2c_error(int rc)
+{
+
+	switch (rc) {
+	case OPAL_SUCCESS:
+		return (IIC_NOERR);
+	case OPAL_I2C_NACK_RCVD:
+		return (IIC_ENOACK);
+	case OPAL_I2C_TIMEOUT:
+		return (IIC_ETIMEOUT);
+	case OPAL_BUSY:
+	case OPAL_I2C_ARBT_LOST:
+		return (IIC_EBUSBSY);
+	case OPAL_PARAMETER:
+	case OPAL_I2C_INVALID_CMD:
+		return (IIC_ENOTSUPP);
+	default:
+		return (IIC_EBUSERR);
+	}
 }
 
 static int
@@ -247,10 +268,12 @@ opal_i2c_transfer(device_t dev, struct iic_msg *msgs, uint32_t nmsgs)
 		req.size = htobe32(msgs[i].len);
 		req.buffer_pa = htobe64(pmap_kextract((uint64_t)buf));
 
-		err = i2c_opal_send_request(sc->opal_id, &req);
+		err = opal_i2c_error(i2c_opal_send_request(sc->opal_id, &req));
 		if (err == 0 && buf != msgs[i].buf &&
 		    (msgs[i].flags & IIC_M_RD) != 0)
 			memcpy(msgs[i].buf, buf, msgs[i].len);
+		if (err != 0)
+			break;
 	}
 	I2C_UNLOCK(sc);
 	free(bounce, M_DEVBUF);
