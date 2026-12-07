@@ -629,6 +629,14 @@ _rtld(Elf_Addr *sp, func_ptr_type *exit_proc, Obj_Entry **objp)
 		;
 	aux = (Elf_Auxinfo *)sp;
 
+	/* Digest the auxiliary vector. */
+	for (i = 0; i < AT_COUNT; i++)
+		aux_info[i] = NULL;
+	for (auxp = aux; auxp->a_type != AT_NULL; auxp++) {
+		if (auxp->a_type < AT_COUNT)
+			aux_info[auxp->a_type] = auxp;
+	}
+	arch_fix_auxv(aux, aux_info);
 
 #ifdef HARDENEDBSD
 	/* Load PaX flags */
@@ -639,14 +647,6 @@ _rtld(Elf_Addr *sp, func_ptr_type *exit_proc, Obj_Entry **objp)
 
 	cache_harden_rtld();
 #endif
-	/* Digest the auxiliary vector. */
-	for (i = 0; i < AT_COUNT; i++)
-		aux_info[i] = NULL;
-	for (auxp = aux; auxp->a_type != AT_NULL; auxp++) {
-		if (auxp->a_type < AT_COUNT)
-			aux_info[auxp->a_type] = auxp;
-	}
-	arch_fix_auxv(aux, aux_info);
 
 	/* Initialize and relocate ourselves. */
 	assert(aux_info[AT_BASE] != NULL);
