@@ -24,7 +24,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd January 23, 2026
+.Dd December 7, 2026
 .Dt CAPSICUM 4
 .Os
 .Sh NAME
@@ -60,9 +60,9 @@ provides two core kernel primitives:
 .It capability mode
 A process mode, entered by invoking
 .Xr cap_enter 2 ,
-in which access to global OS namespaces (such as the file system and PID
-namespaces) is restricted; only explicitly delegated rights, referenced by
-memory mappings or file descriptors, may be used.
+in which access to global OS namespaces (such as the file system, PID, and
+network address namespaces) is restricted; only explicitly delegated rights,
+referenced by memory mappings or file descriptors, may be used.
 Once set, the flag is inherited by future children processes, and may not be
 cleared.
 .Pp
@@ -143,7 +143,7 @@ is not part of
 itself:
 .Bl -tag -width indent
 .It Xr capsicum_helpers 3
-A set of a inline functions which simplify modifying programs to use
+A set of inline functions which simplify modifying programs to use
 .Nm .
 .It Xr libcasper 3
 A library that provides services for sandboxed applications, such as operating
