@@ -45,7 +45,6 @@
 #include "mpi3mr_cam.h"
 #include "mpi3mr_app.h"
 
-static int 	sc_ids;
 static int	mpi3mr_pci_probe(device_t);
 static int	mpi3mr_pci_attach(device_t);
 static int	mpi3mr_pci_detach(device_t);
@@ -88,7 +87,13 @@ struct mpi3mr_ident {
 	const char	*desc;
 } mpi3mr_identifiers[] = {
 	{ MPI3_MFGPAGE_VENDORID_BROADCOM, MPI3_MFGPAGE_DEVID_SAS4116,
-	    0xffff, 0xffff, 0, "Broadcom MPIMR 3.0 controller" },
+		0xffff, 0xffff, 0, "Broadcom SAS4116 MPIMR 3.0 controller" },
+	{ MPI3_MFGPAGE_VENDORID_BROADCOM, MPI3_MFGPAGE_DEVID_SAS5116_MPI,
+		0xffff, 0xffff, 0,
+		"Broadcom SAS5116 MPIMR 3.0 controller (Supervisor)" },
+	{ MPI3_MFGPAGE_VENDORID_BROADCOM, MPI3_MFGPAGE_DEVID_SAS5116_MPI_NS,
+		0xffff, 0xffff, 0,
+		"Broadcom SAS5116 MPIMR 3.0 controller (Non-Supervisor)" },
 	{ 0 }
 };
 
@@ -97,6 +102,17 @@ MODULE_PNP_INFO("U16:vendor;U16:device;U16:subvendor;U16:subdevice;D:#", pci,
     mpi3mr, mpi3mr_identifiers, nitems(mpi3mr_identifiers) - 1);
 
 MODULE_DEPEND(mpi3mr, cam, 1, 1, 1);
+
+static int
+mpi3mr_sysctl_reply_qfull_count(SYSCTL_HANDLER_ARGS)
+{
+	struct mpi3mr_softc *sc = (struct mpi3mr_softc *)arg1;
+	uint32_t val;
+
+	val = mpi3mr_atomic_read(&sc->reply_qfull_count);
+
+	return (sysctl_handle_int(oidp, &val, 0, req));
+}
 
 /*
  * mpi3mr_setup_sysctl:	setup sysctl values for mpi3mr
@@ -159,6 +175,13 @@ mpi3mr_setup_sysctl(struct mpi3mr_softc *sc)
 	SYSCTL_ADD_UINT(sysctl_ctx, SYSCTL_CHILDREN(sysctl_tree),
 	    OID_AUTO, "iot_enable", CTLFLAG_RW, &sc->iot_enable, 0,
 	    "IO throttling enable at driver level(for debug purpose)");
+
+	SYSCTL_ADD_PROC(sysctl_ctx, SYSCTL_CHILDREN(sysctl_tree),
+			OID_AUTO, "reply_qfull_count",
+			CTLTYPE_UINT | CTLFLAG_RD,
+			sc, 0,
+			mpi3mr_sysctl_reply_qfull_count, "IU",
+			"Number of times reply queue full prevention triggered");
 }
 
 /*
@@ -447,7 +470,7 @@ mpi3mr_pci_attach(device_t dev)
 	if ((error = mpi3mr_setup_resources(sc)) != 0)
 		goto load_failed;
 	
-	sc->id = sc_ids++;
+	sc->id = device_get_unit(sc->mpi3mr_dev);
 	mpi3mr_atomic_set(&sc->fw_outstanding, 0);
 	mpi3mr_atomic_set(&sc->pend_ioctls, 0);
 	sc->admin_req = NULL;
@@ -713,7 +736,7 @@ mpi3mr_pci_detach(device_t dev)
 	}
 
 	i = 0;
-	while (mpi3mr_atomic_read(&sc->pend_ioctls) && (i < 180)) {
+	while (mpi3mr_atomic_read(&sc->pend_ioctls) && (i < 600)) {
 		i++;
 		if (!(i % 5)) {
 			mpi3mr_dprint(sc, MPI3MR_INFO,
@@ -722,15 +745,15 @@ mpi3mr_pci_detach(device_t dev)
 		pause("mpi3mr_shutdown", hz);
 	}
 
-	mpi3mr_cleanup_ioc(sc);
-	mpi3mr_cleanup_event_taskq(sc);
 	mpi3mr_app_detach(sc);
+	mpi3mr_cleanup_ioc(sc);
+	mpi3mr_flush_io(sc);
+	mpi3mr_cleanup_event_taskq(sc);
 	mpi3mr_cam_detach(sc);
 	mpi3mr_cleanup_interrupts(sc);
 	mpi3mr_destory_mtx(sc);
 	mpi3mr_free_mem(sc);
 	mpi3mr_release_resources(sc);
-	sc_ids--;
 	return (0);
 }
 

@@ -59,6 +59,7 @@
 
 #include <sys/lock.h>
 #include <sys/mutex.h>
+#include <sys/sx.h>
 #include <sys/endian.h>
 #include <sys/sysent.h>
 #include <sys/taskqueue.h>
@@ -87,8 +88,8 @@
 #include <sys/kthread.h>
 #include "mpi/mpi30_api.h"
 
-#define MPI3MR_DRIVER_VERSION	"8.14.0.2.0"
-#define MPI3MR_DRIVER_RELDATE	"9th Apr 2025"
+#define MPI3MR_DRIVER_VERSION	"8.20.0.4.0"
+#define MPI3MR_DRIVER_RELDATE	"16-September-2026"
 
 #define MPI3MR_DRIVER_NAME	"mpi3mr"
 
@@ -117,7 +118,7 @@
 #define MPI3MR_MAX_SGL_ENTRIES		2048
 
 #define MPI3MR_AREQQ_SIZE	(2 * MPI3MR_4K_PGSZ)
-#define MPI3MR_AREPQ_SIZE	(4 * MPI3MR_4K_PGSZ)
+#define MPI3MR_AREPQ_SIZE	(8 * MPI3MR_4K_PGSZ)
 #define MPI3MR_AREQ_FRAME_SZ	128
 #define MPI3MR_AREP_FRAME_SZ	16
 
@@ -127,7 +128,8 @@
 /* Operational queue management definitions */
 #define MPI3MR_OP_REQ_Q_QD		512
 #define MPI3MR_OP_REP_Q_QD		1024
-#define MPI3MR_OP_REP_Q_QD_A0		4096
+#define MPI3MR_OP_REP_Q_QD2K		2048
+#define MPI3MR_OP_REP_Q_QD4K		4096
 
 #define MPI3MR_THRESHOLD_REPLY_COUNT	100
 
@@ -143,18 +145,11 @@
 #define MPI3MR_HOSTTAG_TMS		5
 #define MPI3MR_HOSTTAG_CFGCMDS		6
 
-#define MAX_MGMT_ADAPTERS 8
 #define MPI3MR_WAIT_BEFORE_CTRL_RESET 5
 
 #define MPI3MR_RESET_REASON_OSTYPE_FREEBSD        0x4
 #define MPI3MR_RESET_REASON_OSTYPE_SHIFT	  28
-#define MPI3MR_RESET_REASON_IOCNUM_SHIFT          20
-
-struct mpi3mr_mgmt_info {
-	uint16_t count;
-	struct mpi3mr_softc *sc_ptr[MAX_MGMT_ADAPTERS];
-	int max_index;
-};
+#define MPI3MR_RESET_REASON_IOCNUM_SHIFT	  20
 
 extern char fmt_os_ver[16];
 
@@ -163,7 +158,7 @@ extern char fmt_os_ver[16];
 								raw_os_ver[0], raw_os_ver[1], raw_os_ver[2],\
 								raw_os_ver[3], raw_os_ver[4], raw_os_ver[5],\
 								raw_os_ver[6]);
-#define MPI3MR_NUM_DEVRMCMD             1
+#define MPI3MR_NUM_DEVRMCMD             16
 #define MPI3MR_HOSTTAG_DEVRMCMD_MIN     (MPI3MR_HOSTTAG_CFGCMDS + 1)
 #define MPI3MR_HOSTTAG_DEVRMCMD_MAX     (MPI3MR_HOSTTAG_DEVRMCMD_MIN + \
                                                 MPI3MR_NUM_DEVRMCMD - 1)
@@ -276,7 +271,6 @@ enum mpi3mr_iocstate {
         MRIOC_STATE_BECOMING_READY,
         MRIOC_STATE_RESET_REQUESTED,
         MRIOC_STATE_UNRECOVERABLE,
-        MRIOC_STATE_COUNT,
 };
 
 /* Init type definitions */
@@ -317,6 +311,7 @@ enum mpi3mr_reset_reason {
 	MPI3MR_RESET_FROM_FIRMWARE = 27,
 	MPI3MR_DEFAULT_RESET_REASON = 28,
 	MPI3MR_RESET_FROM_CFG_REQ_TIMEOUT = 29,
+	MPI3MR_RESET_FROM_INVALID_COMPLETION = 30,
 	MPI3MR_RESET_REASON_COUNT,
 };
 
@@ -371,14 +366,15 @@ struct mpi3mr_ioc_facts
 	U16 io_throttle_data_length;
 	U16 io_throttle_low;
 	U16 io_throttle_high;
+	bool max_req_limit;
 };
 
 struct mpi3mr_op_req_queue {
 	U16 ci;
 	U16 pi;
 	U16 num_reqs;
-	U8  qid;
-	U8  reply_qid;
+	U16  qid;
+	U16  reply_qid;
 	U32 qsz;
 	void *q_base;
 	bus_dma_tag_t q_base_tag;
@@ -390,7 +386,7 @@ struct mpi3mr_op_req_queue {
 struct mpi3mr_op_reply_queue {
 	U16 ci;
 	U8 ephase;
-	U8 qid;
+	U16 qid;
 	U16 num_replies;
 	U32 qsz;
 	bus_dma_tag_t q_base_tag;
@@ -400,6 +396,7 @@ struct mpi3mr_op_reply_queue {
 	mpi3mr_atomic_t pend_ios;
 	bool in_use;
 	struct mtx q_lock;
+	U16 qfull_watermark;
 };
 
 struct irq_info {
@@ -479,6 +476,7 @@ struct mpi3mr_cmd {
 	struct callout			callout;
 	bool				callout_owner;
 	U16				hosttag;
+	U16				targ_dev_handle;
 	U8				req_qidx;
 	Mpi3SCSIIORequest_t		io_request;
 };
@@ -553,7 +551,8 @@ struct mpi3mr_softc {
 #define MPI3MR_FLAGS_DIAGRESET		(1 << 1)
 #define	MPI3MR_FLAGS_ATTACH_DONE	(1 << 2)
 #define	MPI3MR_FLAGS_PORT_ENABLE_DONE	(1 << 3)
-	U8 id;
+	int id;
+	TAILQ_ENTRY(mpi3mr_softc) mrioc_mgmt_link;
 	int cpu_count;
 	char name[MPI3MR_NAME_LENGTH];
 	char driver_name[MPI3MR_NAME_LENGTH];
@@ -622,6 +621,7 @@ struct mpi3mr_softc {
 	U8 *admin_reply;
 	struct mtx admin_reply_lock;
 	bool admin_in_use;
+	bool admin_pend;
 
 	U32 num_reply_bufs;
 	bus_dma_tag_t			reply_buf_tag;
@@ -671,6 +671,7 @@ struct mpi3mr_softc {
 	struct mpi3mr_drvr_cmd init_cmds;
 	struct mpi3mr_ioc_facts facts;
 	U16 reply_sz;
+	U16 op_req_sz;
 	U16 op_reply_sz;
 
 	U32 event_masks[MPI3_EVENT_NOTIFY_EVENTMASK_WORDS];
@@ -690,6 +691,7 @@ struct mpi3mr_softc {
 	U16 chain_buf_count;
 
 	struct mpi3mr_drvr_cmd ioctl_cmds;
+	struct sx ioctl_sx;
 	struct mpi3mr_drvr_cmd host_tm_cmds;
 	struct mpi3mr_drvr_cmd dev_rmhs_cmds[MPI3MR_NUM_DEVRMCMD];
 	struct mpi3mr_drvr_cmd evtack_cmds[MPI3MR_NUM_EVTACKCMD];
@@ -775,6 +777,14 @@ struct mpi3mr_softc {
 	void   *timestamp_chan;
 	u_int8_t timestamp_thread_active;
 	U32 ts_update_interval;
+	U8 early_ts_sync_done;
+#define MPI3MR_TSUPDATE_INTERVAL	900
+#define MPI3MR_EARLY_TSUPDATE_SECONDS	60
+
+	mpi3mr_atomic_t reply_qfull_count;
+	bool prevent_reply_qfull;
+	bool invalid_io_comp;
+	bool skip_dev_shutdown_on_unload;
 };
 
 static __inline uint64_t
@@ -884,6 +894,8 @@ mpi3mr_find_first_zero_bit(void *p, int bit_count)
 
 	sz = bit_count % 8 ? (bit_count / 8 + 1) : (bit_count / 8);
 	loc = malloc(sz, M_MPI3MR, M_NOWAIT | M_ZERO);
+	if (!loc)
+		return (bit_count);
 
 	memcpy(loc, p, sz);
 
@@ -925,6 +937,7 @@ int
 mpi3mr_alloc_interrupts(struct mpi3mr_softc *sc, U16 setup_one);
 
 void mpi3mr_cleanup_ioc(struct mpi3mr_softc *sc);
+void mpi3mr_flush_io(struct mpi3mr_softc *sc);
 int mpi3mr_initialize_ioc(struct mpi3mr_softc *sc, U8 reason);
 void mpi3mr_build_zero_len_sge(void *paddr);
 int mpi3mr_issue_event_notification(struct mpi3mr_softc *sc);
@@ -1004,7 +1017,7 @@ void mpi3mr_set_io_divert_for_all_vd_in_tg(struct mpi3mr_softc *sc,
 	struct mpi3mr_throttle_group_info *tg, U8 divert_value);
 enum mpi3mr_iocstate mpi3mr_get_iocstate(struct mpi3mr_softc *sc);
 void mpi3mr_poll_pend_io_completions(struct mpi3mr_softc *sc);
-void int_to_lun(unsigned int lun, U8 *req_lun);
+void int_to_lun(uint64_t lun, U8 *req_lun);
 void trigger_reset_from_watchdog(struct mpi3mr_softc *sc, U8 reset_type, U16 reset_reason);
 void mpi3mr_alloc_ioctl_dma_memory(struct mpi3mr_softc *sc);
 int mpi3mr_cfg_get_driver_pg1(struct mpi3mr_softc *sc);
