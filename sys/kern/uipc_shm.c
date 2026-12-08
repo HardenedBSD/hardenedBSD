@@ -194,21 +194,66 @@ SYSCTL_INT(_vm_largepages, OID_AUTO, reclaim_tries,
 #define	shm_rangelock_wlock(shmfd, start, end)				\
 	rangelock_wlock(&(shmfd)->shm_rl, (start), (end))
 
+/* A user buffer chunk of up to PAGE_SIZE bytes spans at most two pages. */
+#define	UIOMOVE_OBJECT_MAXHOLD	2
+
+/*
+ * Hold the pages of the user buffer for the next transfer, clipping
+ * *tlenp to the current iovec.  Called without the object's page busied,
+ * so faulting the buffer in cannot wait for our own busy.
+ */
 static int
-uiomove_object_page(vm_object_t obj, size_t len, struct uio *uio)
+uiomove_object_hold(struct uio *uio, size_t *tlenp, vm_page_t *ma,
+    int *countp)
+{
+	struct iovec *iov;
+	vm_prot_t prot;
+	int count;
+
+	while (uio->uio_iov->iov_len == 0) {
+		uio->uio_iov++;
+		uio->uio_iovcnt--;
+	}
+	iov = uio->uio_iov;
+	*tlenp = MIN(*tlenp, iov->iov_len);
+	prot = uio->uio_rw == UIO_WRITE ? VM_PROT_READ : VM_PROT_WRITE;
+	count = vm_fault_quick_hold_pages(&curproc->p_vmspace->vm_map,
+	    (vm_offset_t)iov->iov_base, *tlenp, prot, ma,
+	    UIOMOVE_OBJECT_MAXHOLD);
+	if (count == -1)
+		return (EFAULT);
+	*countp = count;
+	return (0);
+}
+
+static int
+uiomove_object_page(vm_object_t obj, size_t len, struct uio *uio,
+    bool safe_nobusy)
 {
 	struct pctrie_iter pages;
-	vm_page_t m;
+	vm_page_t m, ma[UIOMOVE_OBJECT_MAXHOLD];
+	vm_offset_t uoffset;
 	vm_pindex_t idx;
+	ssize_t resid;
 	size_t tlen;
-	int error, offset, rv;
+	int error, flags, held, nofaulting, offset, rv;
+	bool write;
 
 	idx = OFF_TO_IDX(uio->uio_offset);
 	offset = uio->uio_offset & PAGE_MASK;
 	tlen = MIN(PAGE_SIZE - offset, len);
+	write = uio->uio_rw == UIO_WRITE;
+	if (safe_nobusy)
+		flags = VM_ALLOC_NOBUSY | VM_ALLOC_IGN_SBUSY | VM_ALLOC_WIRED;
+	else if (!write)
+		flags = VM_ALLOC_SBUSY | VM_ALLOC_IGN_SBUSY;
+	else
+		flags = 0;
+	held = 0;
 
-	rv = vm_page_grab_valid_unlocked(&m, obj, idx,
-	    VM_ALLOC_SBUSY | VM_ALLOC_IGN_SBUSY | VM_ALLOC_NOCREAT);
+again:
+	rv = vm_page_grab_valid_unlocked(&m, obj, idx, flags |
+	    VM_ALLOC_NOCREAT);
 	if (rv == VM_PAGER_OK)
 		goto found;
 
@@ -220,54 +265,109 @@ uiomove_object_page(vm_object_t obj, size_t len, struct uio *uio)
 	vm_page_iter_init(&pages, obj);
 	VM_OBJECT_WLOCK(obj);
 	m = vm_radix_iter_lookup(&pages, idx);
-	if (uio->uio_rw == UIO_READ && m == NULL &&
-	    !vm_pager_has_page(obj, idx, NULL, NULL)) {
+	if (!write && m == NULL && !vm_pager_has_page(obj, idx, NULL, NULL)) {
 		VM_OBJECT_WUNLOCK(obj);
-		return (uiomove(__DECONST(void *, zero_region), tlen, uio));
+		error = uiomove(__DECONST(void *, zero_region), tlen, uio);
+		goto out;
 	}
 
 	/*
-	 * Although the tmpfs vnode lock is held here, it is
+	 * Although a tmpfs vnode lock may be held here, it is
 	 * nonetheless safe to sleep waiting for a free page.  The
 	 * pageout daemon does not need to acquire the tmpfs vnode
 	 * lock to page out tobj's pages because tobj is a OBJT_SWAP
 	 * type object.
 	 */
-	rv = vm_page_grab_valid_iter(&m, obj, idx,
-	    VM_ALLOC_NORMAL | VM_ALLOC_SBUSY | VM_ALLOC_IGN_SBUSY, &pages);
+	rv = vm_page_grab_valid_iter(&m, obj, idx, VM_ALLOC_NORMAL | flags,
+	    &pages);
 	if (rv != VM_PAGER_OK) {
 		VM_OBJECT_WUNLOCK(obj);
 		if (bootverbose) {
 			printf("uiomove_object: vm_obj %p idx %jd "
 			    "pager error %d\n", obj, idx, rv);
 		}
-		return (rv == VM_PAGER_AGAIN ? ENOSPC : EIO);
+		error = rv == VM_PAGER_AGAIN ? ENOSPC : EIO;
+		goto out;
 	}
 	VM_OBJECT_WUNLOCK(obj);
 
 found:
-	error = uiomove_fromphys(&m, offset, tlen, uio);
-	if (uio->uio_rw == UIO_WRITE) {
-		/*
-		 * Even a failed copy may have changed the page's contents,
-		 * because uiomove_fromphys() can copy part of the data before
-		 * it fails.
-		 */
-		vm_page_set_dirty(m);
+	resid = uio->uio_resid;
+	if (held != 0) {
+		uoffset = (vm_offset_t)uio->uio_iov->iov_base & PAGE_MASK;
+		if (write)
+			pmap_copy_pages(ma, uoffset, &m, offset, tlen);
+		else
+			pmap_copy_pages(&m, offset, ma, uoffset, tlen);
+		uioadvance(uio, tlen);
+		error = 0;
+	} else {
+		if (uio->uio_segflg == UIO_USERSPACE && !safe_nobusy) {
+			/*
+			 * The page is busy, and a fault on the user
+			 * buffer might need that same busy if the
+			 * buffer maps the page.  Do not fault, and
+			 * fall back to holding the buffer below.
+			 */
+			nofaulting = vm_fault_disable_pagefaults();
+		} else {
+			nofaulting = -1;
+		}
+		error = uiomove_fromphys(&m, offset, tlen, uio);
+		vm_fault_enable_pagefaults(nofaulting);
 	}
-	vm_page_activate(m);
-	vm_page_sunbusy(m);
 
+	/*
+	 * Even a failed copy may have changed the page's contents,
+	 * because the copy can transfer part of the data before
+	 * it fails.
+	 */
+	if (write)
+		vm_page_set_dirty(m);
+
+	if (safe_nobusy) {
+		vm_page_unwire(m, PQ_ACTIVE);
+	} else {
+		vm_page_activate(m);
+		if (write)
+			vm_page_xunbusy(m);
+		else
+			vm_page_sunbusy(m);
+	}
+
+	if (error == EFAULT && held == 0 && uio->uio_segflg == UIO_USERSPACE &&
+	    !safe_nobusy) {
+		if (uio->uio_resid != resid) {
+			/* Let the caller come back for the rest. */
+			error = 0;
+		} else {
+			/*
+			 * Fault the buffer in and hold it, with the page
+			 * unbusied, then copy between the physical pages.
+			 */
+			error = uiomove_object_hold(uio, &tlen, ma, &held);
+			if (error == 0)
+				goto again;
+		}
+	}
+out:
+	if (held != 0)
+		vm_page_unhold_pages(ma, held);
 	return (error);
 }
 
-int
-uiomove_object(vm_object_t obj, off_t obj_size, struct uio *uio)
+#define	UIOMOVE_OBJ_NOBUSY	0x0001	/* safe to not busy the object's page
+					   for I/O */
+
+static int
+uiomove_object1(vm_object_t obj, off_t obj_size, struct uio *uio,
+    int flags)
 {
 	ssize_t resid;
 	size_t len;
 	int error;
 
+	MPASS((flags & UIOMOVE_OBJ_NOBUSY) == 0 || uio->uio_rw == UIO_READ);
 	error = 0;
 	while ((resid = uio->uio_resid) > 0) {
 		if (obj_size <= uio->uio_offset)
@@ -275,11 +375,31 @@ uiomove_object(vm_object_t obj, off_t obj_size, struct uio *uio)
 		len = MIN(obj_size - uio->uio_offset, resid);
 		if (len == 0)
 			break;
-		error = uiomove_object_page(obj, len, uio);
+		error = uiomove_object_page(obj, len, uio,
+		    (flags & UIOMOVE_OBJ_NOBUSY) != 0);
 		if (error != 0 || resid == uio->uio_resid)
 			break;
 	}
 	return (error);
+}
+
+int
+uiomove_object(vm_object_t obj, off_t obj_size, struct uio *uio)
+{
+	return (uiomove_object1(obj, obj_size, uio, 0));
+}
+
+/*
+ * A variant of uiomove_object() with an optimization: for I/O, the
+ * object page is wired instead of busied for the copy, which must be
+ * a read.  The caller guarantees that the page is neither modified,
+ * other than through mappings, nor removed from the object meanwhile.
+ */
+int
+uioread_stable_object(vm_object_t obj, off_t obj_size, struct uio *uio)
+{
+	MPASS(uio->uio_rw == UIO_READ);
+	return (uiomove_object1(obj, obj_size, uio, UIOMOVE_OBJ_NOBUSY));
 }
 
 static u_long count_largepages[MAXPAGESIZES];
@@ -484,6 +604,7 @@ shm_read(struct file *fp, struct uio *uio, struct ucred *active_cred,
 {
 	struct shmfd *shmfd;
 	void *rl_cookie;
+	off_t end;
 	int error;
 
 	shmfd = fp->f_data;
@@ -493,9 +614,10 @@ shm_read(struct file *fp, struct uio *uio, struct ucred *active_cred,
 		return (error);
 #endif
 	foffset_lock_uio(fp, uio, flags);
-	rl_cookie = shm_rangelock_rlock(shmfd, uio->uio_offset,
-	    uio->uio_offset + uio->uio_resid);
-	error = uiomove_object(shmfd->shm_object, shmfd->shm_size, uio);
+	end = uio->uio_resid > OFF_MAX - uio->uio_offset ? OFF_MAX :
+	    uio->uio_offset + uio->uio_resid;
+	rl_cookie = shm_rangelock_rlock(shmfd, uio->uio_offset, end);
+	error = uioread_stable_object(shmfd->shm_object, shmfd->shm_size, uio);
 	shm_rangelock_unlock(shmfd, rl_cookie);
 	foffset_unlock_uio(fp, uio, flags);
 	return (error);
