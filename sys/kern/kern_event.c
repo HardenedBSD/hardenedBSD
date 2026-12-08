@@ -35,47 +35,46 @@
 #define	_WANT_FREEBSD11_KEVENT
 #endif
 
-#include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/capsicum.h>
-#include <sys/kernel.h>
-#include <sys/limits.h>
-#include <sys/lock.h>
-#include <sys/mutex.h>
-#include <sys/proc.h>
-#include <sys/malloc.h>
-#include <sys/unistd.h>
+#include <sys/event.h>
+#include <sys/eventvar.h>
+#include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/filio.h>
-#include <sys/fcntl.h>
 #include <sys/imgact.h>
 #include <sys/jail.h>
 #include <sys/jaildesc.h>
+#include <sys/kernel.h>
 #include <sys/kthread.h>
-#include <sys/selinfo.h>
-#include <sys/queue.h>
-#include <sys/event.h>
-#include <sys/eventvar.h>
+#ifdef KTRACE
+#include <sys/ktrace.h>
+#endif
+#include <sys/limits.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/mutex.h>
 #include <sys/poll.h>
+#include <sys/proc.h>
 #include <sys/protosw.h>
+#include <sys/queue.h>
 #include <sys/resourcevar.h>
 #include <sys/sbuf.h>
+#include <sys/selinfo.h>
 #include <sys/sigio.h>
 #include <sys/signalvar.h>
 #include <sys/socket.h>
 #include <sys/socketvar.h>
 #include <sys/stat.h>
+#include <sys/syscallsubr.h>
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
-#include <sys/syscallsubr.h>
 #include <sys/taskqueue.h>
 #include <sys/uio.h>
+#include <sys/unistd.h>
 #include <sys/user.h>
-#ifdef KTRACE
-#include <sys/ktrace.h>
-#endif
 #include <machine/atomic.h>
 #ifdef COMPAT_FREEBSD32
 #include <compat/freebsd32/freebsd32.h>
@@ -1114,10 +1113,11 @@ filt_userattach(struct knote *kn)
 	 * EVFILT_USER knotes are not attached to anything in the kernel.
 	 */
 	kn->kn_hook = NULL;
-	if (kn->kn_fflags & NOTE_TRIGGER)
+	if ((kn->kn_sfflags & NOTE_TRIGGER) != 0)
 		kn->kn_hookid = 1;
 	else
 		kn->kn_hookid = 0;
+	kn->kn_sfflags &= NOTE_FFLAGSMASK;
 	return (0);
 }
 
@@ -2230,11 +2230,16 @@ retry:
 			kn_enter_flux(kn);
 			kq->kq_count--;
 			KQ_UNLOCK(kq);
+			touch = !kn->kn_fop->f_isfd &&
+			    kn->kn_fop->f_touch != NULL;
 			/*
 			 * We don't need to lock the list since we've
 			 * marked the knote as being in flux.
 			 */
-			*kevp = kn->kn_kevent;
+			if (touch)
+				kn->kn_fop->f_touch(kn, kevp, EVENT_PROCESS);
+			else
+				*kevp = kn->kn_kevent;
 			knote_drop(kn, td);
 			KQ_LOCK(kq);
 			kn = NULL;
