@@ -191,23 +191,23 @@ crypto/armv8/armv8_crypto.c			optional armv8crypto
 armv8_crypto_wrap.o				optional armv8crypto	\
 	dependency	"$S/crypto/armv8/armv8_crypto_wrap.c"		\
 	compile-with	"${CC} -c ${CFLAGS:C/^-O2$/-O3/:N-nostdinc:N-mgeneral-regs-only} -I$S/crypto/armv8 ${WERROR} ${NO_WCAST_QUAL} ${CFLAGS:M-march=*:S/^$/-march=armv8-a/}+crypto ${.IMPSRC}" \
-	no-implicit-rule						\
+	no-ctfconvert no-implicit-rule					\
 	clean		"armv8_crypto_wrap.o"
 aesv8-armx.o					optional armv8crypto | ossl	\
 	dependency	"$S/crypto/openssl/aarch64/aesv8-armx.S"		\
 	compile-with	"${CC} -c ${CFLAGS:C/^-O2$/-O3/:N-nostdinc:N-mgeneral-regs-only} -I$S/crypto/armv8 -I$S/crypto/openssl ${WERROR} ${NO_WCAST_QUAL} ${CFLAGS:M-march=*:S/^$/-march=armv8-a/}+crypto ${.IMPSRC}" \
-	no-implicit-rule						\
+	no-ctfconvert no-implicit-rule					\
 	clean		"aesv8-armx.o"
 ghashv8-armx.o					optional armv8crypto | ossl \
 	dependency	"$S/crypto/openssl/aarch64/ghashv8-armx.S"	\
 	compile-with	"${CC} -c ${CFLAGS:C/^-O2$/-O3/:N-nostdinc:N-mgeneral-regs-only} -I$S/crypto/armv8 -I$S/crypto/openssl ${WERROR} ${NO_WCAST_QUAL} ${CFLAGS:M-march=*:S/^$/-march=armv8-a/}+crypto ${.IMPSRC}" \
-	no-implicit-rule						\
+	no-ctfconvert no-implicit-rule					\
 	clean		"ghashv8-armx.o"
 
 aes-gcm-armv8_64.o				optional ossl		\
 	dependency	"$S/crypto/openssl/aarch64/aes-gcm-armv8_64.S" \
 	compile-with	"${CC} -c ${CFLAGS:N-nostdinc:N-mgeneral-regs-only} -I$S/crypto/openssl ${WERROR} ${NO_WCAST_QUAL} ${CFLAGS:M-march=*:S/^$/-march=armv8-a/}+crypto ${.IMPSRC}" \
-	no-implicit-rule						\
+	no-ctfconvert no-implicit-rule					\
 	clean		"aes-gcm-armv8_64.o"
 
 crypto/des/des_enc.c				optional netsmb
@@ -251,13 +251,13 @@ contrib/openzfs/module/icp/asm-aarch64/blake3/b3_aarch64_sse41.S	optional zfs co
 zfs-sha256-armv8.o	optional zfs \
 	dependency "$S/contrib/openzfs/module/icp/asm-aarch64/sha2/sha256-armv8.S" \
 	compile-with "${CC} -c ${ZFS_ASM_CFLAGS:N-mgeneral-regs-only} -o ${.TARGET} ${WERROR} $S/contrib/openzfs/module/icp/asm-aarch64/sha2/sha256-armv8.S" \
-	no-implicit-rule \
+	no-ctfconvert no-implicit-rule \
 	clean "zfs-sha256-armv8.o"
 
 zfs-sha512-armv8.o	optional zfs \
 	dependency "$S/contrib/openzfs/module/icp/asm-aarch64/sha2/sha512-armv8.S" \
 	compile-with "${CC} -c ${ZFS_ASM_CFLAGS:N-mgeneral-regs-only} -o ${.TARGET} ${WERROR} $S/contrib/openzfs/module/icp/asm-aarch64/sha2/sha512-armv8.S" \
-	no-implicit-rule \
+	no-ctfconvert no-implicit-rule \
 	clean "zfs-sha512-armv8.o"
 
 ##
