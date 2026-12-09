@@ -1458,12 +1458,18 @@ out:
 		mode_hdr = (struct scsi_mode_header_6 *)csio->data_ptr;
 		if (cam_ccb_status(done_ccb) == CAM_REQ_CMP) {
 			struct scsi_control_page *page;
-			uint8_t *offset;
 
-			offset = ((uint8_t *)&mode_hdr[1])
-			    + mode_hdr->blk_desc_len;
-			page = (struct scsi_control_page *)offset;
-			path->device->queue_flags = page->queue_flags;
+			/*
+			 * Only require the bytes through queue_flags: SCSI-2
+			 * and SPC-1 targets return a shorter control page
+			 * than struct scsi_control_page.
+			 */
+			page = find_mode_page_len_6(mode_hdr,
+			    csio->dxfer_len - csio->resid,
+			    __offsetof(struct scsi_control_page,
+			    queue_flags) + 1);
+			path->device->queue_flags = page != NULL ?
+			    page->queue_flags : 0;
 		} else if (cam_periph_error(done_ccb, 0,
 			SF_RETRY_UA|SF_NO_PRINT) == ERESTART) {
 			goto outr;
