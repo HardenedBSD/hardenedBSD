@@ -52,6 +52,8 @@
 #include <vm/vm_object.h>
 #include <vm/vm_page.h>
 #include <vm/vm_pagequeue.h>
+#include <vm/vm_pager.h>
+#include <vm/vm_param.h>
 #include <vm/vm_phys.h>
 #include <vm/vm_radix.h>
 
@@ -90,7 +92,6 @@
  */
 
 static struct kexec_image staged_image;
-static vm_offset_t stage_addr;
 static vm_object_t kexec_obj;
 
 static eventhandler_tag kexec_reboot_handler;
@@ -126,7 +127,9 @@ seg_cmp(const void *seg1, const void *seg2)
 	s1 = seg1;
 	s2 = seg2;
 
-	return ((uintptr_t)s1->mem - (uintptr_t)s2->mem);
+	if (s1->mem < s2->mem)
+		return (-1);
+	return (s1->mem > s2->mem);
 }
 
 static bool
@@ -134,6 +137,8 @@ segment_fits(struct kexec_segment *seg)
 {
 	vm_paddr_t v = (vm_paddr_t)(uintptr_t)seg->mem;
 
+	if (v + seg->memsz < v)
+		return (false);
 	for (int i = 0; i < vm_phys_nsegs; i++) {
 		if (v >= vm_phys_segs[i].start &&
 		    (v + seg->memsz - 1) <= vm_phys_segs[i].end)
@@ -167,7 +172,7 @@ kern_kexec_load(struct thread *td, u_long entry, u_long nseg,
 	vm_object_t new_segments = NULL;
 	uint8_t *buf;
 	int err = 0;
-	int i;
+	int i, rv;
 	const size_t segsize = nseg * sizeof(struct kexec_segment);
 	vm_page_t *page_list = 0;
 	vm_size_t image_count, md_pages, page_count, tmpsize;
@@ -179,7 +184,8 @@ kern_kexec_load(struct thread *td, u_long entry, u_long nseg,
 	 * - Install the new segments
 	 */
 
-	if (nseg > KEXEC_SEGMENT_MAX)
+	/* No flags are implemented yet. */
+	if (nseg > KEXEC_SEGMENT_MAX || flags != 0)
 		return (EINVAL);
 
 	if (atomic_cmpset_acq_int(&kexec_loading, false, true) == 0)
@@ -199,10 +205,17 @@ kern_kexec_load(struct thread *td, u_long entry, u_long nseg,
 		 * - All segments must not overlap the kernel, so must be fully enclosed
 		 *   in a vm_phys_seg (each kexec segment must be in a single
 		 *   vm_phys_seg segment, cannot cross even adjacent segments).
+		 * - Segments must not be empty, as the MD code stops at the
+		 *   first empty one, and must not overlap each other.
 		 */
 		image_count = 0;
 		for (i = 0; i < nseg; i++) {
-			if (!segment_fits(&segtmp[i]) ||
+			if ((segtmp[i].mem & PAGE_MASK) != 0 ||
+			    (segtmp[i].memsz & PAGE_MASK) != 0 ||
+			    segtmp[i].memsz == 0 ||
+			    !segment_fits(&segtmp[i]) ||
+			    (i > 0 && segtmp[i].mem <
+			    segtmp[i - 1].mem + segtmp[i - 1].memsz) ||
 			    segtmp[i].bufsz > segtmp[i].memsz) {
 				err = EINVAL;
 				goto out;
@@ -214,7 +227,8 @@ kern_kexec_load(struct thread *td, u_long entry, u_long nseg,
 		}
 		md_pages = KEXEC_MD_PAGES(segtmp);
 		page_count = image_count + md_pages;
-		new_segments = vm_object_allocate(OBJT_PHYS, page_count);
+		new_segments = vm_pager_allocate(OBJT_PHYS, NULL,
+		    ptoa(page_count), VM_PROT_ALL, 0, NULL);
 		page_list = malloc(page_count * sizeof(vm_page_t), M_TEMP, M_WAITOK);
 
 		/*
@@ -269,11 +283,15 @@ kern_kexec_load(struct thread *td, u_long entry, u_long nseg,
 		VM_OBJECT_WUNLOCK(new_segments);
 
 		/* Map the object to do the copies */
-		err = vm_map_find(kernel_map, new_segments, 0, &segment_va,
+		rv = vm_map_find(kernel_map, new_segments, 0, &segment_va,
 		    ptoa(page_count), 0, VMFS_ANY_SPACE,
 		    VM_PROT_RW, VM_PROT_RW, MAP_PREFAULT);
-		if (err != 0)
+		if (rv != KERN_SUCCESS) {
+			/* vm_map_find() may leave a stale address. */
+			segment_va = 0;
+			err = vm_mmap_to_errno(rv);
 			goto out;
+		}
 		buf = (void *)segment_va;
 		new_image_stage->map_addr = segment_va;
 		new_image_stage->map_size = ptoa(new_segments->size);
@@ -300,9 +318,11 @@ kern_kexec_load(struct thread *td, u_long entry, u_long nseg,
 			goto out;
 	}
 	if (kexec_obj != NULL) {
-		vm_object_unwire(kexec_obj, 0, kexec_obj->size, 0);
-		KASSERT(stage_addr != 0, ("Mapped kexec_obj without address"));
-		vm_map_remove(kernel_map, stage_addr, stage_addr + kexec_obj->size);
+		vm_object_unwire(kexec_obj, 0, ptoa(kexec_obj->size), 0);
+		KASSERT(staged_image.map_addr != 0,
+		    ("Mapped kexec_obj without address"));
+		vm_map_remove(kernel_map, staged_image.map_addr,
+		    staged_image.map_addr + staged_image.map_size);
 	}
 	kexec_obj = new_segments;
 	bzero(&staged_image, sizeof(staged_image));
@@ -316,15 +336,18 @@ kern_kexec_load(struct thread *td, u_long entry, u_long nseg,
 			    EVENTHANDLER_REGISTER(shutdown_final, kexec_reboot, NULL,
 			    SHUTDOWN_PRI_LAST - 150);
 	} else {
-		if (kexec_reboot_handler != NULL)
+		if (kexec_reboot_handler != NULL) {
 			EVENTHANDLER_DEREGISTER(shutdown_final, kexec_reboot_handler);
+			kexec_reboot_handler = NULL;
+		}
 	}
 out:
 	/* Clean up the mess if we've gotten far. */
 	if (err != 0 && new_segments != NULL) {
-		vm_object_unwire(new_segments, 0, new_segments->size, 0);
+		vm_object_unwire(new_segments, 0, ptoa(new_segments->size), 0);
 		if (segment_va != 0)
-			vm_map_remove(kernel_map, segment_va, segment_va + kexec_obj->size);
+			vm_map_remove(kernel_map, segment_va,
+			    segment_va + ptoa(new_segments->size));
 		else
 			vm_object_deallocate(new_segments);
 	}

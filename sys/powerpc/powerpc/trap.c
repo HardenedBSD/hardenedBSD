@@ -1466,7 +1466,14 @@ fix_unaligned_vsr(struct thread *td, struct trapframe *frame,
 	 */
 	ea = (char *)frame->dar;
 	if (acc->store) {
+		critical_enter();
 		vsr_save(td, acc->reg, &op);
+		/* v0 and f0 are trashed at save so must be restored. */
+		if (acc->reg < 32)
+			enable_fpu(td);
+		else
+			enable_vec(td);
+		critical_exit();
 		reverse_elements(op.b, acc->size, acc->esize);
 		return (fix_unaligned_io(ea, &op, acc->size, true));
 	}
