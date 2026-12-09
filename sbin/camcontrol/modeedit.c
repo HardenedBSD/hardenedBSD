@@ -608,12 +608,15 @@ editlist_populate(struct cam_device *device, int cdb_len, int dbd, int pc,
 	if (cdb_len == 6) {
 		struct scsi_mode_header_6 *mh =
 		    (struct scsi_mode_header_6 *)data;
-		mph = find_mode_page_6(mh);
+		mph = find_mode_page_len_6(mh, sizeof(data), sizeof(*mphsp));
 	} else {
 		struct scsi_mode_header_10 *mh =
 		    (struct scsi_mode_header_10 *)data;
-		mph = find_mode_page_10(mh);
+		mph = find_mode_page_len_10(mh, sizeof(data), sizeof(*mphsp));
 	}
+	if (mph == NULL)
+		errx(EX_IOERR, "mode page does not fit past the block "
+		    "descriptors");
 	if ((mph->page_code & SMPH_SPF) == 0) {
 		mode_pars = (uint8_t *)(mph + 1);
 		len = mph->page_length;
@@ -702,7 +705,7 @@ editlist_save(struct cam_device *device, int cdb_len, int dbd, int pc,
 	uint8_t *mode_pars;		/* Pointer to modepage params. */
 	struct scsi_mode_page_header *mph;
 	struct scsi_mode_page_header_sp *mphsp;
-	size_t len, hlen, mphlen;
+	size_t dlen, len, hlen, mphlen;
 
 	/* Make sure that something changed before continuing. */
 	if (! editlist_changed)
@@ -729,32 +732,43 @@ editlist_save(struct cam_device *device, int cdb_len, int dbd, int pc,
 		struct scsi_mode_header_6 *mh =
 		    (struct scsi_mode_header_6 *)data;
 		hlen = sizeof(*mh);
+		mph = find_mode_page_len_6(mh, sizeof(data), sizeof(*mphsp));
+		if (mph == NULL)
+			errx(EX_IOERR, "mode page does not fit past the block "
+			    "descriptors");
 		/* Eliminate block descriptors. */
 		if (mh->blk_desc_len > 0) {
-			bcopy(find_mode_page_6(mh), mh + 1,
-			    mh->data_length + 1 - hlen -
-			    mh->blk_desc_len);
+			dlen = MIN((size_t)mh->data_length + 1, sizeof(data));
+			if (dlen > hlen + mh->blk_desc_len)
+				bcopy(mph, mh + 1,
+				    dlen - hlen - mh->blk_desc_len);
 			mh->blk_desc_len = 0;
+			mph = (struct scsi_mode_page_header *)(mh + 1);
 		}
 		mh->data_length = 0;	/* Reserved for MODE SELECT command. */
 		if (device->pd_type != T_SEQUENTIAL)
 			mh->dev_spec = 0;	/* See comment above */
-		mph = find_mode_page_6(mh);
 	} else {
 		struct scsi_mode_header_10 *mh =
 		    (struct scsi_mode_header_10 *)data;
 		hlen = sizeof(*mh);
+		mph = find_mode_page_len_10(mh, sizeof(data), sizeof(*mphsp));
+		if (mph == NULL)
+			errx(EX_IOERR, "mode page does not fit past the block "
+			    "descriptors");
 		/* Eliminate block descriptors. */
 		if (scsi_2btoul(mh->blk_desc_len) > 0) {
-			bcopy(find_mode_page_10(mh), mh + 1,
-			    scsi_2btoul(mh->data_length) + 1 - hlen -
-			    scsi_2btoul(mh->blk_desc_len));
+			dlen = MIN((size_t)scsi_2btoul(mh->data_length) + 2,
+			    sizeof(data));
+			if (dlen > hlen + scsi_2btoul(mh->blk_desc_len))
+				bcopy(mph, mh + 1, dlen - hlen -
+				    scsi_2btoul(mh->blk_desc_len));
 			scsi_ulto2b(0, mh->blk_desc_len);
+			mph = (struct scsi_mode_page_header *)(mh + 1);
 		}
 		scsi_ulto2b(0, mh->data_length); /* Reserved for MODE SELECT. */
 		if (device->pd_type != T_SEQUENTIAL)
 			mh->dev_spec = 0;	/* See comment above */
-		mph = find_mode_page_10(mh);
 	}
 	if ((mph->page_code & SMPH_SPF) == 0) {
 		mphlen = sizeof(*mph);
@@ -1013,12 +1027,15 @@ modepage_dump(struct cam_device *device, int cdb_len, int dbd, int pc,
 	if (cdb_len == 6) {
 		struct scsi_mode_header_6 *mh =
 		    (struct scsi_mode_header_6 *)data;
-		mph = find_mode_page_6(mh);
+		mph = find_mode_page_len_6(mh, sizeof(data), sizeof(*mphsp));
 	} else {
 		struct scsi_mode_header_10 *mh =
 		    (struct scsi_mode_header_10 *)data;
-		mph = find_mode_page_10(mh);
+		mph = find_mode_page_len_10(mh, sizeof(data), sizeof(*mphsp));
 	}
+	if (mph == NULL)
+		errx(EX_IOERR, "mode page does not fit past the block "
+		    "descriptors");
 	if ((mph->page_code & SMPH_SPF) == 0) {
 		mode_pars = (uint8_t *)(mph + 1);
 		len = mph->page_length;
@@ -1171,20 +1188,25 @@ mode_list(struct cam_device *device, int cdb_len, int dbd, int pc, int subpages,
 	    subpages ? SMS_SUBPAGE_ALL : 0,
 	    task_attr, retry_count, timeout, data, sizeof(data));
 
-	/* Skip block descriptors. */
+	/*
+	 * Skip block descriptors.  The mode data length does not count
+	 * itself, and the target reports the full length even when the
+	 * reply was truncated to our buffer.
+	 */
 	if (cdb_len == 6) {
 		struct scsi_mode_header_6 *mh =
 		    (struct scsi_mode_header_6 *)data;
-		len = mh->data_length;
+		len = mh->data_length + 1;
 		off = sizeof(*mh) + mh->blk_desc_len;
 	} else {
 		struct scsi_mode_header_10 *mh =
 		    (struct scsi_mode_header_10 *)data;
-		len = scsi_2btoul(mh->data_length);
+		len = scsi_2btoul(mh->data_length) + 2;
 		off = sizeof(*mh) + scsi_2btoul(mh->blk_desc_len);
 	}
+	len = MIN(len, (int)sizeof(data));
 	/* Iterate through the pages in the reply. */
-	while (off < len) {
+	while (off + (int)sizeof(*mph) <= len) {
 		/* Locate the next mode page header. */
 		mph = (struct scsi_mode_page_header *)(data + off);
 
@@ -1193,6 +1215,8 @@ mode_list(struct cam_device *device, int cdb_len, int dbd, int pc, int subpages,
 			subpage = 0;
 			off += sizeof(*mph) + mph->page_length;
 		} else {
+			if (off + (int)sizeof(*mphsp) > len)
+				break;
 			mphsp = (struct scsi_mode_page_header_sp *)mph;
 			page = mphsp->page_code & SMS_PAGE_CODE;
 			subpage = mphsp->subpage;
