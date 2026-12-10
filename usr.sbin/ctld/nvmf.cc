@@ -188,6 +188,35 @@ nvmf_portal::prepare()
 	return true;
 }
 
+bool
+nvmf_portal::host_permitted(const struct auth_group *ag, const char *subnqn,
+    const char *hostnqn, const struct sockaddr *client_sa)
+{
+	switch (ag->type()) {
+	case auth_type::UNKNOWN:
+		log_warnx("auth-type not set, denying access to %s", subnqn);
+		return (false);
+	case auth_type::DENY:
+		log_warnx("Connection to %s denied by auth-type", subnqn);
+		return (false);
+	default:
+		break;
+	}
+
+	if (!ag->host_permitted(hostnqn)) {
+		log_warnx("Host %s does not match allowed NQNs for %s",
+		    hostnqn, subnqn);
+		return (false);
+	}
+	if (!ag->host_permitted(client_sa)) {
+		log_warnx("Host %s does not match allowed addresses for %s",
+		    hostnqn, subnqn);
+		return (false);
+	}
+
+	return (true);
+}
+
 portal_group_up
 nvmf_make_transport_group(struct conf *conf, std::string_view name)
 {
@@ -425,11 +454,11 @@ nvmf_controller::default_portal_group()
 
 void
 nvmf_io_portal::handle_connection(freebsd::fd_up fd, const char *host __unused,
-    const struct sockaddr *client_sa __unused)
+    const struct sockaddr *client_sa)
 {
 	struct nvmf_qpair_params qparams;
 	memset(&qparams, 0, sizeof(qparams));
-	qparams.tcp.fd = fd;
+	qparams.tcp.fd = fd.release();
 
 	struct nvmf_capsule *nc = NULL;
 	struct nvmf_fabric_connect_data data;
@@ -443,6 +472,26 @@ nvmf_io_portal::handle_connection(freebsd::fd_up fd, const char *host __unused,
 	const struct nvmf_fabric_connect_cmd *cmd =
 	    (const struct nvmf_fabric_connect_cmd *)nvmf_capsule_sqe(nc);
 
+	const struct port *port =
+	    portal_group()->find_port((char *)data.subnqn);
+	if (port == nullptr) {
+		log_warnx("Request to connect to unknown SubNQN: %.*s",
+		    (int)sizeof(data.subnqn), data.subnqn);
+		nvmf_connect_invalid_parameters(nc, true,
+		    offsetof(struct nvmf_fabric_connect_data, subnqn));
+		return;
+	}
+
+	const struct auth_group *ag = port->auth_group();
+	if (ag == nullptr)
+		ag = port->target()->auth_group();
+	if (!host_permitted(ag, (char *)data.subnqn, (char *)data.hostnqn,
+	    client_sa)) {
+		nvmf_connect_error(nc, NVME_SCT_COMMAND_SPECIFIC,
+		    NVMF_FABRIC_SC_INVALID_HOST);
+		return;
+	}
+
 	struct ctl_nvmf req;
 	memset(&req, 0, sizeof(req));
 	req.type = CTL_NVMF_HANDOFF;
@@ -451,15 +500,22 @@ nvmf_io_portal::handle_connection(freebsd::fd_up fd, const char *host __unused,
 	if (error != 0) {
 		log_warnc(error,
 		    "Failed to prepare NVMe I/O qpair for handoff");
+		nvmf_connect_generic_error(nc, NVME_SC_INTERNAL_DEVICE_ERROR);
 		return;
 	}
 
-	if (ioctl(ctl_fd, CTL_NVMF, &req) != 0)
+	if (ioctl(ctl_fd, CTL_NVMF, &req) != 0) {
 		log_warn("ioctl(CTL_NVMF/CTL_NVMF_HANDOFF)");
-	if (req.status == CTL_NVMF_ERROR)
+		nvmf_connect_generic_error(nc, NVME_SC_INTERNAL_DEVICE_ERROR);
+		return;
+	}
+	if (req.status == CTL_NVMF_ERROR) {
 		log_warnx("Failed to handoff NVMF connection: %s",
 		    req.error_str);
-	else if (req.status != CTL_NVMF_OK)
+		nvmf_connect_generic_error(nc, NVME_SC_INTERNAL_DEVICE_ERROR);
+	} else if (req.status != CTL_NVMF_OK) {
 		log_warnx("Failed to handoff NVMF connection with status %d",
 		    req.status);
+		nvmf_connect_generic_error(nc, NVME_SC_INTERNAL_DEVICE_ERROR);
+	}
 }
