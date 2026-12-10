@@ -82,11 +82,12 @@ struct nvmf_tcp_qpair {
 #define	TCAP(nc)	((struct nvmf_tcp_capsule *)(nc))
 #define	CTCAP(nc)	((const struct nvmf_tcp_capsule *)(nc))
 #define	TQP(qp)		((struct nvmf_tcp_qpair *)(qp))
+#define	CTQP(qp)	((const struct nvmf_tcp_qpair *)(qp))
 
 static const char zero_padding[NVME_TCP_PDU_PDO_MAX_OFFSET];
 
-static uint32_t
-compute_digest(const void *buf, size_t len)
+uint32_t
+nvmf_tcp_compute_digest(const void *buf, size_t len)
 {
 	return (calculate_crc32c(0xffffffff, buf, len) ^ 0xffffffff);
 }
@@ -191,6 +192,17 @@ nvmf_tcp_write_pdu_iov(struct nvmf_tcp_qpair *qp, struct iovec *iov,
 }
 
 static void
+tcp_close_qpair(struct nvmf_qpair *nq)
+{
+	struct nvmf_tcp_qpair *qp = TQP(nq);
+
+	if (qp->s != -1) {
+		close(qp->s);
+		qp->s = -1;
+	}
+}
+
+static void
 nvmf_tcp_report_error(struct nvmf_association *na, struct nvmf_tcp_qpair *qp,
     uint16_t fes, uint32_t fei, const void *rx_pdu, size_t pdu_len, u_int hlen)
 {
@@ -217,8 +229,7 @@ nvmf_tcp_report_error(struct nvmf_association *na, struct nvmf_tcp_qpair *qp,
 	iov[1].iov_len = hlen;
 
 	(void)nvmf_tcp_write_pdu_iov(qp, iov, nitems(iov), sizeof(hdr) + hlen);
-	close(qp->s);
-	qp->s = -1;
+	tcp_close_qpair(&qp->qp);
 }
 
 static int
@@ -234,18 +245,16 @@ nvmf_tcp_validate_pdu(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu,
 
 	/* Determine how large of a PDU header to return for errors. */
 	ch = pdu->hdr;
-	hlen = ch->hlen;
 	plen = le32toh(ch->plen);
-	if (hlen < sizeof(*ch) || hlen > plen)
-		hlen = sizeof(*ch);
+	hlen = MIN(ch->hlen, plen);
+	hlen = MAX(hlen, sizeof(*ch));
 
 	error = nvmf_tcp_validate_pdu_header(ch,
 	    qp->qp.nq_association->na_controller, qp->header_digests,
 	    qp->data_digests, qp->rxpda, &data_len, &fes, &fei);
 	if (error != 0) {
 		if (error == ECONNRESET) {
-			close(qp->s);
-			qp->s = -1;
+			tcp_close_qpair(&qp->qp);
 		} else {
 			nvmf_tcp_report_error(qp->qp.nq_association, qp,
 			    fes, fei, ch, pdu_len, hlen);
@@ -255,7 +264,7 @@ nvmf_tcp_validate_pdu(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu,
 
 	/* Check header digest if present. */
 	if ((ch->flags & NVME_TCP_CH_FLAGS_HDGSTF) != 0) {
-		digest = compute_digest(ch, ch->hlen);
+		digest = nvmf_tcp_compute_digest(ch, ch->hlen);
 		memcpy(&rx_digest, (const char *)ch + ch->hlen,
 		    sizeof(rx_digest));
 		if (digest != rx_digest) {
@@ -269,7 +278,8 @@ nvmf_tcp_validate_pdu(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu,
 
 	/* Check data digest if present. */
 	if ((ch->flags & NVME_TCP_CH_FLAGS_DDGSTF) != 0) {
-		digest = compute_digest((const char *)ch + ch->pdo, data_len);
+		digest = nvmf_tcp_compute_digest((const char *)ch + ch->pdo,
+		    data_len);
 		memcpy(&rx_digest, (const char *)ch + plen - sizeof(rx_digest),
 		    sizeof(rx_digest));
 		if (digest != rx_digest) {
@@ -320,10 +330,10 @@ nvmf_tcp_read_pdu(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu)
 	plen = le32toh(ch.plen);
 
 	/*
-	 * Validate a header with garbage lengths to trigger
-	 * an error message without reading more.
+	 * Validate a header with too short plen to trigger an error
+	 * message without reading more.
 	 */
-	if (plen < sizeof(ch) || ch.hlen > plen) {
+	if (plen < sizeof(ch)) {
 		pdu->hdr = &ch;
 		error = nvmf_tcp_validate_pdu(qp, pdu, sizeof(ch));
 		pdu->hdr = NULL;
@@ -461,7 +471,7 @@ nvmf_tcp_construct_pdu(struct nvmf_tcp_qpair *qp, void *hdr, size_t hlen,
 
 	/* HDGST */
 	if (qp->header_digests) {
-		header_digest = compute_digest(hdr, hlen);
+		header_digest = nvmf_tcp_compute_digest(hdr, hlen);
 		iov[iovcnt].iov_base = &header_digest;
 		iov[iovcnt].iov_len = sizeof(header_digest);
 		iovcnt++;
@@ -482,7 +492,7 @@ nvmf_tcp_construct_pdu(struct nvmf_tcp_qpair *qp, void *hdr, size_t hlen,
 
 		/* DDGST */
 		if (qp->data_digests) {
-			data_digest = compute_digest(data, data_len);
+			data_digest = nvmf_tcp_compute_digest(data, data_len);
 			iov[iovcnt].iov_base = &data_digest;
 			iov[iovcnt].iov_len = sizeof(data_digest);
 			iovcnt++;
@@ -531,6 +541,7 @@ nvmf_tcp_handle_h2c_data(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu)
 
 	data_offset = le32toh(h2c->datao);
 	if (data_offset < cb->data_offset ||
+	    data_offset > UINT32_MAX - data_len ||
 	    data_offset + data_len > cb->data_offset + cb->data_len) {
 		nvmf_tcp_report_error(qp->qp.nq_association, qp,
 		    NVME_TCP_TERM_REQ_FES_DATA_TRANSFER_OUT_OF_RANGE, 0,
@@ -601,6 +612,7 @@ nvmf_tcp_handle_c2h_data(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu)
 
 	data_offset = le32toh(c2h->datao);
 	if (data_offset < cb->data_offset ||
+	    data_offset > UINT32_MAX - data_len ||
 	    data_offset + data_len > cb->data_offset + cb->data_len) {
 		nvmf_tcp_report_error(qp->qp.nq_association, qp,
 		    NVME_TCP_TERM_REQ_FES_DATA_TRANSFER_OUT_OF_RANGE, 0,
@@ -732,7 +744,7 @@ nvmf_tcp_handle_r2t(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu)
 	 * out of range of the original command.
 	 */
 	data_len = le32toh(r2t->r2tl);
-	if (data_offset + data_len > cb->data_len) {
+	if (data_len > cb->data_len - data_offset) {
 		nvmf_tcp_report_error(qp->qp.nq_association, qp,
 		    NVME_TCP_TERM_REQ_FES_DATA_TRANSFER_OUT_OF_RANGE, 0,
 		    pdu->hdr, le32toh(pdu->hdr->plen), pdu->hdr->hlen);
@@ -1128,7 +1140,14 @@ tcp_free_qpair(struct nvmf_qpair *nq)
 	LIST_FOREACH_SAFE(cb, &qp->tx_buffers, link, ncb) {
 		tcp_free_command_buffer(cb);
 	}
+	tcp_close_qpair(nq);
 	free(qp);
+}
+
+static void
+tcp_close_transport(const struct nvmf_qpair_params *qparams)
+{
+	close(qparams->tcp.fd);
 }
 
 static void
@@ -1487,7 +1506,9 @@ struct nvmf_transport_ops tcp_ops = {
 	.update_association = tcp_update_association,
 	.free_association = tcp_free_association,
 	.allocate_qpair = tcp_allocate_qpair,
+	.close_qpair = tcp_close_qpair,
 	.free_qpair = tcp_free_qpair,
+	.close_transport = tcp_close_transport,
 	.kernel_handoff_params = tcp_kernel_handoff_params,
 	.populate_dle = tcp_populate_dle,
 	.allocate_capsule = tcp_allocate_capsule,
@@ -1499,3 +1520,48 @@ struct nvmf_transport_ops tcp_ops = {
 	.receive_controller_data = tcp_receive_controller_data,
 	.send_controller_data = tcp_send_controller_data,
 };
+
+size_t
+nvmf_tcp_max_icd(const struct nvmf_qpair *nq)
+{
+	const struct nvmf_tcp_qpair *qp = CTQP(nq);
+
+	assert(nq->nq_association->na_ops == &tcp_ops);
+	return (qp->max_icd);
+}
+
+uint32_t
+nvmf_tcp_maxh2cdata(const struct nvmf_qpair *nq)
+{
+	const struct nvmf_tcp_qpair *qp = CTQP(nq);
+
+	assert(nq->nq_association->na_ops == &tcp_ops);
+	return (qp->maxh2cdata);
+}
+
+u_int
+nvmf_tcp_txpda(const struct nvmf_qpair *nq)
+{
+	const struct nvmf_tcp_qpair *qp = CTQP(nq);
+
+	assert(nq->nq_association->na_ops == &tcp_ops);
+	return (qp->txpda);
+}
+
+bool
+nvmf_tcp_using_header_digests(const struct nvmf_qpair *nq)
+{
+	const struct nvmf_tcp_qpair *qp = CTQP(nq);
+
+	assert(nq->nq_association->na_ops == &tcp_ops);
+	return (qp->header_digests);
+}
+
+bool
+nvmf_tcp_using_data_digests(const struct nvmf_qpair *nq)
+{
+	const struct nvmf_tcp_qpair *qp = CTQP(nq);
+
+	assert(nq->nq_association->na_ops == &tcp_ops);
+	return (qp->data_digests);
+}

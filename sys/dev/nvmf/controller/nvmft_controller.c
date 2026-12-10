@@ -20,6 +20,8 @@
 #include <dev/nvmf/controller/nvmft_subr.h>
 #include <dev/nvmf/controller/nvmft_var.h>
 
+static void	nvmft_controller_error_locked(struct nvmft_controller *ctrlr,
+    struct nvmft_qpair *qp, int error);
 static void	nvmft_controller_shutdown(void *arg, int pending);
 static void	nvmft_controller_terminate(void *arg, int pending);
 
@@ -56,9 +58,9 @@ nvmft_controller_alloc(struct nvmft_port *np, uint16_t cntlid,
 	ctrlr->cntlid = cntlid;
 	ctrlr->np = np;
 	mtx_init(&ctrlr->lock, "nvmft controller", NULL, MTX_DEF);
-	callout_init(&ctrlr->ka_timer, 1);
+	callout_init_mtx(&ctrlr->ka_timer, &ctrlr->lock, 0);
 	TASK_INIT(&ctrlr->shutdown_task, 0, nvmft_controller_shutdown, ctrlr);
-	TIMEOUT_TASK_INIT(taskqueue_thread, &ctrlr->terminate_task, 0,
+	TIMEOUT_TASK_INIT(nvmft_ctrlr_taskq, &ctrlr->terminate_task, 0,
 	    nvmft_controller_terminate, ctrlr);
 
 	ctrlr->cdata = np->cdata;
@@ -67,6 +69,7 @@ nvmft_controller_alloc(struct nvmft_port *np, uint16_t cntlid,
 	memcpy(ctrlr->hostnqn, data->hostnqn, sizeof(ctrlr->hostnqn));
 	ctrlr->hip.power_cycles[0] = 1;
 	ctrlr->create_time = sbinuptime();
+	ctrlr->arb_burst = ctrlr->cdata.rab;
 
 	ctrlr->changed_ns = malloc(sizeof(*ctrlr->changed_ns), M_NVMFT,
 	    M_WAITOK | M_ZERO);
@@ -96,7 +99,7 @@ nvmft_keep_alive_timer(void *arg)
 	if (traffic == 0) {
 		nvmft_printf(ctrlr,
 		    "disconnecting due to KeepAlive timeout\n");
-		nvmft_controller_error(ctrlr, NULL, ETIMEDOUT);
+		nvmft_controller_error_locked(ctrlr, NULL, ETIMEDOUT);
 		return;
 	}
 
@@ -116,6 +119,30 @@ nvmft_update_cdata(struct nvmft_controller *ctrlr)
 	}
 }
 
+static sbintime_t
+nvmft_kato_sbt(const struct nvmft_controller *ctrlr, uint32_t kato)
+{
+	/* Round up to granularity advertised in cdata. */
+	return (mstosbt(roundup(kato, le16toh(ctrlr->cdata.kas) * 100)));
+}
+
+static void
+nvmft_set_kato(struct nvmft_controller *ctrlr, uint32_t kato)
+{
+	/*
+	 * The TCP transport spec requires a non-zero KeepAlive timer,
+	 * but allow a zero KATO value to match Linux.
+	 */
+	if (kato == 0) {
+		callout_stop(&ctrlr->ka_timer);
+		ctrlr->ka_sbt = 0;
+	} else {
+		ctrlr->ka_sbt = nvmft_kato_sbt(ctrlr, kato);
+		callout_reset_sbt(&ctrlr->ka_timer, ctrlr->ka_sbt, 0,
+		    nvmft_keep_alive_timer, ctrlr, C_HARDCLOCK);
+	}
+}
+
 int
 nvmft_handoff_admin_queue(struct nvmft_port *np, enum nvmf_trtype trtype,
     const nvlist_t *params, const struct nvmf_fabric_connect_cmd *cmd,
@@ -123,7 +150,6 @@ nvmft_handoff_admin_queue(struct nvmft_port *np, enum nvmf_trtype trtype,
 {
 	struct nvmft_controller *ctrlr;
 	struct nvmft_qpair *qp;
-	uint32_t kato;
 	int cntlid;
 
 	if (cmd->qid != htole16(0))
@@ -136,10 +162,8 @@ nvmft_handoff_admin_queue(struct nvmft_port *np, enum nvmf_trtype trtype,
 		return (ENXIO);
 	}
 
-	mtx_lock(&np->lock);
 	cntlid = alloc_unr(np->ids);
 	if (cntlid == -1) {
-		mtx_unlock(&np->lock);
 		printf("NVMFT: Unable to allocate controller for %.*s\n",
 		    (int)sizeof(data->hostnqn), data->hostnqn);
 		nvmft_connect_error(qp, cmd, NVME_SCT_COMMAND_SPECIFIC,
@@ -149,17 +173,20 @@ nvmft_handoff_admin_queue(struct nvmft_port *np, enum nvmf_trtype trtype,
 	}
 
 #ifdef INVARIANTS
+	mtx_lock(&np->lock);
 	TAILQ_FOREACH(ctrlr, &np->controllers, link) {
 		KASSERT(ctrlr->cntlid != cntlid,
 		    ("%s: duplicate controllers with id %d", __func__, cntlid));
 	}
-#endif
 	mtx_unlock(&np->lock);
+#endif
 
 	ctrlr = nvmft_controller_alloc(np, cntlid, data);
 
 	mtx_lock(&np->lock);
-	if (!np->online) {
+	mtx_lock(&ctrlr->lock);
+	if (!np->online || !nvmft_qpair_set_ctrlr(qp, ctrlr)) {
+		mtx_unlock(&ctrlr->lock);
 		mtx_unlock(&np->lock);
 		nvmft_controller_free(ctrlr);
 		free_unr(np->ids, cntlid);
@@ -174,24 +201,19 @@ nvmft_handoff_admin_queue(struct nvmft_port *np, enum nvmf_trtype trtype,
 	ctrlr->admin = qp;
 	ctrlr->trtype = trtype;
 	nvmft_update_cdata(ctrlr);
+	nvmft_set_kato(ctrlr, le32toh(cmd->kato));
 
-	/*
-	 * The spec requires a non-zero KeepAlive timer, but allow a
-	 * zero KATO value to match Linux.
-	 */
-	kato = le32toh(cmd->kato);
-	if (kato != 0) {
-		/*
-		 * Round up to 1 second matching granularity
-		 * advertised in cdata.
-		 */
-		ctrlr->ka_sbt = mstosbt(roundup(kato, 1000));
-		callout_reset_sbt(&ctrlr->ka_timer, ctrlr->ka_sbt, 0,
-		    nvmft_keep_alive_timer, ctrlr, C_HARDCLOCK);
-	}
+	ctrlr->pending_connects++;
+	mtx_unlock(&ctrlr->lock);
 	mtx_unlock(&np->lock);
 
-	nvmft_finish_accept(qp, cmd, ctrlr);
+	nvmft_finish_accept(qp, cmd, cntlid);
+
+	mtx_lock(&ctrlr->lock);
+	ctrlr->pending_connects--;
+	if (ctrlr->pending_connects == 0)
+		wakeup(&ctrlr->pending_connects);
+	mtx_unlock(&ctrlr->lock);
 
 	return (0);
 }
@@ -281,7 +303,7 @@ nvmft_handoff_io_queue(struct nvmft_port *np, enum nvmf_trtype trtype,
 		nvmft_qpair_destroy(qp);
 		return (EINVAL);
 	}
-	if (cmd->qid > ctrlr->num_io_queues) {
+	if (qid > ctrlr->num_io_queues) {
 		mtx_unlock(&ctrlr->lock);
 		mtx_unlock(&np->lock);
 		nvmft_printf(ctrlr,
@@ -303,11 +325,25 @@ nvmft_handoff_io_queue(struct nvmft_port *np, enum nvmf_trtype trtype,
 		nvmft_qpair_destroy(qp);
 		return (EINVAL);
 	}
+	if (!nvmft_qpair_set_ctrlr(qp, ctrlr)) {
+		mtx_unlock(&ctrlr->lock);
+		mtx_unlock(&np->lock);
+		nvmft_qpair_destroy(qp);
+		return (ENOTCONN);
+	}
 
 	ctrlr->io_qpairs[qid - 1].qp = qp;
+	ctrlr->pending_connects++;
 	mtx_unlock(&ctrlr->lock);
 	mtx_unlock(&np->lock);
-	nvmft_finish_accept(qp, cmd, ctrlr);
+
+	nvmft_finish_accept(qp, cmd, cntlid);
+
+	mtx_lock(&ctrlr->lock);
+	ctrlr->pending_connects--;
+	if (ctrlr->pending_connects == 0)
+		wakeup(&ctrlr->pending_connects);
+	mtx_unlock(&ctrlr->lock);
 
 	return (0);
 }
@@ -320,10 +356,18 @@ nvmft_controller_shutdown(void *arg, int pending)
 	MPASS(pending == 1);
 
 	/*
+	 * Wait for any pending connects to finish before shutting
+	 * down I/O queues.
+	 */
+	mtx_lock(&ctrlr->lock);
+	while (ctrlr->pending_connects != 0)
+		mtx_sleep(&ctrlr->pending_connects, &ctrlr->lock, 0, "nvmftsh",
+		    0);
+
+	/*
 	 * Shutdown all I/O queues to terminate pending datamoves and
 	 * stop receiving new commands.
 	 */
-	mtx_lock(&ctrlr->lock);
 	for (u_int i = 0; i < ctrlr->num_io_queues; i++) {
 		if (ctrlr->io_qpairs[i].qp != NULL) {
 			ctrlr->io_qpairs[i].shutdown = true;
@@ -355,6 +399,9 @@ nvmft_controller_shutdown(void *arg, int pending)
 	mtx_lock(&ctrlr->lock);
 	ctrlr->num_io_queues = 0;
 
+	if (ctrlr->ka_sbt != 0)
+		ctrlr->ka_sbt = nvmft_kato_sbt(ctrlr, NVMF_KATO_DEFAULT);
+
 	/* Mark shutdown complete. */
 	if (NVMEV(NVME_CSTS_REG_SHST, ctrlr->csts) == NVME_SHST_OCCURRING) {
 		ctrlr->csts &= ~NVMEM(NVME_CSTS_REG_SHST);
@@ -365,7 +412,6 @@ nvmft_controller_shutdown(void *arg, int pending)
 		ctrlr->csts &= ~NVMEM(NVME_CSTS_REG_RDY);
 		ctrlr->shutdown = false;
 	}
-	mtx_unlock(&ctrlr->lock);
 
 	/*
 	 * If the admin queue was closed while shutting down or a
@@ -374,10 +420,12 @@ nvmft_controller_shutdown(void *arg, int pending)
 	 * (NVMe-over-Fabrics 1.1 4.6).
 	 */
 	if (ctrlr->admin_closed || NVMEV(NVME_CSTS_REG_CFS, ctrlr->csts) != 0)
-		nvmft_controller_terminate(ctrlr, 0);
+		taskqueue_enqueue_timeout(nvmft_ctrlr_taskq,
+		    &ctrlr->terminate_task, 0);
 	else
-		taskqueue_enqueue_timeout(taskqueue_thread,
+		taskqueue_enqueue_timeout(nvmft_ctrlr_taskq,
 		    &ctrlr->terminate_task, hz * 60 * 2);
+	mtx_unlock(&ctrlr->lock);
 }
 
 static void
@@ -391,15 +439,19 @@ nvmft_controller_terminate(void *arg, int pending)
 	mtx_lock(&ctrlr->lock);
 	if (NVMEV(NVME_CC_REG_EN, ctrlr->cc) != 0) {
 		mtx_unlock(&ctrlr->lock);
-
-		if (ctrlr->ka_sbt != 0)
-			callout_schedule_sbt(&ctrlr->ka_timer, ctrlr->ka_sbt, 0,
-			    C_HARDCLOCK);
 		return;
 	}
 
 	/* Disable updates to CC while destroying admin qpair. */
 	ctrlr->shutdown = true;
+
+	/*
+	 * Wait for any pending connects to finish before destroying
+	 * the admin queue.
+	 */
+	while (ctrlr->pending_connects != 0)
+		mtx_sleep(&ctrlr->pending_connects, &ctrlr->lock, 0, "nvmftsh",
+		    0);
 	mtx_unlock(&ctrlr->lock);
 
 	nvmft_qpair_destroy(ctrlr->admin);
@@ -421,9 +473,9 @@ nvmft_controller_terminate(void *arg, int pending)
 	nvmft_port_rele(np);
 }
 
-void
-nvmft_controller_error(struct nvmft_controller *ctrlr, struct nvmft_qpair *qp,
-    int error)
+static void
+nvmft_controller_error_locked(struct nvmft_controller *ctrlr,
+    struct nvmft_qpair *qp, int error)
 {
 	/*
 	 * If a queue pair is closed, that isn't an error per se.
@@ -439,35 +491,23 @@ nvmft_controller_error(struct nvmft_controller *ctrlr, struct nvmft_qpair *qp,
 		if (qp != ctrlr->admin)
 			return;
 
-		mtx_lock(&ctrlr->lock);
 		if (ctrlr->shutdown) {
 			ctrlr->admin_closed = true;
-			mtx_unlock(&ctrlr->lock);
 			return;
 		}
 
 		if (NVMEV(NVME_CC_REG_EN, ctrlr->cc) == 0) {
 			MPASS(ctrlr->num_io_queues == 0);
-			mtx_unlock(&ctrlr->lock);
 
 			/*
-			 * Ok to drop lock here since ctrlr->cc can't
-			 * change if the admin queue pair has closed.
-			 * This also means no new queues can be handed
-			 * off, etc.  Note that since there are no I/O
-			 * queues, only the admin queue needs to be
-			 * destroyed, so it is safe to skip
-			 * nvmft_controller_shutdown and just schedule
-			 * nvmft_controller_terminate.  Note that we
-			 * cannot call nvmft_controller_terminate from
-			 * here directly as this is called from the
-			 * transport layer and freeing the admin qpair
-			 * might deadlock waiting for the current
-			 * thread to exit.
+			 * Since there are no I/O queues, only the
+			 * admin queue needs to be destroyed so it is
+			 * safe to skip nvmft_controller_shutdown and
+			 * just schedule nvmft_controller_terminate.
 			 */
-			if (taskqueue_cancel_timeout(taskqueue_thread,
+			if (taskqueue_cancel_timeout(nvmft_ctrlr_taskq,
 			    &ctrlr->terminate_task, NULL) == 0)
-				taskqueue_enqueue_timeout(taskqueue_thread,
+				taskqueue_enqueue_timeout(nvmft_ctrlr_taskq,
 				    &ctrlr->terminate_task, 0);
 			return;
 		}
@@ -478,22 +518,27 @@ nvmft_controller_error(struct nvmft_controller *ctrlr, struct nvmft_qpair *qp,
 		 * pair has been closed.
 		 */
 		ctrlr->admin_closed = true;
-	} else
-		mtx_lock(&ctrlr->lock);
+	}
 
 	/* Ignore transport errors if we are already shutting down. */
-	if (ctrlr->shutdown) {
-		mtx_unlock(&ctrlr->lock);
+	if (ctrlr->shutdown)
 		return;
-	}
 
 	ctrlr->csts |= NVMEF(NVME_CSTS_REG_CFS, 1);
 	ctrlr->cc &= ~NVMEM(NVME_CC_REG_EN);
 	ctrlr->shutdown = true;
-	mtx_unlock(&ctrlr->lock);
 
 	callout_stop(&ctrlr->ka_timer);
-	taskqueue_enqueue(taskqueue_thread, &ctrlr->shutdown_task);
+	taskqueue_enqueue(nvmft_ctrlr_taskq, &ctrlr->shutdown_task);
+}
+
+void
+nvmft_controller_error(struct nvmft_controller *ctrlr, struct nvmft_qpair *qp,
+    int error)
+{
+	mtx_lock(&ctrlr->lock);
+	nvmft_controller_error_locked(ctrlr, qp, error);
+	mtx_unlock(&ctrlr->lock);
 }
 
 /* Wrapper around m_getm2 that also sets m_len in the mbufs in the chain. */
@@ -563,12 +608,18 @@ handle_get_log_page(struct nvmft_controller *ctrlr,
 	numd = le32toh(cmd->cdw10) >> 16 | le32toh(cmd->cdw11) << 16;
 	offset = le32toh(cmd->cdw12) | (uint64_t)le32toh(cmd->cdw13) << 32;
 
-	if (offset % 3 != 0) {
+	if ((offset & 3) != 0) {
 		status = NVME_SC_INVALID_FIELD;
 		goto done;
 	}
 
-	len = (numd + 1) * 4;
+	if (ctrlr->np->max_data_xfer_size != 0 &&
+	    numd > ctrlr->np->max_data_xfer_size / 4 - 1) {
+		status = NVME_SC_INVALID_FIELD;
+		goto done;
+	}
+
+	len = ((size_t)numd + 1) * 4;
 
 	switch (lid) {
 	case NVME_LOG_ERROR:
@@ -650,8 +701,10 @@ handle_get_log_page(struct nvmft_controller *ctrlr,
 	default:
 		nvmft_printf(ctrlr, "Unsupported page %#x for GET_LOG_PAGE\n",
 		    lid);
-		status = NVME_SC_INVALID_FIELD;
-		break;
+		nvmft_send_error(ctrlr->admin, nc, NVME_SCT_COMMAND_SPECIFIC,
+		    NVME_SC_INVALID_LOG_PAGE);
+		nvmf_free_capsule(nc);
+		return;
 	}
 
 done:
@@ -684,7 +737,7 @@ handle_identify_command(struct nvmft_controller *ctrlr,
 		    "Invalid length %zu for IDENTIFY with CNS %#x\n", data_len,
 		    cns);
 		nvmft_send_generic_error(ctrlr->admin, nc,
-		    NVME_SC_INVALID_OPCODE);
+		    NVME_SC_INVALID_FIELD);
 		nvmf_free_capsule(nc);
 		return;
 	}
@@ -744,12 +797,102 @@ handle_set_features(struct nvmft_controller *ctrlr,
 	struct nvme_completion cqe;
 	uint8_t fid;
 
+	if (NVMEV(NVME_FEAT_SET_SV, le32toh(cmd->cdw10)) != 0)
+		goto error;
+
 	fid = NVMEV(NVME_FEAT_SET_FID, le32toh(cmd->cdw10));
 	switch (fid) {
+	case NVME_FEAT_ARBITRATION:
+	{
+		uint32_t attr;
+
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		attr = le32toh(cmd->cdw11);
+		if ((attr & 0xfffffff8) != 0)
+			goto error;
+
+		/*
+		 * We don't actually honor this limit, just remember
+		 * it so it can be returned later.
+		 */
+		mtx_lock(&ctrlr->lock);
+		ctrlr->arb_burst = attr & 7;
+		mtx_unlock(&ctrlr->lock);
+
+		nvmft_send_success(ctrlr->admin, nc);
+		nvmf_free_capsule(nc);
+		return;
+	}
+	case NVME_FEAT_POWER_MANAGEMENT:
+	{
+		uint32_t val;
+
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		val = le32toh(cmd->cdw11);
+		if ((val & 0xfffffff0) != 0)
+			goto error;
+
+		/* Only power state 0 is supported. */
+		if ((val & 0xf) != 0)
+			goto error;
+
+		nvmft_init_cqe(&cqe, nc, 0);
+		cqe.cdw0 = cmd->cdw11;
+		nvmft_send_response(ctrlr->admin, &cqe);
+		nvmf_free_capsule(nc);
+		return;
+	}
+	case NVME_FEAT_TEMPERATURE_THRESHOLD:
+	{
+		uint32_t val;
+
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		val = le32toh(cmd->cdw11);
+		if ((val & 0xffc00000) != 0)
+			goto error;
+
+		/* Reserved THSEL. */
+		if ((val >> 20 & 0x3) >= 2)
+			goto error;
+
+		/* Treat the extra sensors as unimplemented. */
+		switch ((val >> 16) & 0xf) {
+		case 0:
+		case 0xf:
+			break;
+		default:
+			goto error;
+		}
+
+		nvmft_send_error(ctrlr->admin, nc, NVME_SCT_COMMAND_SPECIFIC,
+		    NVME_SC_FEATURE_NOT_CHANGEABLE);
+		nvmf_free_capsule(nc);
+		return;
+	}
+	case NVME_FEAT_ERROR_RECOVERY:
+	{
+		uint32_t nsid;
+
+		nsid = le32toh(cmd->nsid);
+		if (nsid == NVME_GLOBAL_NAMESPACE_TAG)
+			goto error;
+
+		nvmft_dispatch_command(ctrlr->admin, nc, true);
+		return;
+	}
 	case NVME_FEAT_NUMBER_OF_QUEUES:
 	{
 		uint32_t num_queues;
 		struct nvmft_io_qpair *io_qpairs;
+
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
 
 		num_queues = le32toh(cmd->cdw11) & 0xffff;
 
@@ -787,9 +930,27 @@ handle_set_features(struct nvmft_controller *ctrlr,
 		nvmf_free_capsule(nc);
 		return;
 	}
+	case NVME_FEAT_WRITE_ATOMICITY:
+	{
+		uint32_t val;
+
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		val = le32toh(cmd->cdw11);
+		if ((val & 0xfffffffe) != 0)
+			goto error;
+
+		nvmft_send_success(ctrlr->admin, nc);
+		nvmf_free_capsule(nc);
+		return;
+	}
 	case NVME_FEAT_ASYNC_EVENT_CONFIGURATION:
 	{
 		uint32_t aer_mask;
+
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
 
 		aer_mask = le32toh(cmd->cdw11);
 
@@ -804,6 +965,24 @@ handle_set_features(struct nvmft_controller *ctrlr,
 		nvmf_free_capsule(nc);
 		return;
 	}
+	case NVME_FEAT_KEEP_ALIVE_TIMER:
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		mtx_lock(&ctrlr->lock);
+		nvmft_set_kato(ctrlr, le32toh(cmd->cdw11));
+		mtx_unlock(&ctrlr->lock);
+		nvmft_send_success(ctrlr->admin, nc);
+		nvmf_free_capsule(nc);
+		return;
+	case NVME_FEAT_HOST_IDENTIFIER:
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		nvmft_send_generic_error(ctrlr->admin, nc,
+		    NVME_SC_COMMAND_SEQUENCE_ERROR);
+		nvmf_free_capsule(nc);
+		return;
 	default:
 		nvmft_printf(ctrlr,
 		    "Unsupported feature ID %u for SET_FEATURES\n", fid);
@@ -813,27 +992,211 @@ handle_set_features(struct nvmft_controller *ctrlr,
 error:
 	nvmft_send_generic_error(ctrlr->admin, nc, NVME_SC_INVALID_FIELD);
 	nvmf_free_capsule(nc);
+	return;
+
+not_ns_specific:
+	nvmft_send_error(ctrlr->admin, nc, NVME_SCT_COMMAND_SPECIFIC,
+	    NVME_SC_FEATURE_NOT_NS_SPECIFIC);
+	nvmf_free_capsule(nc);
+	return;
 }
 
-static bool
-update_cc(struct nvmft_controller *ctrlr, uint32_t new_cc, bool *need_shutdown)
+static void
+handle_get_features(struct nvmft_controller *ctrlr,
+    struct nvmf_capsule *nc, const struct nvme_command *cmd)
+{
+	struct nvme_completion cqe;
+	uint8_t fid;
+
+	if (NVMEV(NVME_FEAT_GET_SEL, le32toh(cmd->cdw10)) != 0)
+		goto error;
+
+	fid = NVMEV(NVME_FEAT_GET_FID, le32toh(cmd->cdw10));
+	switch (fid) {
+	case NVME_FEAT_ARBITRATION:
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		nvmft_init_cqe(&cqe, nc, 0);
+		cqe.cdw0 = htole32(ctrlr->arb_burst);
+		nvmft_send_response(ctrlr->admin, &cqe);
+		nvmf_free_capsule(nc);
+		return;
+	case NVME_FEAT_POWER_MANAGEMENT:
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		nvmft_init_cqe(&cqe, nc, 0);
+		cqe.cdw0 = htole32(0);
+		nvmft_send_response(ctrlr->admin, &cqe);
+		nvmf_free_capsule(nc);
+		return;
+	case NVME_FEAT_TEMPERATURE_THRESHOLD:
+	{
+		uint32_t val;
+
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		val = le32toh(cmd->cdw11);
+		if ((val & 0xffc00000) != 0)
+			goto error;
+
+		/* Reserved THSEL. */
+		if ((val >> 20 & 0x3) >= 2)
+			goto error;
+
+		/* Treat the extra sensors as unimplemented. */
+		switch ((val >> 16) & 0xf) {
+		case 0:
+			break;
+		default:
+			goto error;
+		}
+
+		/*
+		 * Use 0 as the under threshold and cdata.wctemp as
+		 * the over.
+		 */
+		nvmft_init_cqe(&cqe, nc, 0);
+		if ((val >> 20 & 0x3) == 0)
+			cqe.cdw0 = htole32(le16toh(ctrlr->cdata.wctemp));
+		else
+			cqe.cdw0 = htole32(0);
+		nvmft_send_response(ctrlr->admin, &cqe);
+		nvmf_free_capsule(nc);
+		return;
+	}
+	case NVME_FEAT_ERROR_RECOVERY:
+	{
+		uint32_t nsid;
+
+		nsid = le32toh(cmd->nsid);
+		if (nsid == NVME_GLOBAL_NAMESPACE_TAG)
+			goto error;
+
+		nvmft_dispatch_command(ctrlr->admin, nc, true);
+		return;
+	}
+	case NVME_FEAT_NUMBER_OF_QUEUES:
+	{
+		uint32_t num_queues;
+
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		num_queues = ctrlr->num_io_queues;
+
+		/* No way to report 0 queues. */
+		if (num_queues == 0) {
+			nvmft_send_generic_error(ctrlr->admin, nc,
+			    NVME_SC_COMMAND_SEQUENCE_ERROR);
+			nvmf_free_capsule(nc);
+			return;
+		}
+
+		/* Convert to 0's based. */
+		num_queues--;
+
+		nvmft_init_cqe(&cqe, nc, 0);
+		cqe.cdw0 = htole32(num_queues << 16 | num_queues);
+		nvmft_send_response(ctrlr->admin, &cqe);
+		nvmf_free_capsule(nc);
+		return;
+	}
+	case NVME_FEAT_WRITE_ATOMICITY:
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		nvmft_init_cqe(&cqe, nc, 0);
+		cqe.cdw0 = htole32(0);
+		nvmft_send_response(ctrlr->admin, &cqe);
+		nvmf_free_capsule(nc);
+		return;
+	case NVME_FEAT_ASYNC_EVENT_CONFIGURATION:
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		nvmft_init_cqe(&cqe, nc, 0);
+		cqe.cdw0 = htole32(ctrlr->aer_mask);
+		nvmft_send_response(ctrlr->admin, &cqe);
+		nvmf_free_capsule(nc);
+		return;
+	case NVME_FEAT_KEEP_ALIVE_TIMER:
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		nvmft_init_cqe(&cqe, nc, 0);
+		cqe.cdw0 = htole32(sbttoms(ctrlr->ka_sbt));
+		nvmft_send_response(ctrlr->admin, &cqe);
+		nvmf_free_capsule(nc);
+		return;
+	case NVME_FEAT_HOST_IDENTIFIER:
+	{
+		struct mbuf *m;
+		u_int status;
+
+		if (cmd->nsid != htole32(0))
+			goto not_ns_specific;
+
+		if (le32toh(cmd->cdw11) != 1)
+			goto error;
+
+		if (nvmf_capsule_data_len(nc) != sizeof(ctrlr->hostid))
+			goto error;
+
+		m = m_getml(sizeof(ctrlr->hostid), M_WAITOK);
+		m_copyback(m, 0, sizeof(ctrlr->hostid), ctrlr->hostid);
+		status = nvmf_send_controller_data(nc, 0, m,
+		    sizeof(ctrlr->hostid));
+		MPASS(status != NVMF_MORE);
+		if (status == NVMF_SUCCESS_SENT)
+			nvmft_command_completed(ctrlr->admin, nc);
+		else
+			nvmft_send_generic_error(ctrlr->admin, nc, status);
+		nvmf_free_capsule(nc);
+		return;
+	}
+	default:
+		nvmft_printf(ctrlr,
+		    "Unsupported feature ID %u for GET_FEATURES\n", fid);
+		goto error;
+	}
+
+error:
+	nvmft_send_generic_error(ctrlr->admin, nc, NVME_SC_INVALID_FIELD);
+	nvmf_free_capsule(nc);
+	return;
+
+not_ns_specific:
+	nvmft_send_error(ctrlr->admin, nc, NVME_SCT_COMMAND_SPECIFIC,
+	    NVME_SC_FEATURE_NOT_NS_SPECIFIC);
+	nvmf_free_capsule(nc);
+	return;
+}
+
+static void
+update_cc(struct nvmft_controller *ctrlr, struct nvmf_capsule *nc,
+    uint32_t new_cc)
 {
 	struct nvmft_port *np = ctrlr->np;
 	uint32_t changes;
+	bool cancel_terminate, need_shutdown;
 
-	*need_shutdown = false;
+	cancel_terminate = false;
+	need_shutdown = false;
 
 	mtx_lock(&ctrlr->lock);
 
 	/* Don't allow any changes while shutting down. */
 	if (ctrlr->shutdown) {
 		mtx_unlock(&ctrlr->lock);
-		return (false);
+		goto error;
 	}
 
 	if (!_nvmf_validate_cc(np->max_io_qsize, np->cap, ctrlr->cc, new_cc)) {
 		mtx_unlock(&ctrlr->lock);
-		return (false);
+		goto error;
 	}
 
 	changes = ctrlr->cc ^ new_cc;
@@ -846,7 +1209,7 @@ update_cc(struct nvmft_controller *ctrlr, uint32_t new_cc, bool *need_shutdown)
 		ctrlr->csts |= NVMEF(NVME_CSTS_REG_SHST, NVME_SHST_OCCURRING);
 		ctrlr->cc &= ~NVMEM(NVME_CC_REG_EN);
 		ctrlr->shutdown = true;
-		*need_shutdown = true;
+		need_shutdown = true;
 		nvmft_printf(ctrlr, "shutdown requested\n");
 	}
 
@@ -855,13 +1218,48 @@ update_cc(struct nvmft_controller *ctrlr, uint32_t new_cc, bool *need_shutdown)
 			/* Controller reset. */
 			nvmft_printf(ctrlr, "reset requested\n");
 			ctrlr->shutdown = true;
-			*need_shutdown = true;
-		} else
+			need_shutdown = true;
+		} else if (!ctrlr->shutdown) {
+			/* Controller enable. */
+			cancel_terminate = true;
+			ctrlr->csts &= ~NVMEM(NVME_CSTS_REG_SHST);
 			ctrlr->csts |= NVMEF(NVME_CSTS_REG_RDY, 1);
+
+			/*
+			 * If the KeepAlive timer was stopped by a
+			 * prior shutdown or reset, restart it now.
+			 */
+			if (ctrlr->ka_sbt != 0 &&
+			    !callout_active(&ctrlr->ka_timer)) {
+				callout_reset_sbt(&ctrlr->ka_timer,
+				    ctrlr->ka_sbt, 0, nvmft_keep_alive_timer,
+				    ctrlr, C_HARDCLOCK);
+			}
+		}
 	}
+
+	if (need_shutdown)
+		callout_stop(&ctrlr->ka_timer);
 	mtx_unlock(&ctrlr->lock);
 
-	return (true);
+	if (cancel_terminate) {
+		/*
+		 * If a controller has been re-enabled after a
+		 * shutdown, the terminate task from the shutdown
+		 * might still be scheduled.
+		 */
+		taskqueue_cancel_timeout(nvmft_ctrlr_taskq,
+		    &ctrlr->terminate_task, NULL);
+		taskqueue_drain_timeout(nvmft_ctrlr_taskq,
+		    &ctrlr->terminate_task);
+	}
+
+	nvmft_send_success(ctrlr->admin, nc);
+	if (need_shutdown)
+		taskqueue_enqueue(nvmft_ctrlr_taskq, &ctrlr->shutdown_task);
+	return;
+error:
+	nvmft_send_generic_error(ctrlr->admin, nc, NVME_SC_INVALID_FIELD);
 }
 
 static void
@@ -907,27 +1305,16 @@ static void
 handle_property_set(struct nvmft_controller *ctrlr, struct nvmf_capsule *nc,
     const struct nvmf_fabric_prop_set_cmd *pset)
 {
-	bool need_shutdown;
-
-	need_shutdown = false;
 	switch (le32toh(pset->ofst)) {
 	case NVMF_PROP_CC:
 		if (pset->attrib.size != NVMF_PROP_SIZE_4)
 			goto error;
-		if (!update_cc(ctrlr, le32toh(pset->value.u32.low),
-		    &need_shutdown))
-			goto error;
-		break;
+		update_cc(ctrlr, nc, le32toh(pset->value.u32.low));
+		return;
 	default:
 		goto error;
 	}
 
-	nvmft_send_success(ctrlr->admin, nc);
-	if (need_shutdown) {
-		callout_stop(&ctrlr->ka_timer);
-		taskqueue_enqueue(taskqueue_thread, &ctrlr->shutdown_task);
-	}
-	return;
 error:
 	nvmft_send_generic_error(ctrlr->admin, nc, NVME_SC_INVALID_FIELD);
 }
@@ -995,6 +1382,9 @@ nvmft_handle_admin_command(struct nvmft_controller *ctrlr,
 	case NVME_OPC_SET_FEATURES:
 		handle_set_features(ctrlr, nc, cmd);
 		break;
+	case NVME_OPC_GET_FEATURES:
+		handle_get_features(ctrlr, nc, cmd);
+		break;
 	case NVME_OPC_ASYNC_EVENT_REQUEST:
 		mtx_lock(&ctrlr->lock);
 		if (ctrlr->aer_pending == NVMFT_NUM_AER) {
@@ -1036,6 +1426,20 @@ nvmft_handle_io_command(struct nvmft_qpair *qp, uint16_t qid,
 	const struct nvme_command *cmd = nvmf_capsule_sqe(nc);
 
 	atomic_store_int(&ctrlr->ka_active_traffic, 1);
+
+	switch (cmd->opc) {
+	case NVME_OPC_WRITE:
+	case NVME_OPC_READ:
+	case NVME_OPC_COMPARE:
+	case NVME_OPC_DATASET_MANAGEMENT:
+		if (ctrlr->np->max_data_xfer_size != 0 &&
+		    nvmf_capsule_data_len(nc) > ctrlr->np->max_data_xfer_size) {
+			nvmft_send_generic_error(qp, nc, NVME_SC_INVALID_FIELD);
+			nvmf_free_capsule(nc);
+			return;
+		}
+		break;
+	}
 
 	switch (cmd->opc) {
 	case NVME_OPC_FLUSH:

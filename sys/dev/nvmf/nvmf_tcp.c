@@ -91,6 +91,7 @@ struct nvmf_tcp_qpair {
 	bool	tx_shutdown;
 	struct mbufq tx_pdus;
 	STAILQ_HEAD(, nvmf_tcp_capsule) tx_capsules;
+	sbintime_t tx_shutdown_sbt;
 
 	struct nvmf_tcp_command_buffer_list tx_buffers;
 	struct nvmf_tcp_command_buffer_list rx_buffers;
@@ -315,10 +316,9 @@ nvmf_tcp_validate_pdu(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu)
 
 	/* Determine how large of a PDU header to return for errors. */
 	ch = pdu->hdr;
-	hlen = ch->hlen;
 	plen = le32toh(ch->plen);
-	if (hlen < sizeof(*ch) || hlen > plen)
-		hlen = sizeof(*ch);
+	hlen = MIN(ch->hlen, plen);
+	hlen = MAX(hlen, sizeof(*ch));
 
 	error = nvmf_tcp_validate_pdu_header(ch, qp->qp.nq_controller,
 	    qp->header_digests, qp->data_digests, qp->rxpda, &data_len, &fes,
@@ -699,6 +699,7 @@ nvmf_tcp_handle_h2c_data(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu)
 
 	data_offset = le32toh(h2c->datao);
 	if (data_offset < cb->data_offset ||
+	    data_offset > UINT32_MAX - data_len ||
 	    data_offset + data_len > cb->data_offset + cb->data_len) {
 		mtx_unlock(&qp->rx_buffers.lock);
 		nvmf_tcp_report_error(qp,
@@ -791,6 +792,7 @@ nvmf_tcp_handle_c2h_data(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu)
 
 	data_offset = le32toh(c2h->datao);
 	if (data_offset < cb->data_offset ||
+	    data_offset > UINT32_MAX - data_len ||
 	    data_offset + data_len > cb->data_offset + cb->data_len) {
 		mtx_unlock(&qp->rx_buffers.lock);
 		nvmf_tcp_report_error(qp,
@@ -974,7 +976,7 @@ nvmf_tcp_handle_r2t(struct nvmf_tcp_qpair *qp, struct nvmf_tcp_rxpdu *pdu)
 	 * out of range of the original command.
 	 */
 	data_len = le32toh(r2t->r2tl);
-	if (data_offset + data_len > cb->data_len) {
+	if (data_len > cb->data_len - data_offset) {
 		mtx_unlock(&qp->tx_buffers.lock);
 		nvmf_tcp_report_error(qp,
 		    NVME_TCP_TERM_REQ_FES_DATA_TRANSFER_OUT_OF_RANGE, 0,
@@ -1146,9 +1148,9 @@ nvmf_tcp_receive(void *arg)
 			/*
 			 * Malformed PDUs will be reported as errors
 			 * by nvmf_tcp_validate_pdu.  Just pass along
-			 * garbage headers if the lengths mismatch.
+			 * garbage headers if the length is too short.
 			 */
-			if (needed < sizeof(ch) || ch.hlen > needed)
+			if (needed < sizeof(ch))
 				needed = sizeof(ch);
 
 			memset(&uio, 0, sizeof(uio));
@@ -1306,7 +1308,7 @@ nvmf_tcp_send(void *arg)
 
 	m = NULL;
 	SOCKBUF_LOCK(&so->so_snd);
-	while (!qp->tx_shutdown) {
+	for (;;) {
 		if (so->so_error != 0) {
 			error = so->so_error;
 			SOCKBUF_UNLOCK(&so->so_snd);
@@ -1325,6 +1327,8 @@ nvmf_tcp_send(void *arg)
 		}
 		if (m == NULL) {
 			if (STAILQ_EMPTY(&qp->tx_capsules)) {
+				if (qp->tx_shutdown)
+					break;
 				cv_wait(&qp->tx_cv, SOCKBUF_MTX(&so->so_snd));
 				continue;
 			}
@@ -1349,7 +1353,17 @@ nvmf_tcp_send(void *arg)
 		 */
 		space = sbspace(&so->so_snd);
 		if (space < m->m_len && sbused(&so->so_snd) != 0) {
-			cv_wait(&qp->tx_cv, SOCKBUF_MTX(&so->so_snd));
+			if (qp->tx_shutdown) {
+				error = cv_timedwait_sbt(&qp->tx_cv,
+				    SOCKBUF_MTX(&so->so_snd),
+				    qp->tx_shutdown_sbt, 0, C_ABSOLUTE |
+				    C_HARDCLOCK);
+				if (error != 0) {
+					m_freem(m);
+					break;
+				}
+			} else
+				cv_wait(&qp->tx_cv, SOCKBUF_MTX(&so->so_snd));
 			continue;
 		}
 		SOCKBUF_UNLOCK(&so->so_snd);
@@ -1531,9 +1545,14 @@ tcp_free_qpair(struct nvmf_qpair *nq)
 	struct nvmf_tcp_capsule *ntc, *tc;
 	struct socket *so = qp->so;
 
-	/* Shut down kthreads and clear upcalls */
+	/*
+	 * Shut down kthreads and clear upcalls.  Wait for up to 2
+	 * minutes for any pending transmit data to drain before
+	 * terminating the transmit thread.
+	 */
 	SOCKBUF_LOCK(&so->so_snd);
 	qp->tx_shutdown = true;
+	qp->tx_shutdown_sbt = sbinuptime() + (SBT_1S * 60 * 2);
 	if (qp->tx_thread != NULL) {
 		cv_signal(&qp->tx_cv);
 		mtx_sleep(qp->tx_thread, SOCKBUF_MTX(&so->so_snd), 0,
@@ -1751,6 +1770,11 @@ tcp_receive_icd_data(struct nvmf_capsule *nc, uint32_t data_offset,
     struct nvmf_io_request *io)
 {
 	struct nvmf_tcp_capsule *tc = TCAP(nc);
+
+	if (tc->rx_pdu.data_digest_mismatch) {
+		nvmf_complete_io_request(io, 0, EINTEGRITY);
+		return;
+	}
 
 	mbuf_copyto_io(tc->rx_pdu.m, tc->rx_pdu.hdr->pdo + data_offset,
 	    io->io_len, io, 0);

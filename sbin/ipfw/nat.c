@@ -680,8 +680,15 @@ nat_show_cfg(struct nat44_cfg_nat *n, void *arg __unused)
 		} else if (n->mode & PKT_ALIAS_UDP_EIM) {
 			printf(" udp_eim");
 			n->mode &= ~PKT_ALIAS_UDP_EIM;
+		} else {
+			warnx("nat %s: unknown mode flags %#x", n->name,
+			    n->mode);
+			break;
 		}
 	}
+	if (n->alias_port_lo != 0)
+		printf(" port_range %u-%u", n->alias_port_lo,
+		    n->alias_port_hi);
 	/* Print all the redirect's data configuration. */
 	for (cnt = 0; cnt < n->redir_cnt; cnt++) {
 		t = (struct nat44_cfg_redir *)&buf[off];

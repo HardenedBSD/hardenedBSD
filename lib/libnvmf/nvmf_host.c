@@ -96,6 +96,8 @@ nvmf_connect(struct nvmf_association *na,
 	cmd.sqsize = htole16(queue_size - 1);
 	if (!na->na_params.sq_flow_control)
 		cmd.cattr |= NVMF_CONNECT_ATTR_DISABLE_SQ_FC;
+	if (na->na_params.delete_io_queues)
+		cmd.cattr |= NVMF_CONNECT_ATTR_IO_QUEUE_DELETION;
 	cmd.kato = htole32(kato);
 
 	cc = nvmf_allocate_command(qp, &cmd);
@@ -186,6 +188,8 @@ error:
 		nvmf_free_capsule(cc);
 	if (qp != NULL)
 		nvmf_free_qpair(qp);
+	else
+		nvmf_close_transport(na, params);
 	return (NULL);
 }
 
@@ -193,6 +197,21 @@ uint16_t
 nvmf_cntlid(struct nvmf_qpair *qp)
 {
 	return (qp->nq_cntlid);
+}
+
+uint16_t
+nvmf_host_next_cid(struct nvmf_qpair *qp)
+{
+	uint16_t cid;
+
+	cid = htole16(qp->nq_cid);
+
+	/* 4.2 Skip CID of 0xFFFF. */
+	qp->nq_cid++;
+	if (qp->nq_cid == 0xFFFF)
+		qp->nq_cid = 0;
+
+	return (cid);
 }
 
 int
@@ -207,12 +226,7 @@ nvmf_host_transmit_command(struct nvmf_capsule *nc)
 	if (new_sqtail == qp->nq_sqhd)
 		return (EBUSY);
 
-	nc->nc_sqe.cid = htole16(qp->nq_cid);
-
-	/* 4.2 Skip CID of 0xFFFF. */
-	qp->nq_cid++;
-	if (qp->nq_cid == 0xFFFF)
-		qp->nq_cid = 0;
+	nc->nc_sqe.cid = nvmf_host_next_cid(qp);
 
 	error = nvmf_transmit_capsule(nc);
 	if (error != 0)

@@ -27,6 +27,7 @@ struct nvmf_qpair;
  */
 struct nvmf_association_params {
 	bool sq_flow_control;		/* SQ flow control required. */
+	bool delete_io_queues;		/* Support for deleting I/O queues. */
 	bool dynamic_controller_model;	/* Controller only */
 	uint16_t max_admin_qsize;	/* Controller only */
 	uint32_t max_io_qsize;		/* Controller only, 0 for discovery */
@@ -80,15 +81,21 @@ const char *nvmf_association_error(const struct nvmf_association *na);
  * A queue pair represents either an Admin or I/O
  * submission/completion queue pair.
  *
- * Each open qpair holds a reference on its association.  Once queue
- * pairs are allocated, callers can safely free the association to
- * ease bookkeeping.
+ * Each qpair holds a reference on its association.  Once queue pairs
+ * are allocated, callers can safely free the association to ease
+ * bookkeeping.
  *
  * If nvmf_allocate_qpair fails, a detailed error message can be obtained
  * from nvmf_association_error.
+ *
+ * nvmf_close_qpair closes the underlying transport (e.g. socket for
+ * TCP queue pairs).
+ *
+ * nvmf_free_qpair also closes the underlying transport.
  */
 struct nvmf_qpair *nvmf_allocate_qpair(struct nvmf_association *na,
     const struct nvmf_qpair_params *params);
+void	nvmf_close_qpair(struct nvmf_qpair *qp);
 void	nvmf_free_qpair(struct nvmf_qpair *qp);
 
 /*
@@ -120,6 +127,21 @@ const char *nvmf_transport_type(uint8_t trtype);
  */
 bool	nvmf_nqn_valid(const char *nqn);
 bool	nvmf_nqn_valid_strict(const char *nqn);
+
+/* Transport-specific APIs. */
+
+/*
+ * These TCP-specific queries are used by tests to verify if digests
+ * were negotiated and manually construct PDUs.
+ */
+size_t	nvmf_tcp_max_icd(const struct nvmf_qpair *qp);
+uint32_t nvmf_tcp_maxh2cdata(const struct nvmf_qpair *qp);
+u_int	nvmf_tcp_txpda(const struct nvmf_qpair *qp);
+bool	nvmf_tcp_using_header_digests(const struct nvmf_qpair *qp);
+bool	nvmf_tcp_using_data_digests(const struct nvmf_qpair *qp);
+
+/* Compute the digest for a TCP PDU data buffer. */
+uint32_t nvmf_tcp_compute_digest(const void *buf, size_t len);
 
 /* Controller-specific APIs. */
 
@@ -201,6 +223,9 @@ int	nvmf_send_success(const struct nvmf_capsule *nc);
  * nvmf_association_error.  On success, the command capsule is saved
  * in '*ccp' and the connect data is saved in 'data'.  The caller
  * must send an explicit response and free the the command capsule.
+ *
+ * The underlying transport in '*params' (e.g. socket for TCP queue
+ * pairs) will be closed if this fails.
  */
 struct nvmf_qpair *nvmf_accept(struct nvmf_association *na,
     const struct nvmf_qpair_params *params, struct nvmf_capsule **ccp,
@@ -214,6 +239,20 @@ struct nvmf_qpair *nvmf_accept(struct nvmf_association *na,
  */
 void	nvmf_connect_invalid_parameters(const struct nvmf_capsule *cc,
     bool data, uint16_t offset);
+
+/*
+ * Construct and send an error response capsule for a Fabrics CONNECT
+ * command.
+ */
+void	nvmf_connect_error(const struct nvmf_capsule *cc, uint8_t sc_type,
+    uint8_t sc_status);
+
+/*
+ * Construct and send an error response capsule for a Fabrics CONNECT
+ * command using a generic status code.
+ */
+void	nvmf_connect_generic_error(const struct nvmf_capsule *cc,
+    uint8_t sc_status);
 
 /* Construct and send a response capsule for a successful CONNECT. */
 int	nvmf_finish_accept(const struct nvmf_capsule *cc, uint16_t cntlid);
@@ -265,6 +304,9 @@ int	nvmf_handoff_controller_qpair(struct nvmf_qpair *qp,
 /*
  * Connect to an admin or I/O queue.  If this fails, a detailed error
  * message can be obtained from nvmf_association_error.
+ *
+ * The underlying transport in '*params' (e.g. socket for TCP queue
+ * pairs) will be closed if this fails.
  */
 struct nvmf_qpair *nvmf_connect(struct nvmf_association *na,
     const struct nvmf_qpair_params *params, uint16_t qid, u_int queue_size,
@@ -273,6 +315,14 @@ struct nvmf_qpair *nvmf_connect(struct nvmf_association *na,
 
 /* Return the CNTLID for a queue returned from CONNECT. */
 uint16_t nvmf_cntlid(struct nvmf_qpair *qp);
+
+/*
+ * Return the command ID to use for the next command.  This should
+ * only be used for transport-specific tests that manually construct
+ * and transmit command capsules.  The returned command ID is
+ * little-endian.
+ */
+uint16_t nvmf_host_next_cid(struct nvmf_qpair *qp);
 
 /*
  * Send a command to the controller.  This can fail with EBUSY if the

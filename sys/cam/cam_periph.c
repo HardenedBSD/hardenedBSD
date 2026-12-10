@@ -264,6 +264,7 @@ cam_periph_alloc(periph_ctor_t *periph_ctor,
 	struct		periph_driver **p_drv;
 	struct		periph_driver *drv;
 	struct		cam_sim *sim;
+	struct		cam_eb *bus;
 	struct		cam_periph *periph;
 	struct		cam_periph *cur_periph;
 	path_id_t	path_id;
@@ -344,6 +345,13 @@ cam_periph_alloc(periph_ctor_t *periph_ctor,
 	drv = *p_drv;
 	periph->unit_number = camperiphunit(drv, path_id, target_id, lun_id,
 	    path->device->serial_num);
+	/*
+	 * Keep the XPT_DEV_MATCH walkers away from the periph until the
+	 * constructor succeeds.  They take a reference and then sleep on the
+	 * periph lock, which we hold, and the failure path below frees the
+	 * periph without regard to the reference count.
+	 */
+	periph->flags |= CAM_PERIPH_FREE;
 	cur_periph = TAILQ_FIRST(&drv->units);
 	while (cur_periph != NULL
 	    && cur_periph->unit_number < periph->unit_number)
@@ -352,10 +360,9 @@ cam_periph_alloc(periph_ctor_t *periph_ctor,
 		KASSERT(cur_periph->unit_number != periph->unit_number,
 		    ("duplicate units on periph list"));
 		TAILQ_INSERT_BEFORE(cur_periph, periph, unit_links);
-	} else {
+	} else
 		TAILQ_INSERT_TAIL(&drv->units, periph, unit_links);
-		drv->generation++;
-	}
+	drv->generation++;
 	xpt_unlock_buses();
 
 	init_level++;
@@ -369,8 +376,22 @@ cam_periph_alloc(periph_ctor_t *periph_ctor,
 
 	status = periph_ctor(periph, arg);
 
-	if (status == CAM_REQ_CMP)
+	if (status == CAM_REQ_CMP) {
+		/*
+		 * The XPT_DEV_MATCH walkers can see the periph from here on.
+		 * Bump the generations so that a paged listing that skipped
+		 * it while it was hidden starts over.
+		 */
+		bus = periph->path->bus;
+		xpt_lock_buses();
+		mtx_lock(&bus->eb_mtx);
+		periph->flags &= ~CAM_PERIPH_FREE;
+		periph->path->device->generation++;
+		drv->generation++;
+		mtx_unlock(&bus->eb_mtx);
+		xpt_unlock_buses();
 		init_level++;
+	}
 
 failure:
 	switch (init_level) {
@@ -384,6 +405,7 @@ failure:
 	case 2:
 		xpt_lock_buses();
 		TAILQ_REMOVE(&drv->units, periph, unit_links);
+		drv->generation++;
 		xpt_unlock_buses();
 		xpt_free_path(periph->path);
 		/* FALLTHROUGH */
