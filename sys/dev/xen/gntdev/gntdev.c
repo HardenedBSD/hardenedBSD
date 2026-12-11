@@ -74,6 +74,8 @@
 MALLOC_DEFINE(M_GNTDEV, "gntdev", "Xen grant-table user-space device");
 
 #define MAX_OFFSET_COUNT ((0xffffffffffffffffull >> PAGE_SHIFT) + 1)
+/* Same as the Linux default. */
+#define GNTDEV_MAX_GRANTS (64 * 1024)
 
 static d_open_t gntdev_open;
 static d_ioctl_t gntdev_ioctl;
@@ -105,7 +107,8 @@ struct file_offset_struct {
 static int
 offset_cmp(struct file_offset_struct *f1, struct file_offset_struct *f2)
 {
-	return (f1->file_offset - f2->file_offset);
+	return ((f1->file_offset > f2->file_offset) -
+	    (f1->file_offset < f2->file_offset));
 }
 
 RB_HEAD(file_offset_head, file_offset_struct);
@@ -240,7 +243,8 @@ struct gntdev_gref {
 static int
 gref_cmp(struct gntdev_gref *g1, struct gntdev_gref *g2)
 {
-	return (g1->file_index - g2->file_index);
+	return ((g1->file_index > g2->file_index) -
+	    (g1->file_index < g2->file_index));
 }
 
 RB_GENERATE_STATIC(gref_tree_head, gntdev_gref, gref_next.tree, gref_cmp);
@@ -267,17 +271,19 @@ gref_list_dtor(struct cleanup_data_struct *cleanup_data)
 			if (gref->notify) {
 				notify(gref->notify, gref->page);
 			}
-			if (gref->gref_id != GRANT_REF_INVALID) {
-				if (gnttab_query_foreign_access(gref->gref_id))
-					continue;
-				if (gnttab_end_foreign_access_ref(gref->gref_id)
-				    == 0)
-					continue;
+			/* Attempt to free the grant reference. */
+			if (gref->gref_id != GRANT_REF_INVALID &&
+			    !gnttab_query_foreign_access(gref->gref_id) &&
+			    gnttab_end_foreign_access_ref(gref->gref_id)) {
 				gnttab_free_grant_reference(gref->gref_id);
+				gref->gref_id = GRANT_REF_INVALID;
 			}
-			vm_page_unwire_noq(gref->page);
-			vm_page_free(gref->page);
-			gref->page = NULL;
+			/* If not granted anymore free the page. */
+			if (gref->gref_id == GRANT_REF_INVALID) {
+				vm_page_unwire_noq(gref->page);
+				vm_page_free(gref->page);
+				gref->page = NULL;
+			}
 		}
 		if (gref->page == NULL) {
 			if (gref_previous == NULL)
@@ -341,8 +347,13 @@ gntdev_alloc_gref(struct ioctl_gntdev_alloc_gref *arg)
 	uint32_t i;
 	int error, readonly;
 	uint64_t file_offset;
-	struct gntdev_gref *grefs;
+	struct gntdev_gref **grefs;
 	struct per_user_data *priv_user;
+
+	if (arg->count == 0)
+		return (EINVAL);
+	if (arg->count > GNTDEV_MAX_GRANTS)
+		return (E2BIG);
 
 	readonly = !(arg->flags & GNTDEV_ALLOC_FLAG_WRITABLE);
 
@@ -359,24 +370,29 @@ gntdev_alloc_gref(struct ioctl_gntdev_alloc_gref *arg)
 		return (error);
 
 	/* Allocate grefs. */
-	grefs = malloc(sizeof(*grefs) * arg->count, M_GNTDEV, M_WAITOK);
+	grefs = mallocarray(arg->count, sizeof(*grefs), M_GNTDEV,
+	    M_WAITOK | M_ZERO);
 
 	for (i = 0; i < arg->count; i++) {
-		grefs[i].file_index = file_offset + i * PAGE_SIZE;
-		grefs[i].gref_id = GRANT_REF_INVALID;
-		grefs[i].notify = NULL;
-		grefs[i].page = vm_page_alloc_noobj(VM_ALLOC_WIRED |
+		struct gntdev_gref *gref = malloc(sizeof(*gref), M_GNTDEV,
+		    M_WAITOK);
+
+		grefs[i] = gref;
+		gref->file_index = file_offset + i * PAGE_SIZE;
+		gref->gref_id = GRANT_REF_INVALID;
+		gref->notify = NULL;
+		gref->page = vm_page_alloc_noobj(VM_ALLOC_WIRED |
 		    VM_ALLOC_ZERO);
-		if (grefs[i].page == NULL) {
+		if (gref->page == NULL) {
 			log(LOG_ERR, "Page allocation failed.");
 			error = ENOMEM;
 			break;
 		}
-		grefs[i].page->valid = VM_PAGE_BITS_ALL;
+		gref->page->valid = VM_PAGE_BITS_ALL;
 
 		error = gnttab_grant_foreign_access(arg->domid,
-			(VM_PAGE_TO_PHYS(grefs[i].page) >> PAGE_SHIFT),
-			readonly, &grefs[i].gref_id);
+			(VM_PAGE_TO_PHYS(gref->page) >> PAGE_SHIFT),
+			readonly, &gref->gref_id);
 		if (error != 0) {
 			log(LOG_ERR, "Grant Table Hypercall failed.");
 			break;
@@ -386,7 +402,7 @@ gntdev_alloc_gref(struct ioctl_gntdev_alloc_gref *arg)
 	/* Copy the output values. */
 	arg->index = file_offset;
 	for (i = 0; error == 0 && i < arg->count; i++) {
-		if (suword32(&arg->gref_ids[i], grefs[i].gref_id) != 0)
+		if (suword32(&arg->gref_ids[i], grefs[i]->gref_id) != 0)
 			error = EFAULT;
 	}
 
@@ -398,21 +414,29 @@ gntdev_alloc_gref(struct ioctl_gntdev_alloc_gref *arg)
 		 * Add it to a global list to be cleaned up later.
 		 */
 		mtx_lock(&cleanup_data.to_kill_grefs_mtx);
-		for (i = 0; i < arg->count; i++)
+		for (i = 0; i < arg->count && grefs[i] != NULL; i++)
 			STAILQ_INSERT_TAIL(&cleanup_data.to_kill_grefs,
-			    &grefs[i], gref_next.list);
+			    grefs[i], gref_next.list);
 		mtx_unlock(&cleanup_data.to_kill_grefs_mtx);
-		
+
 		taskqueue_enqueue(taskqueue_thread, &cleanup_task);
 
-		return (error);
+		goto done;
 	}
 
 	/* Modify the per user private data. */
 	mtx_lock(&priv_user->user_data_lock);
-	for (i = 0; i < arg->count; i++)
-		RB_INSERT(gref_tree_head, &priv_user->gref_tree, &grefs[i]);
+	for (i = 0; i < arg->count; i++) {
+		KASSERT(grefs[i] != NULL,
+		    ("%s: unset gref element in list", __func__));
+		RB_INSERT(gref_tree_head, &priv_user->gref_tree, grefs[i]);
+	}
 	mtx_unlock(&priv_user->user_data_lock);
+
+done:
+	if (error != 0)
+		put_file_offset(priv_user, arg->count, file_offset);
+	free(grefs, M_GNTDEV);
 
 	return (error);
 }
@@ -485,7 +509,8 @@ struct gntdev_gmap {
 static int
 gmap_cmp(struct gntdev_gmap *g1, struct gntdev_gmap *g2)
 {
-	return (g1->file_index - g2->file_index);
+	return ((g1->file_index > g2->file_index) -
+	    (g1->file_index < g2->file_index));
 }
 
 RB_GENERATE_STATIC(gmap_tree_head, gntdev_gmap, gmap_next.tree, gmap_cmp);
@@ -631,6 +656,11 @@ gntdev_map_grant_ref(struct ioctl_gntdev_map_grant_ref *arg)
 	struct gntdev_gmap *gmap;
 	struct per_user_data *priv_user;
 
+	if (arg->count == 0)
+		return (EINVAL);
+	if (arg->count > GNTDEV_MAX_GRANTS)
+		return (E2BIG);
+
 	error = devfs_get_cdevpriv((void**) &priv_user);
 	if (error != 0)
 		return (EINVAL);
@@ -638,7 +668,7 @@ gntdev_map_grant_ref(struct ioctl_gntdev_map_grant_ref *arg)
 	gmap = malloc(sizeof(*gmap), M_GNTDEV, M_WAITOK | M_ZERO);
 	gmap->count = arg->count;
 	gmap->grant_map_ops =
-	    malloc(sizeof(struct gnttab_map_grant_ref) * arg->count,
+	    mallocarray(arg->count, sizeof(struct gnttab_map_grant_ref),
 	        M_GNTDEV, M_WAITOK | M_ZERO);
 
 	for (i = 0; i < arg->count; i++) {
@@ -750,7 +780,7 @@ gntdev_get_offset_for_vaddr(struct ioctl_gntdev_get_offset_for_vaddr *arg,
 
 	gmap = mem->handle;
 	if (gmap == NULL ||
-	    (entry->end - entry->start) != (gmap->count * PAGE_SIZE)) {
+	    OFF_TO_IDX(entry->end - entry->start) != gmap->count) {
 		rc = EINVAL;
 		goto out;
 	}
@@ -836,7 +866,7 @@ notify(struct notify_data *notify, vm_page_t page)
 	}
 	if (notify->action & UNMAP_NOTIFY_SEND_EVENT) {
 		xen_intr_signal(notify->notify_evtchn_handle);
-		xen_intr_unbind(&notify->notify_evtchn_handle);
+		xen_intr_put_evtchn(&notify->notify_evtchn_handle);
 	}
 	notify->action = 0;
 }
@@ -861,7 +891,7 @@ copy_notify_helper(struct notify_data *destination,
 			return (EINVAL);
 
 	if (destination->action & UNMAP_NOTIFY_SEND_EVENT)
-		xen_intr_unbind(&destination->notify_evtchn_handle);
+		xen_intr_put_evtchn(&destination->notify_evtchn_handle);
 
 	destination->action = source->action;
 	destination->event_channel_port = source->event_channel_port;
@@ -897,7 +927,7 @@ gntdev_set_unmap_notify(struct ioctl_gntdev_unmap_notify *arg)
 	gref = gntdev_find_grefs(priv_user, index, 1);
 	if (gref) {
 		if (gref->notify == NULL)
-			gref->notify = malloc(sizeof(*arg), M_GNTDEV,
+			gref->notify = malloc(sizeof(*gref->notify), M_GNTDEV,
 			    M_WAITOK | M_ZERO);
 		return (copy_notify_helper(gref->notify, arg));
 	}
@@ -906,10 +936,10 @@ gntdev_set_unmap_notify(struct ioctl_gntdev_unmap_notify *arg)
 	mtx_lock(&priv_user->user_data_lock);
 	RB_FOREACH(gmap, gmap_tree_head, &priv_user->gmap_tree) {
 		if (arg->index >= gmap->file_index &&
-		    arg->index < gmap->file_index + gmap->count * PAGE_SIZE) {
+		    OFF_TO_IDX(arg->index - gmap->file_index) < gmap->count) {
 			if (gmap->notify == NULL)
-				gmap->notify = malloc(sizeof(*arg), M_GNTDEV,
-				    M_WAITOK | M_ZERO);
+				gmap->notify = malloc(sizeof(*gmap->notify),
+				    M_GNTDEV, M_WAITOK | M_ZERO);
 			error = copy_notify_helper(gmap->notify, arg);
 			break;
 		}

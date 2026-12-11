@@ -163,6 +163,7 @@ static bool	acpi_cpu_enabled_in_madt(uint32_t acpi_id);
 static struct resource_list *acpi_cpu_get_rlist(device_t dev, device_t child);
 static device_t	acpi_cpu_add_child(device_t dev, u_int order, const char *name,
 		    int unit);
+static void	acpi_cpu_child_deleted(device_t dev, device_t child);
 static int	acpi_cpu_read_ivar(device_t dev, device_t child, int index,
 		    uintptr_t *result);
 static int	acpi_cpu_shutdown(device_t dev);
@@ -199,6 +200,7 @@ static device_method_t acpi_cpu_methods[] = {
 
     /* Bus interface */
     DEVMETHOD(bus_add_child,	acpi_cpu_add_child),
+    DEVMETHOD(bus_child_deleted, acpi_cpu_child_deleted),
     DEVMETHOD(bus_read_ivar,	acpi_cpu_read_ivar),
     DEVMETHOD(bus_get_resource_list, acpi_cpu_get_rlist),
     DEVMETHOD(bus_get_resource,	bus_generic_rl_get_resource),
@@ -328,7 +330,6 @@ acpi_cpu_attach(device_t dev)
     cpu_id = device_get_unit(dev);
     cpu_softc[cpu_id] = sc;
     pcpu_data = pcpu_find(cpu_id);
-    pcpu_data->pc_device = dev;
     sc->cpu_pcpu = pcpu_data;
     cpu_smi_cmd = AcpiGbl_FADT.SmiCommand;
     cpu_cst_cnt = AcpiGbl_FADT.CstControl;
@@ -637,9 +638,16 @@ acpi_cpu_get_rlist(device_t dev, device_t child)
     struct acpi_cpu_device *ad;
 
     ad = device_get_ivars(child);
-    if (ad == NULL)
-	return (NULL);
+    KASSERT(ad != NULL, ("Child %p was not added with BUS_ADD_CHILD()!",
+	child));
     return (&ad->ad_rl);
+}
+
+static void
+acpi_cpu_free_device(struct acpi_cpu_device *const ad)
+{
+    resource_list_free(&ad->ad_rl);
+    free(ad, M_DEVBUF);
 }
 
 static device_t
@@ -648,17 +656,24 @@ acpi_cpu_add_child(device_t dev, u_int order, const char *name, int unit)
     struct acpi_cpu_device *ad;
     device_t child;
 
-    if ((ad = malloc(sizeof(*ad), M_TEMP, M_NOWAIT | M_ZERO)) == NULL)
+    if ((ad = malloc(sizeof(*ad), M_DEVBUF, M_NOWAIT | M_ZERO)) == NULL)
 	return (NULL);
-
     resource_list_init(&ad->ad_rl);
-    
+
     child = device_add_child_ordered(dev, order, name, unit);
+
     if (child != NULL)
 	device_set_ivars(child, ad);
     else
-	free(ad, M_TEMP);
+	acpi_cpu_free_device(ad);
+
     return (child);
+}
+
+static void
+acpi_cpu_child_deleted(device_t dev, device_t child)
+{
+    acpi_cpu_free_device(device_get_ivars(child));
 }
 
 static int
