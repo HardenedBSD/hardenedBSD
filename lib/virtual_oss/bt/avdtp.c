@@ -32,6 +32,8 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 
 #include <stdio.h>
@@ -76,7 +78,7 @@ avdtpGetPacket(int fd, struct avdtpGetPacketInfo *info)
 
 		uint8_t trans = (pos[0] & TRANSACTIONLABEL) >> TRANSACTIONLABEL_S;
 		uint8_t packet_type = (pos[0] & PACKETTYPE) >> PACKETTYPE_S;
-		uint8_t current_message_type = (info->buffer_data[0] & MESSAGETYPE);
+		uint8_t current_message_type = (pos[0] & MESSAGETYPE);
 		uint8_t shift;
 		if (pos == info->buffer_data) {
 			info->trans = trans;
@@ -100,8 +102,10 @@ avdtpGetPacket(int fd, struct avdtpGetPacketInfo *info)
 			}
 			shift = 1;
 		}
-		memmove(pos, pos + shift, len);
-		pos += len;
+		if (len < shift)
+			return (-1);
+		memmove(pos, pos + shift, len - shift);
+		pos += len - shift;
 	}
 	info->buffer_len = pos - info->buffer_data;
 	return (message_type);
@@ -145,10 +149,15 @@ avdtpSendSyncCommand(int fd, struct avdtpGetPacketInfo *info,
     int datasize0, uint8_t * data1, int datasize1)
 {
 	static uint8_t transLabel;
+	const struct timeval tmo = { .tv_sec = 8 };
+	struct timeval saved;
+	socklen_t len = sizeof(saved);
 	uint8_t trans;
 	int retval;
 
-	alarm(8);			/* set timeout */
+	if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &saved, &len) < 0)
+		timerclear(&saved);
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof(tmo));
 
 	trans = (transLabel++) & 0xF;
 
@@ -178,7 +187,7 @@ retry:
 		break;
 	}
 done:
-	alarm(0);			/* clear timeout */
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &saved, sizeof(saved));
 
 	return (retval);
 }

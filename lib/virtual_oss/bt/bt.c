@@ -53,8 +53,8 @@ struct l2cap_info {
 	bdaddr_t raddr;
 };
 
-static struct bt_config bt_play_cfg;
-static struct bt_config bt_rec_cfg;
+static struct bt_config bt_play_cfg = { .hc = -1, .fd = -1 };
+static struct bt_config bt_rec_cfg = { .hc = -1, .fd = -1 };
 
 int
 bt_receive(struct bt_config *cfg, void *ptr, int len, int use_delay)
@@ -163,13 +163,13 @@ bt_close(struct voss_backend *pbe)
 {
 	struct bt_config *cfg = pbe->arg;
 
-	if (cfg->hc > 0) {
+	if (cfg->hc >= 0) {
 		avdtpAbort(cfg->hc, cfg->sep);
 		avdtpClose(cfg->hc, cfg->sep);
 		close(cfg->hc);
 		cfg->hc = -1;
 	}
-	if (cfg->fd > 0) {
+	if (cfg->fd >= 0) {
 		close(cfg->fd);
 		cfg->fd = -1;
 	}
@@ -595,11 +595,11 @@ bt_open(struct voss_backend *pbe __unused, const char *devname, int samplerate,
 	return (0);
 
 error:
-	if (cfg->hc > 0) {
+	if (cfg->hc >= 0) {
 		close(cfg->hc);
 		cfg->hc = -1;
 	}
-	if (cfg->fd > 0) {
+	if (cfg->fd >= 0) {
 		close(cfg->fd);
 		cfg->fd = -1;
 	}
@@ -610,6 +610,9 @@ static void
 bt_init_cfg(struct bt_config *cfg)
 {
 	memset(cfg, 0, sizeof(*cfg));
+	/* 0 is a valid descriptor: a daemon has its stdin closed */
+	cfg->hc = -1;
+	cfg->fd = -1;
 }
 
 static int
