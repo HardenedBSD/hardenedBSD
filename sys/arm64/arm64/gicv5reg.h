@@ -865,7 +865,7 @@
 #define	 IRS_IDR3_VM_ID_BITS_SHIFT	5
 #define	 IRS_IDR3_VM_ID_BITS_MASK	(0x1fu << IRS_IDR3_VM_ID_BITS_SHIFT)
 #define	 IRS_IDR3_VMD_SZ_SHIFT		1
-#define	 IRS_IDR3_VMD_SZ_MASK		(0xfu << IRS_IDR3_VM_ID_BITS_SHIFT)
+#define	 IRS_IDR3_VMD_SZ_MASK		(0xfu << IRS_IDR3_VMD_SZ_SHIFT)
 #define	 IRS_IDR3_VMD			(0x1u << 0)
 #define	IRS_IDR4			0x0010
 #define	 IRS_IDR4_VPE_ID_BITS_SHIFT	6
@@ -1102,9 +1102,6 @@
 #define	VPETE_SIZE			8
 #define	VPETE_VPED_ADDR_MASK		0x00ffffffffffffe0ul
 #define	VPETE_VALID			(0x1ul << 0)
-
-/* VPE_DESC - Virtual PE descriptor table entry */
-#define	VPE_DESC_SIZE			32
 
 /*
  * Misc
