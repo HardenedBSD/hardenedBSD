@@ -107,6 +107,11 @@ MTX_SYSINIT(unit, &unitmtx, "unit# allocation", MTX_DEF);
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ATF_TESTS
+#include <atf-c.h>
+
+#define KASSERT(cond, arg)	ATF_REQUIRE(cond)
+#else
 #define KASSERT(cond, arg) \
 	do { \
 		if (!(cond)) { \
@@ -114,6 +119,7 @@ MTX_SYSINIT(unit, &unitmtx, "unit# allocation", MTX_DEF);
 			abort(); \
 		} \
 	} while (0)
+#endif
 
 static int no_alloc;
 #define Malloc(foo) _Malloc(foo, __LINE__)
@@ -173,7 +179,7 @@ mtx_assert(struct mtx *mp, int flag)
  *     Otherwise it points to a bitstring of allocated items.
  *
  * For runs the len field is the length of the run.
- * For bitmaps the len field represents the number of allocated items.
+ * For bitmaps the len field represents the valid bits in the bitmap.
  *
  * The bitmap is the same size as struct unr to optimize memory management.
  *
@@ -430,18 +436,25 @@ void
 clean_unrhdrl(struct unrhdr *uh)
 {
 	struct unr *up;
+	_unrfr_t ppfree;
 
 	if (uh->mtx != NULL)
 		mtx_assert(uh->mtx, MA_OWNED);
-	while ((up = TAILQ_FIRST(&uh->ppfree)) != NULL) {
-		TAILQ_REMOVE(&uh->ppfree, up, list);
-		if (uh->mtx != NULL)
-			mtx_unlock(uh->mtx);
-		Free(up);
-		if (uh->mtx != NULL)
-			mtx_lock(uh->mtx);
-	}
 
+	if (TAILQ_EMPTY(&uh->ppfree))
+		return;
+
+	TAILQ_INIT(&ppfree);
+	TAILQ_CONCAT(&ppfree, &uh->ppfree, list);
+
+	if (uh->mtx != NULL)
+		mtx_unlock(uh->mtx);
+	while ((up = TAILQ_FIRST(&ppfree)) != NULL) {
+		TAILQ_REMOVE(&ppfree, up, list);
+		Free(up);
+	}
+	if (uh->mtx != NULL)
+		mtx_lock(uh->mtx);
 }
 
 void
@@ -815,7 +828,7 @@ alloc_unr_specificl(struct unrhdr *uh, u_int item, void **p1, void **p2)
 		up->ptr = uh;
 		up->len = 1;
 		TAILQ_INSERT_TAIL(&uh->head, up, list);
-		uh->last = uh->high - uh->low - i;
+		uh->last = uh->high - item;
 		uh->busy++;
 		check_unrhdr(uh, __LINE__);
 		return (item);
@@ -898,6 +911,7 @@ alloc_unr_specific(struct unrhdr *uh, u_int item)
 	if (uh->mtx != NULL)
 		mtx_lock(uh->mtx);
 	i = alloc_unr_specificl(uh, item, &p1, &p2);
+	clean_unrhdrl(uh);
 	if (uh->mtx != NULL)
 		mtx_unlock(uh->mtx);
 
@@ -1092,10 +1106,7 @@ print_unrhdr(struct unrhdr *uh)
 	TAILQ_FOREACH(up, &uh->head, list) {
 		db_printf("  from = %5u", x);
 		print_unr(uh, up);
-		if (up->ptr == NULL || up->ptr == uh)
-			x += up->len;
-		else
-			x += NBITS;
+		x += up->len;
 	}
 }
 
@@ -1130,7 +1141,152 @@ DB_SHOW_COMMAND(unrhdr_iter, unrhdr_print_iter)
 }
 #endif
 
-#ifndef _KERNEL	/* USERLAND test driver */
+#ifndef _KERNEL
+
+/*
+ * Bits shared between ATF tests and legacy test driver
+ */
+#define	TBASE	7
+#define	XSIZE	10
+#define	ISIZE	1000
+
+static int
+test_iter_compar(const void *a, const void *b)
+{
+	return (*(const int *)a - *(const int *)b);
+}
+
+#ifdef ATF_TESTS
+
+ATF_TC_WITHOUT_HEAD(test_exhaustion_with_specific);
+ATF_TC_BODY(test_exhaustion_with_specific, tc)
+{
+	struct unrhdr *uh;
+
+	uh = new_unrhdr(0, 9, UNR_NO_MTX);
+	ATF_CHECK_INTEQ(0, alloc_unr(uh));
+	ATF_REQUIRE_INTEQ(5, alloc_unr_specific(uh, 5));
+	ATF_CHECK_INTEQ(1, alloc_unr(uh));
+	ATF_CHECK_INTEQ(2, alloc_unr(uh));
+	ATF_CHECK_INTEQ(3, alloc_unr(uh));
+	ATF_CHECK_INTEQ(4, alloc_unr(uh));
+	/* 5 was allocated up front */
+	ATF_CHECK_INTEQ(6, alloc_unr(uh));
+	ATF_CHECK_INTEQ(7, alloc_unr(uh));
+	ATF_CHECK_INTEQ(8, alloc_unr(uh));
+	ATF_CHECK_INTEQ(9, alloc_unr(uh));
+	ATF_CHECK_INTEQ(-1, alloc_unr(uh));	/* should be exhausted */
+}
+
+ATF_TC_WITHOUT_HEAD(test_iter_trivial);
+ATF_TC_BODY(test_iter_trivial, tc)
+{
+	struct unrhdr *uh;
+	void *ihandle;
+	int i, v;
+
+	ATF_REQUIRE((uh = new_unrhdr(TBASE, INT_MAX, NULL)) != NULL);
+	for (i = 0; i < XSIZE; i++)
+		ATF_CHECK_INTEQ_MSG(i + TBASE, alloc_unr(uh), "alloc_unr");
+
+	ihandle = create_iter_unr(uh);
+	ATF_REQUIRE_MSG(ihandle != NULL, "create_iter_unr");
+	i = 0;
+	while ((v = next_iter_unr(ihandle)) != -1) {
+		ATF_CHECK_INTEQ_MSG(i + TBASE, v, "iter %d", i);
+		i++;
+	}
+	ATF_REQUIRE_INTEQ(XSIZE, i);
+	free_iter_unr(ihandle);
+	clean_unrhdr(uh);
+	clear_unrhdr(uh);
+	delete_unrhdr(uh);
+}
+
+static void
+test_iter_fill(int *vals, struct unrhdr *uh, int i, int v)
+{
+	vals[i] = v;
+	ATF_REQUIRE_INTEQ(v, alloc_unr_specific(uh, v));
+}
+
+ATF_TC_WITHOUT_HEAD(test_iter_random);
+ATF_TC_BODY(test_iter_random, tc)
+{
+	struct unrhdr *uh;
+	void *ihandle;
+	int vals[ISIZE];
+	int i, j, v;
+
+	uh = new_unrhdr(TBASE, INT_MAX, NULL);
+	for (i = 0; i < XSIZE; i++) {
+		vals[i] = i + TBASE;
+		ATF_CHECK_INTEQ(vals[i], alloc_unr_specific(uh, vals[i]));
+	}
+	for (; i < ISIZE; i++) {
+		for (;;) {
+again:
+			v = arc4random_uniform(INT_MAX);
+			if (v < TBASE)
+				goto again;
+			for (j = 0; j < i; j++) {
+				if (v == vals[j] || v + 1 == vals[j])
+					goto again;
+			}
+			break;
+		}
+		test_iter_fill(vals, uh, i, v);
+		i++, v++;
+		if (i < ISIZE)
+			test_iter_fill(vals, uh, i, v);
+	}
+	qsort(vals, ISIZE, sizeof(vals[0]), test_iter_compar);
+
+	ihandle = create_iter_unr(uh);
+	ATF_REQUIRE_MSG(ihandle != NULL, "create_iter_unr");
+	i = 0;
+	while ((v = next_iter_unr(ihandle)) != -1) {
+		ATF_CHECK_INTEQ_MSG(vals[i], v, "iter %d", i);
+		i++;
+	}
+	ATF_REQUIRE_INTEQ(ISIZE, i);
+	free_iter_unr(ihandle);
+	clean_unrhdr(uh);
+	clear_unrhdr(uh);
+	delete_unrhdr(uh);
+}
+
+ATF_TC_WITHOUT_HEAD(test_specific_frees_unr);
+ATF_TC_BODY(test_specific_frees_unr, tc)
+{
+	struct unrhdr *uh;
+
+	ATF_REQUIRE((uh = new_unrhdr(0, INT_MAX, NULL)) != NULL);
+	ATF_REQUIRE_INTEQ(0, alloc_unr(uh));
+	/*
+	 * Create a gap which is filled with two runs which collapse
+	 * back into a bitmap causing one to be freed.
+	 */
+	ATF_REQUIRE_INTEQ(2, alloc_unr_specific(uh, 2));
+	ATF_REQUIRE_EQ_MSG(NULL, TAILQ_FIRST(&uh->ppfree), "runs -> bitmap");
+	/* Fill the gap, causing the bitmap to be freed */
+	ATF_REQUIRE_INTEQ(1, alloc_unr_specific(uh, 1));
+	ATF_REQUIRE_EQ_MSG(NULL, TAILQ_FIRST(&uh->ppfree), "freed bitmap");
+	/* Clear the unrhdr */
+	clear_unrhdr(uh);
+	delete_unrhdr(uh);
+}
+
+ATF_TP_ADD_TCS(tp)
+{
+	ATF_TP_ADD_TC(tp, test_exhaustion_with_specific);
+	ATF_TP_ADD_TC(tp, test_iter_trivial);
+	ATF_TP_ADD_TC(tp, test_iter_random);
+	ATF_TP_ADD_TC(tp, test_specific_frees_unr);
+	return (atf_no_error());
+}
+
+#else /* !ATF_TESTS -- USERLAND test driver */
 
 /*
  * Simple stochastic test driver for the above functions.  The code resides
@@ -1174,16 +1330,6 @@ test_alloc_unr_specific(struct unrhdr *uh, u_int i, char a[])
 		a[i] = 1;
 		VPRINTF("A %d\n", j);
 	}
-}
-
-#define	TBASE	7
-#define	XSIZE	10
-#define	ISIZE	1000
-
-static int
-test_iter_compar(const void *a, const void *b)
-{
-	return (*(const int *)a - *(const int *)b);
 }
 
 static void
@@ -1395,4 +1541,5 @@ main(int argc, char **argv)
 	free(a);
 	return (0);
 }
+#endif /* !ATF_TESTS */
 #endif
