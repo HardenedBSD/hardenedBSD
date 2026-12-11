@@ -1015,10 +1015,21 @@ do_reset:
 		naborts = i;
 		mtx_unlock(&qpair->lock);
 
-		for (i = 0; i < naborts; i++)
-			nvme_ctrlr_cmd_abort(ctrlr,
-			    qpair->cid_base + abort_tr[i]->cid, qpair->id,
-			    nvme_abort_complete, abort_tr[i]);
+		for (i = 0; i < naborts; i++) {
+			tr = abort_tr[i];
+			if (nvme_ctrlr_cmd_abort(ctrlr,
+			    qpair->cid_base + tr->cid, qpair->id,
+			    nvme_abort_complete, tr) == 0)
+				continue;
+
+			/* Not sent; retry on a later pass. */
+			mtx_lock(&qpair->lock);
+			if (qpair->act_tr[tr->cid] == tr &&
+			    tr->abort_state == NVME_ABORT_SENT)
+				tr->abort_state = NVME_ABORT_NONE;
+			mtx_unlock(&qpair->lock);
+			atomic_subtract_int(&ctrlr->outstanding_aborts, 1);
+		}
 		break;
 
 	case RECOVERY_WAITING:
@@ -1060,6 +1071,7 @@ nvme_qpair_submit_tracker(struct nvme_qpair *qpair, struct nvme_tracker *tr)
 
 	req = tr->req;
 	qpair->act_tr[tr->cid] = tr;
+	tr->abort_state = NVME_ABORT_NONE;
 	ctrlr = qpair->ctrlr;
 
 	if (req->timeout_ms != NVME_TIMEOUT_NONE) {
@@ -1188,7 +1200,6 @@ _nvme_qpair_submit_request(struct nvme_qpair *qpair, struct nvme_request *req)
 	TAILQ_REMOVE(&qpair->free_tr, tr, tailq);
 	TAILQ_INSERT_TAIL(&qpair->outstanding_tr, tr, tailq);
 	tr->deadline = SBT_MAX;
-	tr->abort_state = NVME_ABORT_NONE;
 	tr->req = req;
 	req->cmd.cid = qpair->cid_base + tr->cid;
 

@@ -915,6 +915,13 @@ out:
 	free(data, M_NVME);
 }
 
+static bool
+nvme_ctrlr_timestamp_enabled(struct nvme_controller *ctrlr)
+{
+	return (nvme_timestamp_enable &&
+	    NVMEV(NVME_CTRLR_DATA_ONCS_TIMESTAMP, ctrlr->cdata.oncs) != 0);
+}
+
 /* XXX revisit the ordering if the clock ever comes up earlier. */
 static void
 nvme_ctrlr_set_timestamp(struct nvme_controller *ctrlr)
@@ -953,7 +960,7 @@ nvme_ctrlr_timestamp_mountroot(void *arg)
 static void
 nvme_ctrlr_configure_timestamp(struct nvme_controller *ctrlr)
 {
-	if (NVMEV(NVME_CTRLR_DATA_ONCS_TIMESTAMP, ctrlr->cdata.oncs) == 0)
+	if (!nvme_ctrlr_timestamp_enabled(ctrlr))
 		return;
 
 	/* The mountroot handler registered at attach does the initial set. */
@@ -1310,8 +1317,7 @@ nvme_ctrlr_start_config_hook(void *arg)
 			nvme_printf(ctrlr,
 			    "ignoring Apple-internal namespaces above NSID 1\n");
 
-		if (!root_mounted() &&
-		    NVMEV(NVME_CTRLR_DATA_ONCS_TIMESTAMP, ctrlr->cdata.oncs) != 0)
+		if (!root_mounted() && nvme_ctrlr_timestamp_enabled(ctrlr))
 			ctrlr->timestamp_tag = EVENTHANDLER_REGISTER(mountroot,
 			    nvme_ctrlr_timestamp_mountroot, ctrlr,
 			    EVENTHANDLER_PRI_ANY);
@@ -1394,19 +1400,20 @@ nvme_ctrlr_aer_task(void *arg, int pending)
 
 	aer->log_page_size = 0;
 	len = nvme_ctrlr_get_log_page_size(aer->ctrlr, aer->log_page_id);
-	nvme_ctrlr_cmd_get_log_page(aer->ctrlr, aer->log_page_id,
+	if (nvme_ctrlr_cmd_get_log_page(aer->ctrlr, aer->log_page_id,
 	    NVME_GLOBAL_NAMESPACE_TAG, aer->log_page_buffer, len,
-	    nvme_ctrlr_aer_done, aer);
-	mtx_lock(&aer->mtx);
-	while (aer->log_page_size == 0)
-		mtx_sleep(aer, &aer->mtx, PRIBIO, "nvme_pt", 0);
-	mtx_unlock(&aer->mtx);
+	    nvme_ctrlr_aer_done, aer) == 0) {
+		mtx_lock(&aer->mtx);
+		while (aer->log_page_size == 0)
+			mtx_sleep(aer, &aer->mtx, PRIBIO, "nvme_pt", 0);
+		mtx_unlock(&aer->mtx);
+	} else
+		aer->log_page_size = (uint32_t)-1;
 
 	if (aer->log_page_size == (uint32_t)-1) {
 		/*
-		 * If the log page fetch for some reason completed with an
-		 * error, don't pass log page data to the consumers.  In
-		 * practice, this case should never happen.
+		 * If the log page fetch could not be sent or completed with
+		 * an error, don't pass log page data to the consumers.
 		 */
 		nvme_notify_async(aer->ctrlr, &aer->cpl, aer->log_page_id,
 		    NULL, 0);
