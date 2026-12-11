@@ -71,6 +71,7 @@
 #endif
 
 static char *netdev_name;
+static int netdev_unit;
 static int netdev_sock = -1;
 static int netdev_opens;
 
@@ -78,8 +79,11 @@ static int	net_init(void);
 static int	net_open(struct open_file *, ...);
 static int	net_close(struct open_file *);
 static void	net_cleanup(void);
+static void	net_switch(struct devdesc *);
 static int	net_strategy(void *, int, daddr_t, size_t, char *, size_t *);
 static int	net_print(int);
+static bool	net_match(struct devsw *, const char *);
+static int	net_parsedev(struct devdesc **, const char *, const char **);
 
 static int net_getparams(int sock);
 static void net_setparams(int sock);
@@ -94,6 +98,8 @@ struct devsw netdev = {
 	.dv_ioctl = noioctl,
 	.dv_print = net_print,
 	.dv_cleanup = net_cleanup,
+	.dv_match = net_match,
+	.dv_parsedev = net_parsedev,
 };
 
 static struct uri_scheme {
@@ -102,6 +108,32 @@ static struct uri_scheme {
 } uri_schemes[] = {
 	{ "tftp:/", NET_TFTP },
 	{ "nfs:/", NET_NFS },
+};
+
+/*
+ * Bare scheme names (no trailing ":/") for matching "tftp[N]://host/path"
+ * and "nfs[N]://host/path" devspecs -- see net_match()/net_parsedev(). Kept
+ * separate from uri_schemes[] above: that table matches net_parse_rootpath()'s
+ * DHCP-rootpath grammar, which never has a unit digit between the scheme
+ * name and the colon.
+ */
+static struct net_uri_scheme {
+	const char *name;
+	int proto;
+} net_uri_schemes[] = {
+	{ "tftp", NET_TFTP },
+	{ "nfs", NET_NFS },
+};
+
+/*
+ * URI devspecs carry their server with the device rather than changing
+ * rootip globally.  struct devdesc must remain first for the libsa ABI.
+ */
+struct net_devdesc {
+	struct devdesc dd;
+	struct in_addr server;
+	uint16_t port;
+	bool has_server;
 };
 
 static int
@@ -129,9 +161,7 @@ net_open(struct open_file *f, ...)
 	va_end(args);
 
 	devname = dev->d_dev->dv_name;
-	/* Before opening another interface, close the previous one first. */
-	if (netdev_sock >= 0 && strcmp(devname, netdev_name) != 0)
-		net_cleanup();
+	net_switch(dev);
 
 	/* On first open, do netif open, mount, etc. */
 	if (netdev_opens == 0) {
@@ -143,6 +173,7 @@ net_open(struct open_file *f, ...)
 				return (ENXIO);
 			}
 			netdev_name = strdup(devname);
+			netdev_unit = dev->d_unit;
 			DEBUG_PRINTF(1,("%s: netif_open() succeeded %#x\n",
 				__func__, rootip.s_addr));
 		}
@@ -169,6 +200,112 @@ net_open(struct open_file *f, ...)
 }
 
 /*
+ * Matches "netN:[/path]" (dv_name) as well as "tftp[N]://host/path" and
+ * "nfs[N]://host/path" -- see net_parsedev(). dv_match replaces the default
+ * dv_name-prefix check entirely, so both forms have to be handled here.
+ */
+static bool
+net_match(struct devsw *dv, const char *devspec)
+{
+	size_t i;
+
+	if (strncmp(devspec, dv->dv_name, strlen(dv->dv_name)) == 0)
+		return (true);
+	for (i = 0; i < nitems(net_uri_schemes); i++) {
+		if (strncmp(devspec, net_uri_schemes[i].name,
+		    strlen(net_uri_schemes[i].name)) == 0)
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * "netN:[/path]" uses whatever netproto net_parse_rootpath() last set.
+ * "tftp[N]://host/path" / "nfs[N]://host/path" instead force netproto to
+ * match the scheme, so one boot can fetch one file over TFTP and another
+ * over NFS regardless of the root-mount default -- e.g. an EFI initmd
+ * fetch (see maybe_download_initmd()) advertised as a tftp:// URL, on a
+ * box whose root is NFS-mounted. The optional unit digit works exactly
+ * like efihttp_parsedev()'s "httpN://"; callers that know which NIC they
+ * mean (e.g. via boot_nic_unit()) should embed it, since a bare, unitless
+ * form defaults to unit 0 and net_open() opens whatever unit it's given.
+ *
+ * URI hosts must be numeric IPv4 addresses because libsa has no DNS resolver.
+ * TFTP also accepts an explicit port; NFS ports are discovered through
+ * rpcbind, so an explicit NFS port is rejected rather than ignored.
+ */
+static int
+net_parsedev(struct devdesc **idev, const char *devspec, const char **path)
+{
+	struct net_devdesc *dev;
+	struct devdesc *base;
+	char *host;
+	const char *np;
+	size_t i, len;
+	int unit, port, err;
+	n_long addr;
+
+	for (i = 0; i < nitems(net_uri_schemes); i++) {
+		len = strlen(net_uri_schemes[i].name);
+		if (strncmp(devspec, net_uri_schemes[i].name, len) != 0)
+			continue;
+		err = parse_uri(devspec + len, &unit, &host, &port, path);
+		if (err != 0)
+			return (err);
+		addr = inet_addr(host);
+		free(host);
+		if (addr == htonl(INADDR_NONE) || port < 0 || port > 65535)
+			return (EINVAL);
+		/* NFS discovers its service ports through rpcbind. */
+		if (net_uri_schemes[i].proto == NET_NFS && port != 0)
+			return (EINVAL);
+		dev = calloc(1, sizeof(*dev));
+		if (dev == NULL)
+			return (ENOMEM);
+		dev->dd.d_unit = unit;
+		dev->server.s_addr = addr;
+		dev->port = port;
+		dev->has_server = true;
+		netproto = net_uri_schemes[i].proto;
+		*idev = &dev->dd;
+		return (0);
+	}
+
+	np = devspec + strlen(netdev.dv_name);
+	err = default_parsedev(&base, np, path);
+	if (err != 0)
+		return (err);
+	dev = calloc(1, sizeof(*dev));
+	if (dev == NULL) {
+		free(base);
+		return (ENOMEM);
+	}
+	dev->dd = *base;
+	free(base);
+	*idev = &dev->dd;
+	return (0);
+}
+
+bool
+net_get_endpoint(struct devdesc *dev, uint32_t *server, uint16_t *port)
+{
+	struct net_devdesc *ndev;
+
+	/* Other network devsw implementations use their own, smaller devdesc. */
+	if (dev == NULL || dev->d_dev == NULL ||
+	    dev->d_dev->dv_parsedev != netdev.dv_parsedev)
+		return (false);
+	ndev = (struct net_devdesc *)dev;
+	if (!ndev->has_server)
+		return (false);
+	if (server != NULL)
+		*server = ndev->server.s_addr;
+	if (port != NULL)
+		*port = ndev->port;
+	return (true);
+}
+
+/*
  * Configure a network interface without opening a file on it.  This is used
  * by consumers which need DHCP configuration before switching to a firmware
  * network protocol.
@@ -178,6 +315,7 @@ net_configure(struct devdesc *dev)
 {
 	int error;
 
+	net_switch(dev);
 	if (netdev_sock >= 0)
 		return (0);
 
@@ -202,6 +340,7 @@ net_configure(struct devdesc *dev)
 		netdev_sock = -1;
 		return (ENOMEM);
 	}
+	netdev_unit = dev->d_unit;
 	return (error);
 }
 
@@ -235,7 +374,27 @@ net_cleanup(void)
 		free(netdev_name);
 		netif_close(netdev_sock);
 		netdev_sock = -1;
+		netdev_opens = 0;
 	}
+}
+
+/*
+ * Close the open interface if dev names a different one.  The cached DHCP
+ * lease goes too: bootp() would ask the new interface's server to renew it.
+ */
+static void
+net_switch(struct devdesc *dev)
+{
+
+	if (netdev_sock < 0)
+		return;
+	if (strcmp(dev->d_dev->dv_name, netdev_name) == 0 &&
+	    dev->d_unit == netdev_unit)
+		return;
+	net_cleanup();
+	free(bootp_response);
+	bootp_response = NULL;
+	bootp_response_size = 0;
 }
 
 static int
@@ -350,6 +509,18 @@ net_setparams(int sock)
 	 * Set the variables required by the kernel's nfs_diskless mechanism.
 	 */
 	d = socktodesc(sock);
+	/*
+	 * d->myip is only ever set as a side effect of net_getparams()'s own
+	 * bootp() call, above -- which is skipped whenever myip/rootip are
+	 * already known globally (e.g. an earlier, separate net_configure()
+	 * call already resolved them on a different socket, as
+	 * maybe_download_initmd() does before find_currdev() runs). Without
+	 * this, that skip leaves this socket's own myip at its allocated
+	 * 0.0.0.0, so every packet it sends carries that as its source IP --
+	 * indistinguishable from a real 0.0.0.0 request, but nothing a
+	 * server can usefully reply to.
+	 */
+	d->myip = myip;
 	setenv("boot.netif.hwaddr", ether_sprintf(d->myea), 1);
 	setenv("boot.netif.ip", inet_ntoa(myip), 1);
 	setenv("boot.netif.netmask", intoa(netmask), 1);
