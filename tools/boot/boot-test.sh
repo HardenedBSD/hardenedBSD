@@ -273,7 +273,7 @@ qemu_netboot() {
     netif=$1
     fw=""
     [ "$2" = efi ] && fw="$(qemu_efi_firmware)"
-    qemu_base "${fw} -netdev tap,id=net0,ifname=${netif},script=no,downscript=no -device $(param netboot_nic),netdev=net0 -boot n"
+    qemu_base "${fw} -netdev tap,id=net0,ifname=${netif},script=no,downscript=no -device $(param netboot_nic),netdev=net0,mac=__NETBOOT_MAC__ -boot n"
 }
 
 # RAM-disk netboot (x86 EFI).  Boots iPXE from -hda (edk2's own PXE is disabled
@@ -296,8 +296,28 @@ qemu_netboot_ramdisk() {
 	-drive if=pflash,format=raw,readonly=on,file=$(param efi_firmware) \
 	-drive if=pflash,format=raw,file=${OUTDIR}/netboot-vars.fd \
 	-hda ${OUTDIR}/netboot-ipxe.img \
-	-device virtio-net,netdev=net0 \
+	-device virtio-net,netdev=net0,mac=__NETBOOT_MAC__ \
 	-netdev tap,id=net0,ifname=${netif},script=no,downscript=no \
+	-device virtio-rng-pci \
+	-fw_cfg name=opt/org.tianocore/IPv4PXESupport,string=no \
+	-fw_cfg name=opt/org.tianocore/IPv6PXESupport,string=no \
+	-nographic -monitor none -serial stdio"
+}
+
+# Like qemu_netboot_ramdisk, but with a private decoy NIC on a network
+# nothing answers DHCP on, wired up as net0, ahead of the real,
+# served NIC ($1) as net1.  Reproduces a box where the NIC that answers DHCP
+# isn't the one the firmware enumerates first (see netboot-initmd-2nic).
+qemu_netboot_ramdisk_2nic() {
+    netif=$1
+    echo "$(param qemu_bin) -M q35 -cpu max -m 2g \
+	-drive if=pflash,format=raw,readonly=on,file=$(param efi_firmware) \
+	-drive if=pflash,format=raw,file=${OUTDIR}/netboot-vars.fd \
+	-hda ${OUTDIR}/netboot-ipxe.img \
+	-device virtio-net,netdev=net0,mac=52:54:00:de:c0:00 \
+	-netdev tap,id=net0,ifname=__NETBOOT_DECOY__,script=no,downscript=no \
+	-device virtio-net,netdev=net1,mac=__NETBOOT_MAC__ \
+	-netdev tap,id=net1,ifname=${netif},script=no,downscript=no \
 	-device virtio-rng-pci \
 	-fw_cfg name=opt/org.tianocore/IPv4PXESupport,string=no \
 	-fw_cfg name=opt/org.tianocore/IPv6PXESupport,string=no \
@@ -499,6 +519,37 @@ EOF
 # passed as a second source to makefs.
 # --------------------------------------------------------------------------
 
+# The simple interpreter cannot process the installed Forth loader.rc or
+# loader.conf. Give its images native commands to load the kernel and the
+# filesystem module (including dependencies) before starting autoboot.
+make_simple_loader_tree() {
+    local fs=$1 tree rc
+
+    tree=$(mktemp -d ${OUTDIR}/simple-tree.XXXXXX) || return 1
+    # Share file contents with the installed tree, but replace loader.rc
+    # without modifying its hard-linked original.
+    cp -al ${DESTDIR}/. ${tree} || return 1
+    rc=${tree}/boot/loader.rc
+    rm -f ${rc} || return 1
+
+    cat > ${rc} <<EOF || return 1
+set boot_serial=YES
+set module_path=/boot/kernel
+EOF
+    if has bios; then
+	cat >> ${rc} <<EOF || return 1
+set comconsole_speed=115200
+set console=comconsole
+EOF
+    fi
+    cat >> ${rc} <<EOF || return 1
+load /boot/kernel/kernel
+load /boot/kernel/${fs}.ko
+autoboot 1
+EOF
+    echo "${tree}"
+}
+
 # Create a UFS image with a specific loader variant via mtree overlay
 make_one_ufs() {
     variant=$1
@@ -517,8 +568,14 @@ make_one_ufs() {
     if has efi; then
 	echo "./boot/loader.efi type=file mode=0755 contents=${DESTDIR}/boot/loader_${variant}.efi" >> ${mt}
     fi
+    tree=${DESTDIR}
+    if [ "${variant}" = simp ]; then
+	tree=$(make_simple_loader_tree ufs) || die "Cannot stage simple loader tree"
+    fi
     makefs -t ffs -B $(param byte_order) -M 10m -o label=root -o version=2 \
-	${img} ${mt} ${DESTDIR} >> ${LOGDIR}/imagebuild.log 2>&1
+	${img} ${mt} ${tree} >> ${LOGDIR}/imagebuild.log 2>&1 \
+	|| die "Cannot create ${img} (see ${LOGDIR}/imagebuild.log)"
+    [ "${tree}" = "${DESTDIR}" ] || rm -rf ${tree}
     rm -f ${mt}
 }
 
@@ -540,9 +597,16 @@ make_one_zfs() {
     if has efi; then
 	echo "./boot/loader.efi type=file mode=0755 contents=${DESTDIR}/boot/loader_${variant}.efi" >> ${mt}
     fi
+    tree=${DESTDIR}
+    if [ "${variant}" = simp ]; then
+	tree=$(make_simple_loader_tree zfs) || die "Cannot stage simple loader tree"
+    fi
     makefs -t zfs -s 100m \
 	-o poolname=ztestroot -o bootfs=ztestroot -o rootpath=/ \
-	${img} ${mt} ${DESTDIR} >> ${LOGDIR}/imagebuild.log 2>&1
+	${zfs_options} \
+	${img} ${mt} ${tree} >> ${LOGDIR}/imagebuild.log 2>&1 \
+	|| die "Cannot create ${img} (see ${LOGDIR}/imagebuild.log)"
+    [ "${tree}" = "${DESTDIR}" ] || rm -rf ${tree}
     rm -f ${mt}
 }
 
@@ -769,25 +833,27 @@ EOF
 make_base_images() {
     echo "=== Phase 2: Creating base filesystem images ==="
 
-    # UFS images - one per BIOS loader variant, plus one for EFI (uses lua)
-    if [ -n "$(param bios_loaders)" ]; then
-	for v in $(param bios_loaders); do
-	    make_one_ufs $v
-	done
-    else
-	# EFI-only arches still need one UFS image
-	make_one_ufs lua
-    fi
+    # BIOS needs each loader variant. EFI normally shares the Lua image,
+    # but the simple interpreter needs its own startup script on disk.
+    variants=$(param bios_loaders)
+    [ -n "${variants}" ] || variants=lua
+    case " $(param efi_loaders) " in
+    *" loader_simp "*)
+	case " ${variants} " in
+	*" simp "*) ;;
+	*) variants="${variants} simp" ;;
+	esac
+	;;
+    esac
+    for v in ${variants}; do
+	make_one_ufs $v
+    done
 
     # ZFS images (if supported)
     if has zfs; then
-	if [ -n "$(param bios_loaders)" ]; then
-	    for v in $(param bios_loaders); do
-		make_one_zfs $v
-	    done
-	else
-	    make_one_zfs lua
-	fi
+	for v in ${variants}; do
+	    make_one_zfs $v
+	done
     fi
 
     # ESP images (if EFI is supported)
@@ -844,17 +910,21 @@ register_test() {
 # see Main.  $5 optionally names a different command builder than the default
 # qemu_netboot (e.g. qemu_netboot_ramdisk) -- it's always called as
 # "builder __NETBOOT_TAP__ ${fw}", so a non-default builder that doesn't need
-# ${fw} just ignores its second arg.
+# ${fw} just ignores its second arg.  $6 optionally names a path (e.g.
+# /boot/initmd.img) that netboot_helper should advertise via the
+# FREEBSD_VI_INITMD DHCP vendor option (see netboot-initmd-2nic); omit it
+# ("-") for tests that don't need that option.
 register_netboot_test() {
     name=$1
     tftpdir=$2
     bootfile=$3
     fw=$4
     builder=${5:-qemu_netboot}
+    initmd=${6:--}
     cmdfile=${OUTDIR}/test-cmd-${name}.sh
     echo "$(${builder} __NETBOOT_TAP__ ${fw})" > ${cmdfile}
     echo "${name}" >> ${TESTLIST}
-    echo "${cmdfile} ${tftpdir} ${bootfile}" >> ${NETBOOT_PLAN}
+    echo "${cmdfile} ${tftpdir} ${bootfile} ${initmd}" >> ${NETBOOT_PLAN}
 }
 
 assemble_efi_gpt() {
@@ -867,10 +937,12 @@ assemble_efi_gpt() {
 	    name="efi-gpt-${fs}-${loader}"
 	    img=${IMGDIR}/${name}.img
 
-	    # For EFI, the stage-3 in the filesystem doesn't matter, use lua variant
+	    # The simple interpreter needs its own loader.rc in the filesystem.
+	    variant=lua
+	    [ "${loader}" != loader_simp ] || variant=simp
 	    case ${fs} in
-		ufs) fsimg=${IMGDIR}/bootable-ufs-lua.img; ptype="freebsd-ufs" ;;
-		zfs) fsimg=${IMGDIR}/bootable-zfs-lua.img; ptype="freebsd-zfs" ;;
+		ufs) fsimg=${IMGDIR}/bootable-ufs-${variant}.img; ptype="freebsd-ufs" ;;
+		zfs) fsimg=${IMGDIR}/bootable-zfs-${variant}.img; ptype="freebsd-zfs" ;;
 	    esac
 
 	    mkimg -s gpt \
@@ -913,7 +985,9 @@ assemble_efi_mbr() {
 	esp=${IMGDIR}/${loader}.esp
 	name="efi-mbr-ufs-${loader}"
 	img=${IMGDIR}/${name}.img
-	ufs=${IMGDIR}/bootable-ufs-lua.img
+	variant=lua
+	[ "${loader}" != loader_simp ] || variant=simp
+	ufs=${IMGDIR}/bootable-ufs-${variant}.img
 
 	mkimg -s bsd -p freebsd-ufs:=${ufs} -o ${img}.s2 >> ${LOGDIR}/imagebuild.log 2>&1
 	mkimg -a 1 -s mbr -p efi:=${esp} -p freebsd:=${img}.s2 -o ${img} >> ${LOGDIR}/imagebuild.log 2>&1
@@ -987,12 +1061,12 @@ assemble_both_gpt() {
 
 	    case ${fs} in
 		ufs)
-		    fsimg=${IMGDIR}/bootable-ufs-lua.img
+		    fsimg=${IMGDIR}/bootable-ufs-${l}.img
 		    ptype="freebsd-ufs"
 		    bootblk=${DESTDIR}/boot/gptboot
 		    ;;
 		zfs)
-		    fsimg=${IMGDIR}/bootable-zfs-lua.img
+		    fsimg=${IMGDIR}/bootable-zfs-${l}.img
 		    ptype="freebsd-zfs"
 		    bootblk=${DESTDIR}/boot/gptzfsboot
 		    ;;
@@ -1018,7 +1092,7 @@ assemble_both_mbr() {
 	esp=${IMGDIR}/${loader}.esp
 	name_base="both-mbr-ufs-${loader}"
 	img=${IMGDIR}/${name_base}.img
-	ufs=${IMGDIR}/bootable-ufs-lua.img
+	ufs=${IMGDIR}/bootable-ufs-${l}.img
 
 	mkimg -s bsd -b ${DESTDIR}/boot/boot \
 	    -p freebsd-ufs:=${ufs} -o ${img}.s2 >> ${LOGDIR}/imagebuild.log 2>&1
@@ -1358,6 +1432,15 @@ chain tftp://\${next-server}/loader.efi
 EOF
 	    register_netboot_test netboot-efi ${tftp} /boot-efi.ipxe "" qemu_netboot_ramdisk
 
+	    # Same as netboot-efi, but over the decoy+served two-NIC topology
+	    # (see qemu_netboot_ramdisk_2nic) with no initmd option involved at
+	    # all -- isolates "does an ordinary netboot over a non-zero unit
+	    # work" from netboot-initmd-2nic's "does the DHCP-triggered initmd
+	    # fetch pick the right unit". Reuses netboot-efi's own tftp tree and
+	    # ipxe script unchanged; only the NIC topology differs.
+	    register_netboot_test netboot-efi-2nic ${tftp} /boot-efi.ipxe "" \
+		qemu_netboot_ramdisk_2nic
+
 	    # Same idea as netboot-efi, but rootdev= forces currdev to an
 	    # http:// URL so the root fetch exercises the loader's own EFI
 	    # HTTP devspec (efi/libefi/efihttp.c) instead of tftp/NFS.
@@ -1366,6 +1449,34 @@ EOF
 chain tftp://\${next-server}/loader.efi rootdev=http://\${next-server}/
 EOF
 	    register_netboot_test netboot-http-efi ${tftp} /boot-http.ipxe "" qemu_netboot_ramdisk
+
+	    # Regression test for maybe_download_initmd() assuming unit 0 is
+	    # always the boot NIC (efi/loader/memdisk.c): a second, unserved
+	    # NIC (the private decoy wired up by qemu_netboot_ramdisk_2nic)
+	    # enumerates first as net0/unit0; the real, served NIC is net1/unit1.
+	    # iPXE itself falls back from net0 to net1 to chain loader.efi (a few
+	    # seconds' extra delay -- expected), so loader.efi always *boots*
+	    # over the served NIC. maybe_download_initmd() has to independently
+	    # rediscover that NIC to fetch the DHCP-advertised initmd
+	    # (FREEBSD_VI_INITMD): pick unit 0 instead and it retries DHCP on the
+	    # decoy, which nothing ever answers -- libsa's sendrecv() (libsa/net.c)
+	    # only gives up after MAXWAIT (up to 300s), reliably blowing through
+	    # this suite's timeout. This tree sets no mdroot_load and no
+	    # memdisk=, so /dev/md0 -- and thus SUCCESS -- can only come from
+	    # that fetch succeeding over the right NIC.
+	    tftp2=${OUTDIR}/tftp-initmd-2nic
+	    rm -rf ${tftp2}
+	    mkdir -p ${tftp2}/boot
+	    cp ${DESTDIR}/boot/loader.conf ${tftp2}/boot/loader.conf
+	    echo 'vfs.root.mountfrom="ufs:/dev/md0"' >> ${tftp2}/boot/loader.conf
+	    cp ${IMGDIR}/bootable-ufs-lua.img ${tftp2}/boot/initmd.img
+	    cp ${DESTDIR}/boot/loader_lua.efi ${tftp2}/loader.efi
+	    cat > ${tftp2}/boot-2nic.ipxe <<EOF
+#!ipxe
+chain tftp://\${next-server}/loader.efi
+EOF
+	    register_netboot_test netboot-initmd-2nic ${tftp2} /boot-2nic.ipxe "" \
+		qemu_netboot_ramdisk_2nic /boot/initmd.img
 	fi
 
 	cat > ${tftp}/boot.ipxe <<EOF
@@ -1465,12 +1576,24 @@ netboot_network_setup() {
     resolved=${NETBOOT_STATE_DIR}/plan.new
     : > "${resolved}"
     idx=0
-    while read cmdfile tftpdir bootfile; do
+    while read cmdfile tftpdir bootfile initmd; do
 	vmnet="vmnet$((100 + idx))"	# offset away from any operator-managed vmnets
 	set -- $(netboot_subnet_for ${idx})
 	gw=$1
 	client=$2
-	echo "${vmnet} ${gw} ${client} 30 ${tftpdir} ${bootfile} ${cmdfile}" >> "${resolved}"
+	# Every test's QEMU NIC otherwise defaults to the same MAC (no test
+	# builder sets one), which collides across the parallel QEMU
+	# instances all this test's tests run as -- with one shared dnsmasq
+	# lease database behind them all, that's real contention, not just
+	# untidiness. Vary the low byte per test instead.
+	mac=$(printf '52:54:00:12:34:%02x' $((0x56 + idx)))
+	# A tap device can only be opened by one QEMU at a time. Give each
+	# two-NIC test its own unserved decoy, including in parallel runs.
+	decoy=-
+	if grep -q __NETBOOT_DECOY__ "${cmdfile}"; then
+	    decoy="vmnet$((9000 + idx))"
+	fi
+	echo "${vmnet} ${gw} ${client} 30 ${tftpdir} ${bootfile} ${cmdfile} ${initmd} ${mac} ${decoy}" >> "${resolved}"
 	idx=$((idx + 1))
     done < "${NETBOOT_PLAN}"
 
@@ -1486,8 +1609,11 @@ netboot_network_setup() {
     if [ "${newhash}" = "${oldhash}" ] && [ -s "${NETBOOT_STATE_DIR}/dnsmasq.pid" ] \
 	    && ps -p "$(cat ${NETBOOT_STATE_DIR}/dnsmasq.pid)" > /dev/null 2>&1; then
 	converged=true
-	while read vmnet gw client prefix tftpdir bootfile cmdfile; do
+	while read vmnet gw client prefix tftpdir bootfile cmdfile initmd mac decoy; do
 	    ifconfig "${vmnet}" > /dev/null 2>&1 || { converged=false; break; }
+	    if [ "${decoy}" != "-" ]; then
+		ifconfig "${decoy}" > /dev/null 2>&1 || { converged=false; break; }
+	    fi
 	done < "${resolved}"
     fi
 
@@ -1515,14 +1641,17 @@ netboot_network_setup() {
 	    || die "netboot vmnet(4)/dnsmasq setup (sudo) failed"
     fi
 
-    while read vmnet gw client prefix tftpdir bootfile cmdfile; do
-	sed -i '' "s/__NETBOOT_TAP__/${vmnet}/" "${cmdfile}"
+    while read vmnet gw client prefix tftpdir bootfile cmdfile initmd mac decoy; do
+	sed -i '' -e "s/__NETBOOT_TAP__/${vmnet}/" -e "s/__NETBOOT_MAC__/${mac}/" \
+	    -e "s/__NETBOOT_DECOY__/${decoy}/" "${cmdfile}"
     done < "${resolved}"
 }
 
 # Root-side setup, only reached via `sudo "$0" --netboot-helper <planfile>`
 # (see netboot_network_setup). ${1} has the same "vmnet gw client prefix
-# tftpdir bootfile cmdfile" lines as netboot_network_setup's resolved plan.
+# tftpdir bootfile cmdfile initmd mac decoy" lines as netboot_network_setup's
+# resolved plan (mac isn't used here -- it's baked into each test's own
+# cmdfile -- but the field has to be named to keep the columns aligned).
 netboot_helper() {
     planfile=$1
     [ -r "${planfile}" ] || die "netboot helper: cannot read plan ${planfile}"
@@ -1567,10 +1696,17 @@ dhcp-leasefile=${NETBOOT_STATE_DIR}/dnsmasq.leases
 dhcp-vendorclass=set:ipxerom,PXEClient:Arch
 EOF
 
-    while read vmnet gw client prefix tftpdir bootfile cmdfile; do
+    while read vmnet gw client prefix tftpdir bootfile cmdfile initmd mac decoy; do
 	ifconfig "${vmnet}" create group boot-test
 	ifconfig "${vmnet}" inet "${gw}/${prefix}" up
 	chown "${invoker}" "/dev/${vmnet}"
+
+	# No address or dnsmasq stanza: DHCP on this NIC goes unanswered.
+	if [ "${decoy}" != "-" ]; then
+	    ifconfig "${decoy}" create group boot-test
+	    ifconfig "${decoy}" up
+	    chown "${invoker}" "/dev/${decoy}"
+	fi
 
 	# One http.server per subnet, bound only to that subnet's own gw
 	# address (not 0.0.0.0), so concurrently-running tests never collide
@@ -1604,6 +1740,16 @@ dhcp-option=tag:${vmnet},tag:ipxerom,encap:43,6,8
 dhcp-option=tag:${vmnet},tag:!ipxerom,17,"tftp://${gw}/"
 tftp-root=${tftpdir},${vmnet}
 EOF
+
+	# FREEBSD_VI_INITMD (stand/libsa/bootp.h): a vendor-identifying
+	# vendor option (RFC 3925, enterprise 2238, sub-option 1) carrying the
+	# URL maybe_download_initmd() should fetch. Only emitted for tests
+	# that asked for it (see register_netboot_test's $6 / netboot-initmd-2nic).
+	if [ "${initmd}" != "-" ]; then
+	    cat >> "${conf}" <<EOF
+dhcp-option=tag:${vmnet},vi-encap:2238,1,"tftp://${gw}${initmd}"
+EOF
+	fi
     done < "${planfile}"
 
     dnsmasq --conf-file="${conf}"

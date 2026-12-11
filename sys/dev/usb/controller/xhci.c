@@ -1774,11 +1774,14 @@ xhci_interrupt(struct xhci_softc *sc)
 		DPRINTFN(16, "real interrupt (status=0x%08x)\n", status);
 	}
 
-	temp = XREAD4(sc, runt, XHCI_IMAN(0));
+	/* With MSI/MSI-X, xhci controller clear the iman. Skip it directly. */
+	if (!sc->sc_msi) {
+		temp = XREAD4(sc, runt, XHCI_IMAN(0));
 
-	/* force clearing of pending interrupts */
-	if (temp & XHCI_IMAN_INTR_PEND)
-		XWRITE4(sc, runt, XHCI_IMAN(0), temp);
+		/* force clearing of pending interrupts */
+		if (temp & XHCI_IMAN_INTR_PEND)
+			XWRITE4(sc, runt, XHCI_IMAN(0), temp);
+	}
 
 	/* check for event(s) */
 	xhci_interrupt_poll(sc);
@@ -4654,26 +4657,36 @@ static void
 xhci_device_resume(struct usb_device *udev)
 {
 	struct xhci_softc *sc = XHCI_BUS2SC(udev->bus);
+	struct xhci_hw_dev *hdev;
 	uint8_t index;
 	uint8_t n;
 	uint8_t p;
+	uint8_t nstreams;
 
 	DPRINTF("\n");
 
 	/* check for root HUB */
 	if (udev->parent_hub == NULL)
 		return;
+	if (!xhci_has_slot(udev))
+		return;
 
 	index = udev->controller_slot_id;
+	hdev = sc->sc_hw.devs[index];
 
 	XHCI_CMD_LOCK(sc);
 
-	/* blindly resume all endpoints */
+	/* Resume all enabled endpoints. */
 
 	USB_BUS_LOCK(udev->bus);
 
 	for (n = 1; n != XHCI_MAX_ENDPOINTS; n++) {
-		for (p = 0; p != XHCI_MAX_STREAMS; p++) {
+		if (xhci_get_endpoint_state(udev, n) ==
+		    XHCI_EPCTX_0_EPSTATE_DISABLED)
+			continue;
+		nstreams = (hdev->endp[n].trb_ep_mode == USB_EP_MODE_STREAMS) ?
+		    XHCI_MAX_STREAMS : 1;
+		for (p = 0; p != nstreams; p++) {
 			XWRITE4(sc, door, XHCI_DOORBELL(index),
 			    n | XHCI_DB_SID_SET(p));
 		}
@@ -4697,14 +4710,19 @@ xhci_device_suspend(struct usb_device *udev)
 	/* check for root HUB */
 	if (udev->parent_hub == NULL)
 		return;
+	if (!xhci_has_slot(udev))
+		return;
 
 	index = udev->controller_slot_id;
 
 	XHCI_CMD_LOCK(sc);
 
-	/* blindly suspend all endpoints */
+	/* Stop all running endpoints. */
 
 	for (n = 1; n != XHCI_MAX_ENDPOINTS; n++) {
+		if (xhci_get_endpoint_state(udev, n) !=
+		    XHCI_EPCTX_0_EPSTATE_RUNNING)
+			continue;
 		err = xhci_cmd_stop_ep(sc, 1, n, index);
 		if (err != 0) {
 			DPRINTF("Failed to suspend endpoint "
