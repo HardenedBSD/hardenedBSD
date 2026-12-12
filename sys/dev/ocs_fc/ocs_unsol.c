@@ -223,6 +223,21 @@ ocs_unsol_process(ocs_t *ocs, ocs_hw_sequence_t *seq)
 		ocs_hw_sequence_free(&ocs->hw, seq);
 		return 0;
 	}
+
+	/*
+	 * Topology failover is ignoring the current link (it came up in the
+	 * topology being abandoned).  Its frames are stale; drop them now
+	 * rather than hold them until the link goes down.
+	 */
+	if (ocs_hw_topo_fo_stale_link(&ocs->hw)) {
+		ocs_log_debug(ocs, "dropping frame received on ignored link\n");
+		if (seq->hio != NULL) {
+			ocs_port_owned_abort(ocs, seq->hio);
+		}
+		ocs_hw_sequence_free(&ocs->hw, seq);
+		return 0;
+	}
+
 	domain = ocs_hw_domain_get(&ocs->hw, seq_fcfi);
 
 	/*
@@ -385,13 +400,14 @@ ocs_domain_process_pending(ocs_domain_t *domain)
  * @param pend_list Pending list to be purged.
  * @param list_lock Lock that protects pending list.
  *
- * @return Returns 0 on success, or a negative error value on failure.
+ * @return Returns the number of frames discarded.
  */
 
 static int32_t
 ocs_purge_pending(ocs_t *ocs, ocs_list_t *pend_list, ocs_lock_t *list_lock)
 {
 	ocs_hw_sequence_t *frame;
+	int32_t count = 0;
 
 	for (;;) {
 		frame = ocs_frame_next(pend_list, list_lock);
@@ -404,9 +420,10 @@ ocs_purge_pending(ocs_t *ocs, ocs_list_t *pend_list, ocs_lock_t *list_lock)
 			ocs_port_owned_abort(ocs, frame->hio);
 		}
 		ocs_hw_sequence_free(&ocs->hw, frame);
+		count++;
 	}
 
-	return 0;
+	return count;
 }
 
 /**
@@ -419,7 +436,7 @@ ocs_purge_pending(ocs_t *ocs, ocs_list_t *pend_list, ocs_lock_t *list_lock)
  *
  * @param node Node of the queued frames that are to be discarded.
  *
- * @return Returns 0 on success, or a negative error value on failure.
+ * @return Returns the number of frames discarded.
  */
 
 int32_t
@@ -438,7 +455,8 @@ ocs_node_purge_pending(ocs_node_t *node)
  *
  * @param domain Pointer to domain object.
  *
- * @return Returns 0 on success; or a negative error value on failure.
+ * @return Returns the number of frames discarded, or a negative error
+ * value on failure.
  */
 
 int32_t
@@ -452,6 +470,44 @@ ocs_domain_purge_pending(ocs_domain_t *domain)
 	return ocs_purge_pending(domain->ocs,
 				 &xport_fcfi->pend_frames,
 				 &xport_fcfi->pend_frames_lock);
+}
+
+/**
+ * @ingroup unsol
+ * @brief Purge the frames held for every FCFI.
+ *
+ * <h3 class="desc">Description</h3>
+ * Called when the link goes down.  Frames held on the xport FCFI
+ * pending lists, because no domain existed yet or because the domain
+ * was being torn down, were received on the link that was just lost.
+ * They are discarded and returned to the RQ rather than replayed into
+ * the domain created for the next link.
+ *
+ * @param ocs Pointer to ocs object.
+ *
+ * @return None.
+ */
+
+void
+ocs_xport_purge_pending(ocs_t *ocs)
+{
+	ocs_xport_fcfi_t *xport_fcfi;
+	int32_t count = 0;
+	uint32_t i;
+
+	if (ocs->xport == NULL) {
+		return;
+	}
+
+	for (i = 0; i < SLI4_MAX_FCFI; i++) {
+		xport_fcfi = &ocs->xport->fcfi[i];
+		count += ocs_purge_pending(ocs, &xport_fcfi->pend_frames,
+		    &xport_fcfi->pend_frames_lock);
+	}
+
+	if (count != 0) {
+		ocs_log_debug(ocs, "%d held frames discarded on link down\n", count);
+	}
 }
 
 /**
