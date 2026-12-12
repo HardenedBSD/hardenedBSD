@@ -129,13 +129,15 @@ add_and_denormalize(float a, float b, int scale)
 	 */
 	if (sum.lo != 0) {
 		GET_FLOAT_WORD(hibits, sum.hi);
-		bits_lost = -((int)(hibits >> 24) & 0x7f) - scale + 1;
+		bits_lost = -((int)(hibits >> 23) & 0xff) - scale + 1;
 		if ((bits_lost != 1) ^ (int)(hibits & 1)) {
 			/* hibits += (int)copysign(1.0, sum.hi * sum.lo) */
 			GET_FLOAT_WORD(lobits, sum.lo);
 			hibits += 1 - (((hibits ^ lobits) >> 30) & 2);
 			SET_FLOAT_WORD(sum.hi, hibits);
 		}
+		if (bits_lost == 1)
+			feraiseexcept(FE_UNDERFLOW);
 	}
 	return (ldexpf(sum.hi, scale));
 }
@@ -182,9 +184,9 @@ fmaf
 #endif
 (float x, float y, float z)
 {
-	float xs, ys, zs, adj;
-	struct dd xy, r;
-	int oround;
+	float xs, ys, zs, adj, ret;
+	struct dd xy, r, sum;
+	int inexact, oround;
 	int ex, ey, ez;
 	int spread;
 
@@ -211,9 +213,11 @@ fmaf
 	/*
 	 * If x * y and z are many orders of magnitude apart, the scaling
 	 * will overflow, so we handle these cases specially.  Rounding
-	 * modes other than FE_TONEAREST are painful.
+	 * modes other than FE_TONEAREST are painful.  Here |x * y| is
+	 * below ulp(z) / 4, which is half of the spacing below |z| when
+	 * |z| is a power of two.
 	 */
-	if (spread < -FLT_MANT_DIG) {
+	if (spread < -FLT_MANT_DIG - 1) {
 		feraiseexcept(FE_INEXACT);
 		if (!isnormal(z))
 			feraiseexcept(FE_UNDERFLOW);
@@ -242,6 +246,7 @@ fmaf
 	else
 		zs = copysignf(FLT_MIN, zs);
 
+	inexact = fetestexcept(FE_INEXACT);
 	fesetround(FE_TONEAREST);
 	/* work around clang issue #8472 */
 	volatile float vxs = xs;
@@ -256,6 +261,14 @@ fmaf
 	 */
 	xy = dd_mul(vxs, ys);
 	r = dd_add(xy.hi, zs);
+
+	/*
+	 * dd_mul() and dd_add() are exact, but raise FE_INEXACT when x*y
+	 * or xy.hi + zs does not fit in a float.  The operations
+	 * below raise it when x*y + z is inexact.
+	 */
+	if (inexact == 0)
+		feclearexcept(FE_INEXACT);
 
 	spread = ex + ey;
 
@@ -272,18 +285,23 @@ fmaf
 	if (oround != FE_TONEAREST) {
 		/*
 		 * There is no need to worry about double rounding in directed
-		 * rounding modes.
+		 * rounding modes.  But if the sum is inexact and lands on a
+		 * subnormal, ldexpf() is exact and does not raise FE_UNDERFLOW.
 		 */
+		sum = dd_add(r.hi, add_adjusted(r.lo, xy.lo));
 		fesetround(oround);
 		/* work around clang issue #8472 */
-		volatile float vrlo = r.lo;
-		adj = vrlo + xy.lo;
-		return (ldexpf(r.hi + adj, spread));
+		volatile float vlo = sum.lo;
+		ret = ldexpf(sum.hi + vlo, spread);
+		if (sum.lo != 0 && fabsf(ret) < FLT_MIN)
+			feraiseexcept(FE_UNDERFLOW);
+		return (ret);
 	}
 
 	adj = add_adjusted(r.lo, xy.lo);
 
-	if (spread + ilogbf(r.hi) > -127)
+	/* After cancellation, r.hi can be normal while the sum is not. */
+	if (spread + ilogbf(r.hi + adj) > -127)
 		return (ldexpf(r.hi + adj, spread));
 	else
 		return (add_and_denormalize(r.hi, adj, spread));
