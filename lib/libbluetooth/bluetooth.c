@@ -288,8 +288,8 @@ bt_ntoa(bdaddr_t const *ba, char *str)
 int
 bt_aton(char const *str, bdaddr_t *ba)
 {
-	int	 i, b;
-	char	*end = NULL;
+	int		 i, b;
+	char const	*end = NULL;
 
 	memset(ba, 0, sizeof(*ba));
 
