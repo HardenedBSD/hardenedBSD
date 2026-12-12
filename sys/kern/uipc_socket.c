@@ -2806,7 +2806,8 @@ sockbuf_pushsync(struct sockbuf *sb, struct mbuf *nextrecord)
  * sleeping with a mutex held, we release the socket buffer mutex during the
  * user space copy.  Although the sockbuf is locked, new data may still be
  * appended, and thus we must maintain consistency of the sockbuf during that
- * time.
+ * time.  The consumed data mbufs are also freed with the mutex released, since
+ * freeing their external storage might be expensive.
  *
  * The caller may receive the data as a single mbuf chain by supplying an
  * mbuf **mp for use in returning the chain.  The uio is then used only for
@@ -2816,7 +2817,7 @@ static int
 soreceive_generic_locked(struct socket *so, struct sockaddr **psa,
     struct uio *uio, struct mbuf **mp, struct mbuf **controlp, int *flagsp)
 {
-	struct mbuf *m;
+	struct mbuf *m, *mfree;
 	int flags, error, offset;
 	ssize_t len;
 	struct protosw *pr = so->so_proto;
@@ -2828,6 +2829,7 @@ soreceive_generic_locked(struct socket *so, struct sockaddr **psa,
 	SOCK_IO_RECV_ASSERT_LOCKED(so);
 
 	error = 0;
+	mfree = NULL;
 	if (flagsp != NULL) {
 		report_real_len = *flagsp & MSG_TRUNC;
 		*flagsp &= ~MSG_TRUNC;
@@ -3096,6 +3098,10 @@ dontblock:
 			SBLASTRECORDCHK(&so->so_rcv);
 			SBLASTMBUFCHK(&so->so_rcv);
 			SOCKBUF_UNLOCK(&so->so_rcv);
+			if (mfree != NULL) {
+				m_freem(mfree);
+				mfree = NULL;
+			}
 			if ((m->m_flags & M_EXTPG) != 0)
 				error = m_unmapped_uiomove(m, moff, uio,
 				    (int)len);
@@ -3137,7 +3143,9 @@ dontblock:
 					so->so_rcv.sb_mb = m = m->m_next;
 					*mp = NULL;
 				} else {
-					so->so_rcv.sb_mb = m_free(m);
+					so->so_rcv.sb_mb = m->m_next;
+					m->m_next = mfree;
+					mfree = m;
 					m = so->so_rcv.sb_mb;
 				}
 				sockbuf_pushsync(&so->so_rcv, nextrecord);
@@ -3285,6 +3293,7 @@ dontblock:
 	if (flagsp != NULL)
 		*flagsp |= flags;
 release:
+	m_freem(mfree);
 	return (error);
 }
 
@@ -3325,7 +3334,7 @@ soreceive_stream_locked(struct socket *so, struct sockbuf *sb,
     struct mbuf **controlp, int flags)
 {
 	int len = 0, error = 0, oresid;
-	struct mbuf *m, *n = NULL;
+	struct mbuf *m, *n = NULL, *mfree = NULL;
 
 	SOCK_IO_RECV_ASSERT_LOCKED(so);
 
@@ -3451,6 +3460,10 @@ deliver:
 	} else {
 		/* NB: Must unlock socket buffer as uiomove may sleep. */
 		SOCKBUF_UNLOCK(sb);
+		if (mfree != NULL) {
+			m_freem(mfree);
+			mfree = NULL;
+		}
 		error = m_mbuftouio(uio, sb->sb_mb, len);
 		SOCKBUF_LOCK(sb);
 		if (error)
@@ -3461,17 +3474,22 @@ deliver:
 
 	/*
 	 * Remove the delivered data from the socket buffer unless we
-	 * were only peeking.
+	 * were only peeking.  The removed mbufs are freed after the
+	 * sockbuf mutex is dropped.
 	 */
 	if (!(flags & MSG_PEEK)) {
-		if (len > 0)
-			sbdrop_locked(sb, len);
+		if (len > 0) {
+			MPASS(mfree == NULL);
+			mfree = sbcut_locked(sb, len);
+		}
 
 		/* Notify protocol that we drained some data. */
 		if ((so->so_proto->pr_flags & PR_WANTRCVD) &&
 		    (((flags & MSG_WAITALL) && uio->uio_resid > 0) ||
 		     !(flags & MSG_SOCALLBCK))) {
 			SOCKBUF_UNLOCK(sb);
+			m_freem(mfree);
+			mfree = NULL;
 			VNET_SO_ASSERT(so);
 			so->so_proto->pr_rcvd(so, flags);
 			SOCKBUF_LOCK(sb);
@@ -3488,6 +3506,7 @@ out:
 	SBLASTRECORDCHK(sb);
 	SBLASTMBUFCHK(sb);
 	SOCKBUF_UNLOCK(sb);
+	m_freem(mfree);
 	return (error);
 }
 

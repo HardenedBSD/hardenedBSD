@@ -292,6 +292,36 @@ test_big_z(void)
 		testall(-0x1.0p-50, 0x1.0p-50, 0x1.0p100, 0x1.0p100,
 			ALL_STD_EXCEPT, FE_INEXACT);
 	}
+
+	/*
+	 * z is a power of two, and x*y of the opposite sign is more than
+	 * half of the spacing below |z|.
+	 */
+	if (fegetround() == FE_DOWNWARD) {
+		test(fmaf, 0.75, 0.75 * FLT_EPSILON / 2, -1.0, -1.0,
+		     ALL_STD_EXCEPT, FE_INEXACT);
+		test(fma, 0.75, 0.75 * DBL_EPSILON / 2, -1.0, -1.0,
+		     ALL_STD_EXCEPT, FE_INEXACT);
+		test(fmal, 0.75, 0.75 * LDBL_EPSILON / 2, -1.0, -1.0,
+		     ALL_STD_EXCEPT, FE_INEXACT);
+	} else {
+		test(fmaf, 0.75, 0.75 * FLT_EPSILON / 2, -1.0,
+		     -1.0 + FLT_EPSILON / 2, ALL_STD_EXCEPT, FE_INEXACT);
+		test(fma, 0.75, 0.75 * DBL_EPSILON / 2, -1.0,
+		     -1.0 + DBL_EPSILON / 2, ALL_STD_EXCEPT, FE_INEXACT);
+		test(fmal, 0.75, 0.75 * LDBL_EPSILON / 2, -1.0,
+		     -1.0 + LDBL_EPSILON / 2, ALL_STD_EXCEPT, FE_INEXACT);
+	}
+
+	/* The same for z = MIN, where the sum rounds to MIN but is tiny. */
+	if (fegetround() == FE_TONEAREST) {
+		test(fmaf, 0.75 * FLT_EPSILON / 4, -1.5 * FLT_MIN, FLT_MIN,
+		     FLT_MIN, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+		test(fma, 0.75 * DBL_EPSILON / 4, -1.5 * DBL_MIN, DBL_MIN,
+		     DBL_MIN, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+		test(fmal, 0.75 * LDBL_EPSILON / 4, -1.5 * LDBL_MIN, LDBL_MIN,
+		     LDBL_MIN, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	}
 }
 
 static void
@@ -386,14 +416,13 @@ test_accuracy(void)
 #endif
 
 	/* x*y (rounded) ~= -z */
-	/* XXX spurious inexact exceptions */
 	testrnd(fmaf, 0x1.bbffeep-30, -0x1.1d164cp-74, 0x1.ee7296p-104,
 		-0x1.c46ea8p-128, -0x1.c46ea8p-128, -0x1.c46ea8p-128,
-		-0x1.c46ea8p-128, ALL_STD_EXCEPT & ~FE_INEXACT, 0);
+		-0x1.c46ea8p-128, ALL_STD_EXCEPT, 0);
 	testrnd(fma, 0x1.bbffeea6fc7d6p-30, 0x1.1d164c6cbf078p-74,
 		-0x1.ee72993aff948p-104, -0x1.71f72ac7d9d8p-159,
 		-0x1.71f72ac7d9d8p-159, -0x1.71f72ac7d9d8p-159,
-		-0x1.71f72ac7d9d8p-159, ALL_STD_EXCEPT & ~FE_INEXACT, 0);
+		-0x1.71f72ac7d9d8p-159, ALL_STD_EXCEPT, 0);
 #if LDBL_MANT_DIG == 113
 	testrnd(fmal, 0x1.bbffeea6fc7d65927d147f437675p-30L,
 		0x1.1d164c6cbf078b7a22607d1cd6a2p-74L,
@@ -402,17 +431,34 @@ test_accuracy(void)
 		0x1.64e086175b3a2adc36e607058814p-217L,
 		0x1.64e086175b3a2adc36e607058814p-217L,
 		0x1.64e086175b3a2adc36e607058814p-217L,
-		ALL_STD_EXCEPT & ~FE_INEXACT, 0);
+		ALL_STD_EXCEPT, 0);
 #elif LDBL_MANT_DIG == 64
 	testrnd(fmal, 0x1.bbffeea6fc7d6592p-30L, 0x1.1d164c6cbf078b7ap-74L,
 		-0x1.ee72993aff949736p-104L, 0x1.af190e7a1ee6ad94p-168L,
 		0x1.af190e7a1ee6ad94p-168L, 0x1.af190e7a1ee6ad94p-168L,
-		0x1.af190e7a1ee6ad94p-168L, ALL_STD_EXCEPT & ~FE_INEXACT, 0);
+		0x1.af190e7a1ee6ad94p-168L, ALL_STD_EXCEPT, 0);
 #elif LDBL_MANT_DIG == 53
 	testrnd(fmal, 0x1.bbffeea6fc7d6p-30L, 0x1.1d164c6cbf078p-74L,
 		-0x1.ee72993aff948p-104L, -0x1.71f72ac7d9d8p-159L,
 		-0x1.71f72ac7d9d8p-159L, -0x1.71f72ac7d9d8p-159L,
-		-0x1.71f72ac7d9d8p-159L, ALL_STD_EXCEPT & ~FE_INEXACT, 0);
+		-0x1.71f72ac7d9d8p-159L, ALL_STD_EXCEPT, 0);
+#endif
+
+	/* x*y + z is exact, but x*y is not */
+	testrnd(fmaf, 0x1.000002p0, 0x1.fffffcp-1, 0x1p-46, 1.0, 1.0, 1.0,
+		1.0, ALL_STD_EXCEPT, 0);
+	testrnd(fma, 0x1.0000000000001p0, 0x1.ffffffffffffep-1, 0x1p-104, 1.0,
+		1.0, 1.0, 1.0, ALL_STD_EXCEPT, 0);
+#if LDBL_MANT_DIG == 113
+	testrnd(fmal, 0x1.0000000000000000000000000001p0L,
+		0x1.fffffffffffffffffffffffffffep-1L, 0x1p-224L, 1.0L, 1.0L,
+		1.0L, 1.0L, ALL_STD_EXCEPT, 0);
+#elif LDBL_MANT_DIG == 64
+	testrnd(fmal, 0x1.0000000000000002p0L, 0x1.fffffffffffffffcp-1L,
+		0x1p-126L, 1.0L, 1.0L, 1.0L, 1.0L, ALL_STD_EXCEPT, 0);
+#elif LDBL_MANT_DIG == 53
+	testrnd(fmal, 0x1.0000000000001p0L, 0x1.ffffffffffffep-1L, 0x1p-104L,
+		1.0L, 1.0L, 1.0L, 1.0L, ALL_STD_EXCEPT, 0);
 #endif
 }
 
@@ -465,6 +511,248 @@ test_double_rounding(void)
 	     0x1.2000000000000000000000000001p+1L, ALL_STD_EXCEPT, FE_INEXACT);
 #endif
 
+}
+
+static void
+test_fmaf_subnormals(void)
+{
+
+	fesetround(FE_TONEAREST);
+
+	test(fmaf, -0x1.001p-81, 0x1.ffe002p-70, 0x1.0002p-133,
+	     0x1.0001p-133, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmaf, -0x1.26524ep-54, -0x1.cb7868p+11, 0x1.d10f5ep-29,
+	     0x1.d1179ep-29, ALL_STD_EXCEPT, FE_INEXACT);
+	test(fmaf, 0x1p-120, 0x1p-120, 0x1p-149,
+	     0x1p-149, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+
+	/* One bit lost to denormalization: adjust up, adjust down, no adjust */
+	test(fmaf, 0x1.b85f64p-32, -0x1.c39beap-110, 0x1.bd21ecp-127,
+	     0x1.bd1bdcp-127, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmaf, -0x1.002d36p-68, 0x1.0ddabap-70, -0x1.908444p-127,
+	     -0x1.90a604p-127, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmaf, -0x1.b84b0ep-66, 0x1.05003p-67, 0x1.3b889p-127,
+	     0x1.3484fcp-127, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+}
+
+static void
+test_fma_subnormals(void)
+{
+
+	fesetround(FE_TONEAREST);
+
+	/* One bit lost to denormalization: adjust up, adjust down, no adjust */
+	test(fma, 0x1.7d70abe6c2ebcp-510, 0x1.4865f060ed9e1p-513,
+	     -0x1.6ca16c564e09p-1025, 0x1.8e27e4c7f5bc6p-1023,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fma, -0x1.712ddd7ff0ff3p-518, 0x1.e15a8a8356d2cp-506,
+	     0x1.22cc603be67bp-1025, -0x1.1261c777b850ap-1023,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fma, 0x1.d72ee194f183ap-508, 0x1.07bdde4a8c88ap-515,
+	     -0x1.421cdba7dcd8p-1029, 0x1.e0662d11cd76ap-1023,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+}
+
+static void
+test_fmal_subnormals(void)
+{
+
+	fesetround(FE_TONEAREST);
+
+#if LDBL_MANT_DIG == 64 || LDBL_MANT_DIG == 113
+	/* Exact subnormal result */
+	test(fmal, 0x1p-8200L, 0x1p-8200L, 0x1p-16440L,
+	     0x1.0000000001p-16400L, ALL_STD_EXCEPT, 0);
+#endif
+#if LDBL_MANT_DIG == 64
+	test(fmal, 0x1.0000000000000002p-8200L, 0x1.0000000000000002p-8200L,
+	     -0x1p-16440L, 0x1.fffffffffep-16401L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+
+	/* One bit lost to denormalization: adjust up, adjust down, no adjust */
+	test(fmal, -0x1.aeb9d8d84ada60f8p-8114L, 0x1.496bb8c85973c4c8p-8268L,
+	     0x1.8139e5bac1be8b1p-16382L, -0x1.5210610f08d35128p-16383L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmal, -0x1.39abed998c14498ap-8229L, 0x1.fcb6e8c7aefd4386p-8155L,
+	     0x1.8a3225757deece06p-16382L, 0x1.dcbba672f01baca4p-16383L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmal, 0x1.dd28ff9a3d84025p-8101L, 0x1.9d6b1e51f0213418p-8281L,
+	     -0x1.1ce632258114117p-16381L, 0x1.918cd16e601da21cp-16383L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+#endif
+}
+
+static void
+test_hidden_ties(void)
+{
+
+	fesetround(FE_TONEAREST);
+
+	/* Just above a tie */
+	test(fma, 0x1.0000000000001p+0, 0x1.fffffffffffffp-1,
+	     0x1.0000000000001p-105, 0x1.0000000000001p+0,
+	     ALL_STD_EXCEPT, FE_INEXACT);
+	test(fma, -0x1.0000000000001p+86, 0x1.fffffffffffffp+135,
+	     -0x1.00387cd1288a2p+117, -0x1.0000000000001p+222,
+	     ALL_STD_EXCEPT, FE_INEXACT);
+	test(fmaf, 0x1.000002p+0, 0x1.fffffep-1, 0x1.000002p-47,
+	     0x1.000002p+0, ALL_STD_EXCEPT, FE_INEXACT);
+	test(fmaf, -0x1.000002p+4, 0x1.fffffep+34, -0x1.03d792p-8,
+	     -0x1.000002p+39, ALL_STD_EXCEPT, FE_INEXACT);
+
+	/* Just below a tie */
+	test(fma, 0x1.0000000000002p+0, 0x1.fffffffffffffp-1,
+	     0x1.fffffffffffffp-105, 0x1.0000000000001p+0,
+	     ALL_STD_EXCEPT, FE_INEXACT);
+	test(fma, -0x1.0000000000002p+86, 0x1.fffffffffffffp+135,
+	     -0x1.fffffffffffffp+117, -0x1.0000000000001p+222,
+	     ALL_STD_EXCEPT, FE_INEXACT);
+	test(fmaf, 0x1.000004p+0, 0x1.fffffep-1, 0x1.fffffep-47,
+	     0x1.000002p+0, ALL_STD_EXCEPT, FE_INEXACT);
+	test(fmaf, -0x1.000004p+4, 0x1.fffffep+34, -0x1.fffffep-8,
+	     -0x1.000002p+39, ALL_STD_EXCEPT, FE_INEXACT);
+}
+
+/*
+ * Tests for subnormal results in round-to-nearest mode.
+ */
+static void
+test_subnormals(void)
+{
+
+	/*
+	 * x*y+z is just above or just below the midpoint between two
+	 * subnormals in the binade below the smallest normal.  One bit is
+	 * lost, and the low part of the sum must break the tie.
+	 */
+	test(fmaf, 0x1.000002p-63, 0x1.000004p-64, -0x1p-149, 0x1.000004p-127,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmaf, 0x1.fffffcp-64, 0x1.000004p-64, 0x1p-149, 0x1.000004p-127,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fma, 0x1.0000000000001p-511, 0x1.0000000000002p-512, -0x1p-1074,
+	     0x1.0000000000002p-1023, ALL_STD_EXCEPT,
+	     FE_INEXACT | FE_UNDERFLOW);
+	test(fma, 0x1.ffffffffffffep-512, 0x1.0000000000002p-512, 0x1p-1074,
+	     0x1.0000000000002p-1023, ALL_STD_EXCEPT,
+	     FE_INEXACT | FE_UNDERFLOW);
+#if LDBL_MANT_DIG == 64
+	test(fmal, 0x1.0000000000000002p-8191L, 0x1.0000000000000004p-8192L,
+	     -0x1p-16445L, 0x1.0000000000000004p-16383L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmal, 0x1.fffffffffffffffcp-8192L, 0x1.0000000000000004p-8192L,
+	     0x1p-16445L, 0x1.0000000000000004p-16383L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+#elif LDBL_MANT_DIG == 113
+	test(fmal, 0x1.0000000000000000000000000001p-8191L,
+	     0x1.0000000000000000000000000002p-8192L, -0x1p-16494L,
+	     0x1.0000000000000000000000000002p-16383L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmal, 0x1.fffffffffffffffffffffffffffep-8192L,
+	     0x1.0000000000000000000000000002p-8192L, 0x1p-16494L,
+	     0x1.0000000000000000000000000002p-16383L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+#endif
+
+	/*
+	 * The high parts of x*y and z cancel to the smallest normal, and
+	 * the low part of x*y takes the sum just below the midpoint under
+	 * it, or close to the largest subnormal.
+	 */
+	test(fmaf, 0x1.000802p-62, 0x1.ffeffcp-63, -0x1.8p-125,
+	     0x1.fffffcp-127, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmaf, 0x1.000a94p-62, 0x1.ffead8p-63, -0x1.8p-125,
+	     0x1.fffffcp-127, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fma, 0x1.00000016a09e7p-510, 0x1.ffffffd2bec32p-511,
+	     -0x1.8p-1021, 0x1.ffffffffffffep-1023, ALL_STD_EXCEPT,
+	     FE_INEXACT | FE_UNDERFLOW);
+	test(fma, 0x1.0000001deeea1p-510, 0x1.ffffffc4222bep-511,
+	     -0x1.8p-1021, 0x1.ffffffffffffep-1023, ALL_STD_EXCEPT,
+	     FE_INEXACT | FE_UNDERFLOW);
+#if LDBL_MANT_DIG == 64
+	test(fmal, 0x1.000000005a82799ap-8189L, 0x1.ffffffff4afb0cccp-8191L,
+	     -0x1.cp-16380L, 0x1.fffffffffffffffcp-16383L, ALL_STD_EXCEPT,
+	     FE_INEXACT | FE_UNDERFLOW);
+	test(fmal, 0x1.0000000077bba844p-8189L, 0x1.ffffffff1088af78p-8191L,
+	     -0x1.cp-16380L, 0x1.fffffffffffffffcp-16383L, ALL_STD_EXCEPT,
+	     FE_INEXACT | FE_UNDERFLOW);
+#elif LDBL_MANT_DIG == 113
+	test(fmal, 0x1.000000000000005a827999fcef33p-8190L,
+	     0x1.ffffffffffffff4afb0ccc06219ap-8191L, -0x1.8p-16381L,
+	     0x1.fffffffffffffffffffffffffffep-16383L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fmal, 0x1.0000000000000077bba845a0fd24p-8190L,
+	     0x1.ffffffffffffff1088af74be05b8p-8191L, -0x1.8p-16381L,
+	     0x1.fffffffffffffffffffffffffffep-16383L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+#endif
+
+	/* The cases from PR 298260. */
+	test(fmaf, 0x1.b85f64p-32, -0x1.c39beap-110, 0x1.bd21ecp-127,
+	     0x1.bd1bdcp-127, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	test(fma, 0x1.7d70abe6c2ebcp-510, 0x1.4865f060ed9e1p-513,
+	     -0x1.6ca16c564e09p-1025, 0x1.8e27e4c7f5bc6p-1023,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+#if LDBL_MANT_DIG == 64 || LDBL_MANT_DIG == 113
+	test(fmal, 0x1p-8200L, 0x1p-8200L, 0x1p-16440L, 0x1.0000000001p-16400L,
+	     ALL_STD_EXCEPT, 0);
+#endif
+}
+
+/*
+ * Tests for subnormal results in directed rounding modes.
+ */
+static void
+test_subnormals_directed(void)
+{
+
+	/*
+	 * x*y+z is just above or just below a subnormal.  In the modes
+	 * that round the sum to that subnormal, scaling it is exact.
+	 */
+	testrnd(fmaf, 0x1.000002p-65, 0x1.fffffep-66, 0x1p-149,
+		0x1.00002p-130, 0x1.00004p-130, 0x1.00002p-130, 0x1.00002p-130,
+		ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	testrnd(fmaf, 0x1.000002p-65, 0x1.fffffcp-66, 0x1p-149,
+		0x1.00002p-130, 0x1.00002p-130, 0x1p-130, 0x1p-130,
+		ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	testrnd(fma, 0x1.0000000000001p-515, 0x1.fffffffffffffp-516, 0x1p-1074,
+		0x1.00000000001p-1030, 0x1.00000000002p-1030,
+		0x1.00000000001p-1030, 0x1.00000000001p-1030,
+		ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	testrnd(fma, 0x1.0000000000001p-515, 0x1.ffffffffffffep-516, 0x1p-1074,
+		0x1.00000000001p-1030, 0x1.00000000001p-1030, 0x1p-1030,
+		0x1p-1030, ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+#if LDBL_MANT_DIG == 64
+	testrnd(fmal, 0x1.0000000000000002p-8195L, 0x1.fffffffffffffffep-8196L,
+		0x1p-16445L, 0x1.00000000000002p-16390L,
+		0x1.00000000000004p-16390L, 0x1.00000000000002p-16390L,
+		0x1.00000000000002p-16390L, ALL_STD_EXCEPT,
+		FE_INEXACT | FE_UNDERFLOW);
+	testrnd(fmal, 0x1.0000000000000002p-8195L, 0x1.fffffffffffffffcp-8196L,
+		0x1p-16445L, 0x1.00000000000002p-16390L,
+		0x1.00000000000002p-16390L, 0x1p-16390L, 0x1p-16390L,
+		ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+#elif LDBL_MANT_DIG == 113
+	/*
+	 * Soft-float ldexpl() does not raise FE_UNDERFLOW, so only test
+	 * the modes where fmal() has to raise it itself.
+	 */
+	fesetround(FE_DOWNWARD);
+	test(fmal, 0x1.0000000000000000000000000001p-8200L,
+	     0x1.ffffffffffffffffffffffffffffp-8201L, 0x1p-16494L,
+	     0x1.000000000000000000000004p-16400L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	fesetround(FE_TOWARDZERO);
+	test(fmal, 0x1.0000000000000000000000000001p-8200L,
+	     0x1.ffffffffffffffffffffffffffffp-8201L, 0x1p-16494L,
+	     0x1.000000000000000000000004p-16400L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+	fesetround(FE_UPWARD);
+	test(fmal, 0x1.0000000000000000000000000001p-8200L,
+	     0x1.fffffffffffffffffffffffffffep-8201L, 0x1p-16494L,
+	     0x1.000000000000000000000004p-16400L,
+	     ALL_STD_EXCEPT, FE_INEXACT | FE_UNDERFLOW);
+#endif
 }
 
 static const int rmodes[] = {
@@ -540,26 +828,35 @@ ATF_TC_BODY(double_rounding, tc) {
 
 ATF_TC_WITHOUT_HEAD(fmaf_subnormals);
 ATF_TC_BODY(fmaf_subnormals, tc) {
-	float x, y, z;
-	float f1, f2;
+	test_fmaf_subnormals();
+}
 
-	x = -0x1.001p-81f, y = 0x1.ffe002p-70f, z = 0x1.0002p-133f;
-	f1 = fmaf(x, y, z);
-	f2 = 0x1.0001p-133;
-	printf("fmaf: %a %s\n", f1, "  expecting 0x1.0001p-133");
-	ATF_CHECK_MSG(f1 == f2, "%a %a", f1, f2);
+ATF_TC_WITHOUT_HEAD(fma_subnormals);
+ATF_TC_BODY(fma_subnormals, tc) {
+	test_fma_subnormals();
+}
 
-	x = -0x1.26524ep-54f, y = -0x1.cb7868p+11f, z = 0x1.d10f5ep-29f;
-	f1 = fmaf(x, y, z);
-	f2 = 0x1.d1179ep-29;
-	printf("fmaf: %a, %s\n", f1, "expecting 0x1.d1179ep-29");
-	ATF_CHECK_MSG(f1 == f2, "%a %a", f1, f2);
+ATF_TC_WITHOUT_HEAD(fmal_subnormals);
+ATF_TC_BODY(fmal_subnormals, tc) {
+	test_fmal_subnormals();
+}
 
-	x = 0x1p-120f, y = 0x1p-120f, z = 0x1p-149f;
-	f1 = fmaf(x, y, z);
-	f2 = 0x1p-149;
-	printf("fmaf: %a, %s\n", f1, "      expecting 0x1p-149");
-	ATF_CHECK_MSG(f1 == f2, "%a %a", f1, f2);
+ATF_TC_WITHOUT_HEAD(hidden_ties);
+ATF_TC_BODY(hidden_ties, tc) {
+	test_hidden_ties();
+}
+
+ATF_TC_WITHOUT_HEAD(subnormals);
+ATF_TC_BODY(subnormals, tc)
+{
+	fesetround(FE_TONEAREST);
+	test_subnormals();
+}
+
+ATF_TC_WITHOUT_HEAD(subnormals_directed);
+ATF_TC_BODY(subnormals_directed, tc)
+{
+	test_subnormals_directed();
 }
 
 ATF_TP_ADD_TCS(tp)
@@ -572,10 +869,14 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, accuracy);
 	ATF_TP_ADD_TC(tp, double_rounding);
 	ATF_TP_ADD_TC(tp, fmaf_subnormals);
+	ATF_TP_ADD_TC(tp, fma_subnormals);
+	ATF_TP_ADD_TC(tp, fmal_subnormals);
+	ATF_TP_ADD_TC(tp, hidden_ties);
+	ATF_TP_ADD_TC(tp, subnormals);
+	ATF_TP_ADD_TC(tp, subnormals_directed);
 
 	/*
 	 * TODO:
-	 * - Tests for subnormals for fma
 	 * - Cancellation tests (e.g., z = (double)x*y, but x*y is inexact)
 	 */
 	return (atf_no_error());
