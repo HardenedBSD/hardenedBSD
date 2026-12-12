@@ -84,7 +84,7 @@ static ssize_t
 dname_labelenc(char *dst, const char *src)
 {
 	char *dst_origin;
-	char *p;
+	const char *p;
 	size_t len;
 
 	dst_origin = dst;
