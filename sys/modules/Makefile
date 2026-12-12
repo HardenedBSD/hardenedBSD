@@ -176,6 +176,7 @@ SUBDIR=	\
 	${_igc} \
 	imgact_binmisc \
 	${_imx} \
+	${_intel_cpu_cstate} \
 	${_intel_pmc} \
 	${_intelspi} \
 	${_io} \
@@ -819,6 +820,7 @@ _hyperv=	hyperv
 _iavf=		iavf
 _ichwd=		ichwd
 _ida=		ida
+_intel_cpu_cstate=	intel_cpu_cstate
 _intel_pmc=	intel_pmc
 _intelspi=	intelspi
 _io=		io
