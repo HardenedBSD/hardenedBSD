@@ -188,7 +188,7 @@ be_nicenum(uint64_t num, char *buf, size_t buflen)
 static bool
 be_should_promote_clones(zfs_handle_t *zfs_hdl, struct be_destroy_data *bdd)
 {
-	char *atpos;
+	const char *atpos;
 
 	if (zfs_get_type(zfs_hdl) != ZFS_TYPE_SNAPSHOT)
 		return (false);
@@ -702,8 +702,8 @@ be_deep_clone_prop(int prop, void *cb)
 static int
 be_get_path(struct libbe_deep_clone *ldc, const char *dspath, char *result, int result_size)
 {
-	char *pos;
-	char *child_dataset;
+	const char *pos;
+	const char *child_dataset;
 
 	/* match the root path for the boot environments */
 	pos = strstr(dspath, ldc->lbh->root);
