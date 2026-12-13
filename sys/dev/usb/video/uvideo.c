@@ -98,10 +98,8 @@ static usb_error_t	uvideo_vc_parse_desc_ct(struct uvideo_softc *,
 			    const struct usb_descriptor *);
 static int		uvideo_has_ct_ctrl(
 			    struct usb_video_camera_terminal_desc *, int);
-static usb_error_t	uvideo_vc_get_ctrl(struct uvideo_softc *, uint8_t *,
-			    uint8_t, uint8_t, uint16_t, uint16_t);
-static usb_error_t	uvideo_vc_set_ctrl(struct uvideo_softc *, uint8_t *,
-			    uint8_t, uint8_t, uint16_t, uint16_t);
+static usb_error_t	uvideo_vc_ctrl(struct uvideo_softc *, uint8_t,
+			    uint8_t, uint8_t, uint16_t, uint16_t, uint8_t *);
 static int		uvideo_find_ctrl(struct uvideo_softc *, int);
 static int		uvideo_has_ctrl(struct usb_video_vc_processing_desc *,
 			    int);
@@ -111,17 +109,9 @@ static usb_error_t	uvideo_vs_parse_desc(struct uvideo_softc *,
 static usb_error_t	uvideo_vs_parse_desc_input_header(struct uvideo_softc *,
 			    const struct usb_descriptor *);
 static usb_error_t	uvideo_vs_parse_desc_format(struct uvideo_softc *);
+static void		uvideo_vs_parse_desc_format_one(struct uvideo_softc *,
+			    const struct usb_descriptor *);
 static void		uvideo_vs_parse_desc_colorformat(struct uvideo_softc *,
-			    const struct usb_descriptor *);
-static void		uvideo_vs_parse_desc_format_frame_based(
-			    struct uvideo_softc *,
-			    const struct usb_descriptor *);
-static void		uvideo_vs_parse_desc_format_h264(struct uvideo_softc *,
-			    const struct usb_descriptor *);
-static void		uvideo_vs_parse_desc_format_mjpeg(struct uvideo_softc *,
-			    const struct usb_descriptor *);
-static void		uvideo_vs_parse_desc_format_uncompressed(
-			    struct uvideo_softc *,
 			    const struct usb_descriptor *);
 static usb_error_t	uvideo_vs_parse_desc_frame(struct uvideo_softc *);
 static usb_error_t	uvideo_vs_parse_desc_frame_buffer_size(
@@ -137,10 +127,10 @@ static int		uvideo_desc_len(const struct usb_descriptor *, int,
 static void		uvideo_find_res(struct uvideo_softc *, int, int, int,
 			    struct uvideo_res *);
 static usb_error_t	uvideo_vs_negotiation(struct uvideo_softc *, int);
-static usb_error_t	uvideo_vs_set_probe(struct uvideo_softc *, uint8_t *);
+static usb_error_t	uvideo_vs_set(struct uvideo_softc *, uint16_t,
+			    uint8_t *);
 static usb_error_t	uvideo_vs_get_probe(struct uvideo_softc *, uint8_t *,
 			    uint8_t);
-static usb_error_t	uvideo_vs_set_commit(struct uvideo_softc *, uint8_t *);
 static usb_error_t	uvideo_vs_alloc_frame(struct uvideo_softc *);
 static void		uvideo_vs_free_frame(struct uvideo_softc *);
 static usb_error_t	uvideo_vs_open(struct uvideo_softc *);
@@ -166,9 +156,6 @@ static int	uvideo_hw_enum_frameintervals(device_t,
 		    struct video_frmivalenum *);
 static int	uvideo_hw_get_parm(device_t, struct video_fract *);
 static int	uvideo_hw_set_parm(device_t, struct video_fract *);
-static int	uvideo_hw_enum_input(device_t, uint32_t, struct video_input *);
-static int	uvideo_hw_get_input(device_t, uint32_t *);
-static int	uvideo_hw_set_input(device_t, uint32_t);
 static int	uvideo_hw_query_control(device_t, struct video_control_desc *);
 static int	uvideo_hw_get_control(device_t, struct video_control *);
 static int	uvideo_hw_set_control(device_t, const struct video_control *);
@@ -355,7 +342,7 @@ static struct uvideo_controls uvideo_ctrls[] = {
 	    "Power Line Frequency",
 	    10,
 	    PU_POWER_LINE_FREQUENCY_CONTROL,
-	    2,
+	    1,
 	    0,
 	    UVIDEO_CTRL_PU
 	},
@@ -458,7 +445,9 @@ static struct uvideo_controls uvideo_ctrls[] = {
 	    CT_PANTILT_ABSOLUTE_CONTROL,
 	    4,
 	    1,
-	    UVIDEO_CTRL_CT
+	    UVIDEO_CTRL_CT,
+	    8,
+	    0
 	},
 	{
 	    V4L2_CID_TILT_ABSOLUTE,
@@ -468,7 +457,9 @@ static struct uvideo_controls uvideo_ctrls[] = {
 	    CT_PANTILT_ABSOLUTE_CONTROL,
 	    4,
 	    1,
-	    UVIDEO_CTRL_CT
+	    UVIDEO_CTRL_CT,
+	    8,
+	    4
 	},
 	{
 	    V4L2_CID_PRIVACY,
@@ -648,9 +639,6 @@ static device_method_t uvideo_methods[] = {
 	DEVMETHOD(video_enum_frameintervals, uvideo_hw_enum_frameintervals),
 	DEVMETHOD(video_get_parm, uvideo_hw_get_parm),
 	DEVMETHOD(video_set_parm, uvideo_hw_set_parm),
-	DEVMETHOD(video_enum_input, uvideo_hw_enum_input),
-	DEVMETHOD(video_get_input, uvideo_hw_get_input),
-	DEVMETHOD(video_set_input, uvideo_hw_set_input),
 	DEVMETHOD(video_query_control, uvideo_hw_query_control),
 	DEVMETHOD(video_get_control, uvideo_hw_get_control),
 	DEVMETHOD(video_set_control, uvideo_hw_set_control),
@@ -675,47 +663,8 @@ MODULE_DEPEND(uvideo, acpi, 1, 1, 1);
 MODULE_VERSION(uvideo, 1);
 USB_PNP_HOST_INFO(uvideo_devs);
 
-/*
- * Transfer configuration: triple-buffered isochronous + single bulk
- */
 static const struct usb_config uvideo_isoc_config[UVIDEO_IXFERS] = {
-	[0] = {
-		.type = UE_ISOCHRONOUS,
-		.endpoint = UE_ADDR_ANY,
-		.direction = UE_DIR_IN,
-		.bufsize = 0,	/* use wMaxPacketSize * frames */
-		.frames = UVIDEO_NFRAMES_MAX,
-		.flags = {.short_xfer_ok = 1, .short_frames_ok = 1,},
-		.callback = &uvideo_isoc_callback,
-	},
-	[1] = {
-		.type = UE_ISOCHRONOUS,
-		.endpoint = UE_ADDR_ANY,
-		.direction = UE_DIR_IN,
-		.bufsize = 0,
-		.frames = UVIDEO_NFRAMES_MAX,
-		.flags = {.short_xfer_ok = 1, .short_frames_ok = 1,},
-		.callback = &uvideo_isoc_callback,
-	},
-	[2] = {
-		.type = UE_ISOCHRONOUS,
-		.endpoint = UE_ADDR_ANY,
-		.direction = UE_DIR_IN,
-		.bufsize = 0,
-		.frames = UVIDEO_NFRAMES_MAX,
-		.flags = {.short_xfer_ok = 1, .short_frames_ok = 1,},
-		.callback = &uvideo_isoc_callback,
-	},
-	[3] = {
-		.type = UE_ISOCHRONOUS,
-		.endpoint = UE_ADDR_ANY,
-		.direction = UE_DIR_IN,
-		.bufsize = 0,
-		.frames = UVIDEO_NFRAMES_MAX,
-		.flags = {.short_xfer_ok = 1, .short_frames_ok = 1,},
-		.callback = &uvideo_isoc_callback,
-	},
-	[4] = {
+	[0 ... UVIDEO_IXFERS - 1] = {
 		.type = UE_ISOCHRONOUS,
 		.endpoint = UE_ADDR_ANY,
 		.direction = UE_DIR_IN,
@@ -1184,13 +1133,14 @@ uvideo_vc_parse_desc_ct(struct uvideo_softc *sc,
 }
 
 static usb_error_t
-uvideo_vc_get_ctrl(struct uvideo_softc *sc, uint8_t *ctrl_data,
-    uint8_t request, uint8_t unitid, uint16_t ctrl_selector, uint16_t ctrl_len)
+uvideo_vc_ctrl(struct uvideo_softc *sc, uint8_t type, uint8_t request,
+    uint8_t unitid, uint16_t ctrl_selector, uint16_t ctrl_len,
+    uint8_t *ctrl_data)
 {
 	struct usb_device_request req;
 	usb_error_t error;
 
-	req.bmRequestType = UVIDEO_GET_IF;
+	req.bmRequestType = type;
 	req.bRequest = request;
 	USETW(req.wValue, (ctrl_selector << 8));
 	USETW(req.wIndex, (unitid << 8));
@@ -1198,92 +1148,43 @@ uvideo_vc_get_ctrl(struct uvideo_softc *sc, uint8_t *ctrl_data,
 
 	error = usbd_do_request(sc->sc_udev, NULL, &req, ctrl_data);
 	if (error) {
-		DPRINTFN(1, "could not GET ctrl: %s\n",
-		    usbd_errstr(error));
+		DPRINTFN(1, "could not %s ctrl: %s\n",
+		    type == UVIDEO_GET_IF ? "GET" : "SET", usbd_errstr(error));
 		return (USB_ERR_INVAL);
 	}
-
-	return (USB_ERR_NORMAL_COMPLETION);
-}
-
-static usb_error_t
-uvideo_vc_set_ctrl(struct uvideo_softc *sc, uint8_t *ctrl_data,
-    uint8_t request, uint8_t unitid, uint16_t ctrl_selector, uint16_t ctrl_len)
-{
-	struct usb_device_request req;
-	usb_error_t error;
-
-	req.bmRequestType = UVIDEO_SET_IF;
-	req.bRequest = request;
-	USETW(req.wValue, (ctrl_selector << 8));
-	USETW(req.wIndex, (unitid << 8));
-	USETW(req.wLength, ctrl_len);
-
-	error = usbd_do_request(sc->sc_udev, NULL, &req, ctrl_data);
-	if (error) {
-		DPRINTFN(1, "could not SET ctrl: %s\n",
-		    usbd_errstr(error));
-		return (USB_ERR_INVAL);
-	}
-
 	return (USB_ERR_NORMAL_COMPLETION);
 }
 
 static int
 uvideo_find_ctrl(struct uvideo_softc *sc, int id)
 {
-	int i, j, found;
 
-	if (sc->sc_desc_vc_pu_num == 0 && sc->sc_desc_vc_ct_num == 0) {
-		DPRINTFN(1, "no PU or CT descriptors found!\n");
-		return (EINVAL);
-	}
-
-	/* do we support this control? */
-	for (found = 0, i = 0; uvideo_ctrls[i].cid != 0; i++) {
-		if (id == uvideo_ctrls[i].cid) {
-			found = 1;
-			break;
-		}
-	}
-	if (found == 0) {
-		DPRINTFN(1, "control not supported by driver!\n");
-		return (EINVAL);
-	}
-
-	/*
-	 * PU and CT bmControls bits mean different controls, so only
-	 * look at the unit type the control belongs to.
-	 */
 	sc->sc_desc_vc_pu_cur = NULL;
 	sc->sc_desc_vc_ct_cur = NULL;
-	found = 0;
-	if (uvideo_ctrls[i].ctrl_unit == UVIDEO_CTRL_PU) {
-		for (j = 0; j < sc->sc_desc_vc_pu_num; j++) {
-			if (uvideo_has_ctrl(sc->sc_desc_vc_pu[j],
-				uvideo_ctrls[i].ctrl_bit) != 0) {
-				found = 1;
-				sc->sc_desc_vc_pu_cur = sc->sc_desc_vc_pu[j];
-				break;
+	for (int i = 0; uvideo_ctrls[i].cid != 0; i++) {
+		if (uvideo_ctrls[i].cid != id)
+			continue;
+		if (uvideo_ctrls[i].ctrl_unit == UVIDEO_CTRL_CT) {
+			for (int j = 0; j < sc->sc_desc_vc_ct_num; j++) {
+				if (uvideo_has_ct_ctrl(sc->sc_desc_vc_ct[j],
+				    uvideo_ctrls[i].ctrl_bit) != 0) {
+					sc->sc_desc_vc_ct_cur =
+					    sc->sc_desc_vc_ct[j];
+					return (i);
+				}
 			}
-		}
-	} else {
-		for (j = 0; j < sc->sc_desc_vc_ct_num; j++) {
-			if (uvideo_has_ct_ctrl(sc->sc_desc_vc_ct[j],
-			    uvideo_ctrls[i].ctrl_bit) != 0) {
-				found = 1;
-				sc->sc_desc_vc_ct_cur = sc->sc_desc_vc_ct[j];
-				break;
+		} else {
+			for (int j = 0; j < sc->sc_desc_vc_pu_num; j++) {
+				if (uvideo_has_ctrl(sc->sc_desc_vc_pu[j],
+				    uvideo_ctrls[i].ctrl_bit) != 0) {
+					sc->sc_desc_vc_pu_cur =
+					    sc->sc_desc_vc_pu[j];
+					return (i);
+				}
 			}
 		}
 	}
-
-	if (found == 0) {
-		DPRINTFN(1, "control not supported by device!\n");
-		return (EINVAL);
-	}
-
-	return (i);
+	return (-1);
 }
 
 static int
@@ -1462,17 +1363,11 @@ uvideo_vs_parse_desc_format(struct uvideo_softc *sc)
 			uvideo_vs_parse_desc_colorformat(sc, desc);
 			break;
 		case UDESCSUB_VS_FORMAT_MJPEG:
-			uvideo_vs_parse_desc_format_mjpeg(sc, desc);
-			break;
 		case UDESCSUB_VS_FORMAT_UNCOMPRESSED:
-			uvideo_vs_parse_desc_format_uncompressed(sc, desc);
-			break;
 		case UDESCSUB_VS_FORMAT_FRAME_BASED:
-			uvideo_vs_parse_desc_format_frame_based(sc, desc);
-			break;
 		case UDESCSUB_VS_FORMAT_H264:
 		case UDESCSUB_VS_FORMAT_H264_SIMULCAST:
-			uvideo_vs_parse_desc_format_h264(sc, desc);
+			uvideo_vs_parse_desc_format_one(sc, desc);
 			break;
 		}
 	}
@@ -1524,181 +1419,70 @@ uvideo_vs_parse_desc_colorformat(struct uvideo_softc *sc,
 }
 
 static void
-uvideo_vs_parse_desc_format_mjpeg(struct uvideo_softc *sc,
+uvideo_vs_parse_desc_format_one(struct uvideo_softc *sc,
     const struct usb_descriptor *desc)
 {
 	struct usb_video_format_desc *d;
+	struct uvideo_format_group *g;
+	const char *kind;
+	uint32_t pixfmt = 0;
+	uint8_t dfidx;
 
 	d = __DECONST(struct usb_video_format_desc *, desc);
+	switch (d->bDescriptorSubtype) {
+	case UDESCSUB_VS_FORMAT_MJPEG:
+		kind = "MJPEG";
+		dfidx = d->u.mjpeg.bDefaultFrameIndex;
+		pixfmt = V4L2_PIX_FMT_MJPEG;
+		break;
+	case UDESCSUB_VS_FORMAT_H264:
+	case UDESCSUB_VS_FORMAT_H264_SIMULCAST:
+		kind = "H264";
+		dfidx = d->u.h264.bDefaultFrameIndex;
+		pixfmt = V4L2_PIX_FMT_H264;
+		break;
+	case UDESCSUB_VS_FORMAT_FRAME_BASED:
+		kind = "frame-based";
+		dfidx = d->u.fb.bDefaultFrameIndex;
+		break;
+	default:
+		kind = "UNCOMPRESSED";
+		dfidx = d->u.uc.bDefaultFrameIndex;
+		break;
+	}
 
 	if (d->bNumFrameDescriptors == 0) {
 		device_printf(sc->sc_dev,
-		    "no MJPEG frame descriptors available!\n");
+		    "no %s frame descriptors available!\n", kind);
 		return;
 	}
-
 	if (sc->sc_fmtgrp_idx >= UVIDEO_MAX_FORMAT) {
 		device_printf(sc->sc_dev,
 		    "too many format descriptors found!\n");
 		return;
 	}
 
-	sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format = d;
-	if (d->u.mjpeg.bDefaultFrameIndex > d->bNumFrameDescriptors ||
-	    d->u.mjpeg.bDefaultFrameIndex < 1)
-		sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format_dfidx = 1;
-	else
-		sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format_dfidx =
-		    d->u.mjpeg.bDefaultFrameIndex;
+	g = &sc->sc_fmtgrp[sc->sc_fmtgrp_idx];
+	g->format = d;
+	g->format_dfidx = (dfidx < 1 || dfidx > d->bNumFrameDescriptors) ?
+	    1 : dfidx;
+	if (pixfmt == 0) {
+		u_int j;
 
-	sc->sc_fmtgrp[sc->sc_fmtgrp_idx].pixelformat = V4L2_PIX_FMT_MJPEG;
-
-	if (sc->sc_fmtgrp_cur == NULL)
-		sc->sc_fmtgrp_cur = &sc->sc_fmtgrp[sc->sc_fmtgrp_idx];
-
-	sc->sc_fmtgrp_idx++;
-	sc->sc_fmtgrp_num++;
-}
-
-static void
-uvideo_vs_parse_desc_format_h264(struct uvideo_softc *sc,
-    const struct usb_descriptor *desc)
-{
-	struct usb_video_format_desc *d;
-
-	d = __DECONST(struct usb_video_format_desc *, desc);
-
-	if (d->bNumFrameDescriptors == 0) {
-		device_printf(sc->sc_dev,
-		    "no H264 frame descriptors available!\n");
-		return;
-	}
-
-	if (sc->sc_fmtgrp_idx >= UVIDEO_MAX_FORMAT) {
-		device_printf(sc->sc_dev,
-		    "too many format descriptors found!\n");
-		return;
-	}
-
-	sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format = d;
-	if (d->u.h264.bDefaultFrameIndex > d->bNumFrameDescriptors ||
-	    d->u.h264.bDefaultFrameIndex < 1)
-		sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format_dfidx = 1;
-	else
-		sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format_dfidx =
-		    d->u.h264.bDefaultFrameIndex;
-
-	sc->sc_fmtgrp[sc->sc_fmtgrp_idx].pixelformat = V4L2_PIX_FMT_H264;
-
-	if (sc->sc_fmtgrp_cur == NULL)
-		sc->sc_fmtgrp_cur = &sc->sc_fmtgrp[sc->sc_fmtgrp_idx];
-
-	sc->sc_fmtgrp_idx++;
-	sc->sc_fmtgrp_num++;
-}
-
-static void
-uvideo_vs_parse_desc_format_frame_based(struct uvideo_softc *sc,
-    const struct usb_descriptor *desc)
-{
-	struct usb_video_format_desc *d;
-	int i, j, nent;
-
-	d = __DECONST(struct usb_video_format_desc *, desc);
-
-	if (d->bNumFrameDescriptors == 0) {
-		device_printf(sc->sc_dev,
-		    "no frame-based frame descriptors available!\n");
-		return;
-	}
-
-	if (sc->sc_fmtgrp_idx >= UVIDEO_MAX_FORMAT) {
-		device_printf(sc->sc_dev,
-		    "too many format descriptors found!\n");
-		return;
-	}
-
-	sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format = d;
-	if (d->u.fb.bDefaultFrameIndex > d->bNumFrameDescriptors ||
-	    d->u.fb.bDefaultFrameIndex < 1)
-		sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format_dfidx = 1;
-	else
-		sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format_dfidx =
-		    d->u.fb.bDefaultFrameIndex;
-
-	i = sc->sc_fmtgrp_idx;
-
-	/* Map GUID to pixel format */
-	nent = nitems(uvideo_map_fmts);
-	for (j = 0; j < nent; j++) {
-		if (!memcmp(sc->sc_fmtgrp[i].format->u.uc.guidFormat,
-		    uvideo_map_fmts[j].guidFormat, 16)) {
-			sc->sc_fmtgrp[i].pixelformat =
-			    uvideo_map_fmts[j].pixelformat;
-			break;
+		for (j = 0; j < nitems(uvideo_map_fmts); j++) {
+			if (memcmp(d->u.uc.guidFormat,
+			    uvideo_map_fmts[j].guidFormat, 16) == 0) {
+				pixfmt = uvideo_map_fmts[j].pixelformat;
+				break;
+			}
 		}
+		if (j == nitems(uvideo_map_fmts))
+			memcpy(&pixfmt, d->u.uc.guidFormat, sizeof(pixfmt));
 	}
-	if (j == nent)
-		memcpy(&sc->sc_fmtgrp[i].pixelformat,
-		    sc->sc_fmtgrp[i].format->u.uc.guidFormat,
-		    sizeof(uint32_t));
+	g->pixelformat = pixfmt;
 
 	if (sc->sc_fmtgrp_cur == NULL)
-		sc->sc_fmtgrp_cur = &sc->sc_fmtgrp[sc->sc_fmtgrp_idx];
-
-	sc->sc_fmtgrp_idx++;
-	sc->sc_fmtgrp_num++;
-}
-
-static void
-uvideo_vs_parse_desc_format_uncompressed(struct uvideo_softc *sc,
-    const struct usb_descriptor *desc)
-{
-	struct usb_video_format_desc *d;
-	int i, j, nent;
-
-	d = __DECONST(struct usb_video_format_desc *, desc);
-
-	if (d->bNumFrameDescriptors == 0) {
-		device_printf(sc->sc_dev,
-		    "no UNCOMPRESSED frame descriptors available!\n");
-		return;
-	}
-
-	if (sc->sc_fmtgrp_idx >= UVIDEO_MAX_FORMAT) {
-		device_printf(sc->sc_dev,
-		    "too many format descriptors found!\n");
-		return;
-	}
-
-	sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format = d;
-	if (d->u.uc.bDefaultFrameIndex > d->bNumFrameDescriptors ||
-	    d->u.uc.bDefaultFrameIndex < 1)
-		sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format_dfidx = 1;
-	else
-		sc->sc_fmtgrp[sc->sc_fmtgrp_idx].format_dfidx =
-		    d->u.uc.bDefaultFrameIndex;
-
-	i = sc->sc_fmtgrp_idx;
-
-	/* Map GUID to pixel format */
-	nent = nitems(uvideo_map_fmts);
-	for (j = 0; j < nent; j++) {
-		if (!memcmp(sc->sc_fmtgrp[i].format->u.uc.guidFormat,
-		    uvideo_map_fmts[j].guidFormat, 16)) {
-			sc->sc_fmtgrp[i].pixelformat =
-			    uvideo_map_fmts[j].pixelformat;
-			break;
-		}
-	}
-	if (j == nent)
-		memcpy(&sc->sc_fmtgrp[i].pixelformat,
-		    sc->sc_fmtgrp[i].format->u.uc.guidFormat,
-		    sizeof(uint32_t));
-
-	if (sc->sc_fmtgrp_cur == NULL)
-		sc->sc_fmtgrp_cur = &sc->sc_fmtgrp[sc->sc_fmtgrp_idx];
-
+		sc->sc_fmtgrp_cur = g;
 	sc->sc_fmtgrp_idx++;
 	sc->sc_fmtgrp_num++;
 }
@@ -1809,16 +1593,38 @@ uvideo_vs_parse_desc_frame_buffer_size(struct uvideo_softc *sc,
 	return (USB_ERR_NORMAL_COMPLETION);
 }
 
+static uint64_t
+uvideo_frame_max_bytes(struct usb_video_frame_desc *fd)
+{
+	const uint8_t *p;
+	uint32_t ival, maxival;
+	int length, n;
+
+	maxival = UGETDW(UVIDEO_FRAME_FIELD(fd, dwDefaultFrameInterval));
+	p = (const uint8_t *)fd + UVIDEO_FRAME_MIN_LEN(fd);
+	length = fd->bLength - UVIDEO_FRAME_MIN_LEN(fd);
+	n = UVIDEO_FRAME_NUM_INTERVALS(fd);
+	if (n == 0)
+		n = 3;
+	for (; n > 0 && length >= (int)sizeof(uDWord); n--) {
+		ival = UGETDW(p);
+		if (ival > maxival)
+			maxival = ival;
+		p += sizeof(uDWord);
+		length -= sizeof(uDWord);
+	}
+	return ((uint64_t)UGETDW(UVIDEO_FRAME_FIELD(fd, dwMaxBitRate)) *
+	    maxival / (8 * 10000000));
+}
+
 static usb_error_t
 uvideo_vs_parse_desc_frame_max_rate(struct uvideo_softc *sc,
     const struct usb_descriptor *desc)
 {
 	struct usb_video_frame_desc *fd =
 	    __DECONST(struct usb_video_frame_desc *, desc);
-	uint8_t *p;
-	int i, fmtidx, frame_num, length, nivals;
+	int fmtidx, frame_num;
 	uint64_t fbuf_size;
-	uint32_t frame_ival, next_frame_ival;
 
 	fmtidx = sc->sc_fmtgrp_idx;
 	if (fmtidx >= UVIDEO_MAX_FORMAT ||
@@ -1841,30 +1647,7 @@ uvideo_vs_parse_desc_frame_max_rate(struct uvideo_softc *sc,
 	    sc->sc_fmtgrp[fmtidx].format_dfidx == fd->bFrameIndex)
 		sc->sc_fmtgrp[fmtidx].frame_cur = fd;
 
-	/*
-	 * Frame Based and H264 frames don't have dwMaxVideoFrameBufferSize;
-	 * compute required buffer from dwMaxBitRate and dwFrameInterval.
-	 */
-	frame_ival = UGETDW(fd->u.h264.dwDefaultFrameInterval);
-
-	p = __DECONST(uint8_t *, desc) + UVIDEO_FRAME_MIN_LEN(fd);
-	length = fd->bLength - UVIDEO_FRAME_MIN_LEN(fd);
-
-	nivals = UVIDEO_FRAME_NUM_INTERVALS(fd);
-
-	for (i = 0; i < nivals; i++) {
-		if (length < (int)sizeof(uDWord))
-			break;
-		next_frame_ival = UGETDW(p);
-		if (next_frame_ival > frame_ival)
-			frame_ival = next_frame_ival;
-		p += sizeof(uDWord);
-		length -= sizeof(uDWord);
-	}
-
-	fbuf_size = (uint64_t)UGETDW(UVIDEO_FRAME_FIELD(fd, dwMaxBitRate)) *
-	    frame_ival;
-	fbuf_size /= 8 * 10000000;
+	fbuf_size = uvideo_frame_max_bytes(fd);
 
 	if (fbuf_size > sc->sc_max_fbuf_size)
 		sc->sc_max_fbuf_size = (uint32_t)fbuf_size;
@@ -2180,7 +1963,7 @@ uvideo_vs_negotiation(struct uvideo_softc *sc, int commit)
 		}
 	}
 	USETDW(pc->dwFrameInterval, frame_ival);
-	error = uvideo_vs_set_probe(sc, probe_data);
+	error = uvideo_vs_set(sc, VS_PROBE_CONTROL, probe_data);
 	if (error != USB_ERR_NORMAL_COMPLETION)
 		return (error);
 
@@ -2246,7 +2029,7 @@ uvideo_vs_negotiation(struct uvideo_softc *sc, int commit)
 	if (commit) {
 		if (changed > 0)
 			return (USB_ERR_INVAL);
-		error = uvideo_vs_set_commit(sc, probe_data);
+		error = uvideo_vs_set(sc, VS_COMMIT_CONTROL, probe_data);
 		if (error != USB_ERR_NORMAL_COMPLETION)
 			return (error);
 	}
@@ -2258,28 +2041,25 @@ uvideo_vs_negotiation(struct uvideo_softc *sc, int commit)
 }
 
 static usb_error_t
-uvideo_vs_set_probe(struct uvideo_softc *sc, uint8_t *probe_data)
+uvideo_vs_set(struct uvideo_softc *sc, uint16_t selector, uint8_t *probe_data)
 {
 	struct usb_device_request req;
 	usb_error_t error;
-	uint16_t tmp;
+	const char *what = selector == VS_COMMIT_CONTROL ? "commit" : "probe";
 
 	req.bmRequestType = UVIDEO_SET_IF;
 	req.bRequest = SET_CUR;
-	tmp = VS_PROBE_CONTROL;
-	tmp = tmp << 8;
-	USETW(req.wValue, tmp);
+	USETW(req.wValue, selector << 8);
 	USETW(req.wIndex, sc->sc_vs_cur->iface_index);
 	USETW(req.wLength, sc->sc_max_ctrl_size);
 
 	error = usbd_do_request(sc->sc_udev, NULL, &req, probe_data);
 	if (error) {
-		device_printf(sc->sc_dev, "could not SET probe: %s\n",
+		device_printf(sc->sc_dev, "could not SET %s: %s\n", what,
 		    usbd_errstr(error));
 		return (USB_ERR_INVAL);
 	}
-
-	DPRINTFN(1, "SET probe OK\n");
+	DPRINTFN(1, "SET %s OK\n", what);
 	return (USB_ERR_NORMAL_COMPLETION);
 }
 
@@ -2331,32 +2111,6 @@ uvideo_vs_get_probe(struct uvideo_softc *sc, uint8_t *probe_data,
 	return (USB_ERR_NORMAL_COMPLETION);
 }
 
-static usb_error_t
-uvideo_vs_set_commit(struct uvideo_softc *sc, uint8_t *probe_data)
-{
-	struct usb_device_request req;
-	usb_error_t error;
-	uint16_t tmp;
-
-	req.bmRequestType = UVIDEO_SET_IF;
-	req.bRequest = SET_CUR;
-	tmp = VS_COMMIT_CONTROL;
-	tmp = tmp << 8;
-	USETW(req.wValue, tmp);
-	USETW(req.wIndex, sc->sc_vs_cur->iface_index);
-	USETW(req.wLength, sc->sc_max_ctrl_size);
-
-	error = usbd_do_request(sc->sc_udev, NULL, &req, probe_data);
-	if (error) {
-		device_printf(sc->sc_dev, "could not SET commit: %s\n",
-		    usbd_errstr(error));
-		return (USB_ERR_INVAL);
-	}
-
-	DPRINTFN(1, "SET commit OK\n");
-	return (USB_ERR_NORMAL_COMPLETION);
-}
-
 /* ---------------------------------------------------------------- */
 /*  Stream Management                                               */
 /* ---------------------------------------------------------------- */
@@ -2374,13 +2128,7 @@ uvideo_vs_alloc_frame(struct uvideo_softc *sc)
 		return (USB_ERR_NOMEM);
 	}
 
-
 	fb->buf = malloc(fb->buf_size, M_USBDEV, M_WAITOK | M_ZERO);
-	if (fb->buf == NULL) {
-		device_printf(sc->sc_dev,
-		    "can't allocate frame buffer!\n");
-		return (USB_ERR_NOMEM);
-	}
 
 	DPRINTFN(1, "allocated %d bytes frame buffer\n", fb->buf_size);
 
@@ -2517,82 +2265,83 @@ uvideo_vs_close(struct uvideo_softc *sc)
  * destination frame buffer, skipping the intermediate staging buffer.
  */
 static void
+uvideo_frame_hdr(struct uvideo_softc *sc, uint8_t flags)
+{
+	struct uvideo_frame_buffer *fb = &sc->sc_frame_buffer;
+
+	if (fb->sample == 0 || fb->fid != (flags & UVIDEO_SH_FLAG_FID)) {
+		if (fb->sample != 0)
+			DPRINTFN(1, "wrong FID, ignoring last frame\n");
+		fb->sample = 1;
+		fb->fid = flags & UVIDEO_SH_FLAG_FID;
+		fb->offset = 0;
+		fb->error = 0;
+		fb->mmap_q_full = 0;
+	}
+	if (flags & UVIDEO_SH_FLAG_ERR) {
+		DPRINTFN(1, "stream error!\n");
+		fb->error = 1;
+	}
+}
+
+static int
+uvideo_frame_room(struct uvideo_frame_buffer *fb, int len)
+{
+
+	if (len > fb->buf_size - fb->offset) {
+		DPRINTFN(1, "frame too large, marked as error\n");
+		len = fb->buf_size - fb->offset;
+		fb->error = 1;
+	}
+	return (len);
+}
+
+static void
+uvideo_frame_eof(struct uvideo_softc *sc)
+{
+	struct uvideo_frame_buffer *fb = &sc->sc_frame_buffer;
+
+	DPRINTFN(2, "EOF (frame size=%d bytes)\n", fb->offset);
+	if (fb->offset < fb->buf_size &&
+	    !(fb->fmt_flags & V4L2_FMT_FLAG_COMPRESSED)) {
+		DPRINTFN(1, "frame too small, marked as error\n");
+		fb->error = 1;
+	}
+	if (!fb->error)
+		uvideo_frame_done(sc);
+	else
+		video_frame_drop(sc->sc_vd);
+	fb->sample = 0;
+	fb->fid = 0;
+	fb->error = 0;
+	fb->mmap_q_full = 0;
+}
+
+static void
 uvideo_isoc_decode(struct uvideo_softc *sc, struct usb_page_cache *pc,
     int offset, int len)
 {
 	struct uvideo_frame_buffer *fb = &sc->sc_frame_buffer;
 	uint8_t shdr[2];
-	uint8_t flags;
 	int hdrlen, payload_len;
 
 	if (len < UVIDEO_SH_MIN_LEN)
 		return;
 
-	/* Read only bLength and bFlags (2 bytes) */
 	usbd_copy_out(pc, offset, shdr, sizeof(shdr));
-
 	hdrlen = shdr[0];
-	flags = shdr[1];
 	if (hdrlen > len || hdrlen < UVIDEO_SH_MIN_LEN)
 		return;
 
-	if (fb->sample == 0) {
-		fb->sample = 1;
-		fb->fid = flags & UVIDEO_SH_FLAG_FID;
-		fb->offset = 0;
-		fb->error = 0;
-		fb->mmap_q_full = 0;
-	} else if (fb->fid != (flags & UVIDEO_SH_FLAG_FID)) {
-		DPRINTFN(1, "wrong FID, ignoring last frame\n");
-		fb->sample = 1;
-		fb->fid = flags & UVIDEO_SH_FLAG_FID;
-		fb->offset = 0;
-		fb->error = 0;
-		fb->mmap_q_full = 0;
-	}
-
-	if (flags & UVIDEO_SH_FLAG_ERR) {
-		DPRINTFN(1, "stream error!\n");
-		fb->error = 1;
-	}
-
-	/* Copy payload directly from USB DMA into frame buffer */
-	payload_len = len - hdrlen;
-	if (payload_len > fb->buf_size - fb->offset) {
-		DPRINTFN(1, "frame too large, marked as error\n");
-		payload_len = fb->buf_size - fb->offset;
-		fb->error = 1;
-	}
+	uvideo_frame_hdr(sc, shdr[1]);
+	payload_len = uvideo_frame_room(fb, len - hdrlen);
 	if (payload_len > 0) {
 		usbd_copy_out(pc, offset + hdrlen,
 		    fb->buf + fb->offset, payload_len);
 		fb->offset += payload_len;
 	}
-
-	if (flags & UVIDEO_SH_FLAG_EOF) {
-		DPRINTFN(2, "EOF (frame size=%d bytes)\n", fb->offset);
-
-		if (fb->offset < fb->buf_size &&
-		    !(fb->fmt_flags & V4L2_FMT_FLAG_COMPRESSED)) {
-			DPRINTFN(1, "frame too small, marked as error\n");
-			fb->error = 1;
-		}
-
-		if (!fb->error) {
-			uvideo_frame_done(sc);
-		} else {
-			struct video_buf *vb;
-
-			vb = video_buf_acquire(sc->sc_vd);
-			if (vb != NULL)
-				video_buf_error(vb);
-		}
-
-		fb->sample = 0;
-		fb->fid = 0;
-		fb->error = 0;
-		fb->mmap_q_full = 0;
-	}
+	if (shdr[1] & UVIDEO_SH_FLAG_EOF)
+		uvideo_frame_eof(sc);
 }
 
 static void
@@ -2688,71 +2437,17 @@ uvideo_vs_decode_stream_header(struct uvideo_softc *sc, uint8_t *frame,
 		return;
 
 	sh = (struct usb_video_stream_header *)frame;
-
 	if (sh->bLength > frame_size || sh->bLength < UVIDEO_SH_MIN_LEN)
 		return;
 
-	if (fb->sample == 0) {
-		/* First sample for a frame */
-		fb->sample = 1;
-		fb->fid = sh->bFlags & UVIDEO_SH_FLAG_FID;
-		fb->offset = 0;
-		fb->error = 0;
-		fb->mmap_q_full = 0;
-	} else {
-		/* Continuation sample; check FID consistency */
-		if (fb->fid != (sh->bFlags & UVIDEO_SH_FLAG_FID)) {
-			DPRINTFN(1, "wrong FID, ignoring last frame\n");
-			fb->sample = 1;
-			fb->fid = sh->bFlags & UVIDEO_SH_FLAG_FID;
-			fb->offset = 0;
-			fb->error = 0;
-			fb->mmap_q_full = 0;
-		}
-	}
-
-	if (sh->bFlags & UVIDEO_SH_FLAG_ERR) {
-		DPRINTFN(1, "stream error!\n");
-		fb->error = 1;
-	}
-
-	/* Save sample data */
-	sample_len = frame_size - sh->bLength;
-	if (sample_len > fb->buf_size - fb->offset) {
-		DPRINTFN(1, "frame too large, marked as error\n");
-		sample_len = fb->buf_size - fb->offset;
-		fb->error = 1;
-	}
+	uvideo_frame_hdr(sc, sh->bFlags);
+	sample_len = uvideo_frame_room(fb, frame_size - sh->bLength);
 	if (sample_len > 0) {
 		bcopy(frame + sh->bLength, fb->buf + fb->offset, sample_len);
 		fb->offset += sample_len;
 	}
-
-	if (sh->bFlags & UVIDEO_SH_FLAG_EOF) {
-		/* Got a full frame */
-		DPRINTFN(2, "EOF (frame size=%d bytes)\n", fb->offset);
-
-		if (fb->offset < fb->buf_size &&
-		    !(fb->fmt_flags & V4L2_FMT_FLAG_COMPRESSED)) {
-			DPRINTFN(1, "frame too small, marked as error\n");
-			fb->error = 1;
-		}
-
-		if (!fb->error) {
-			uvideo_frame_done(sc);
-		} else {
-			struct video_buf *vb;
-
-			vb = video_buf_acquire(sc->sc_vd);
-			if (vb != NULL)
-				video_buf_error(vb);
-		}
-
-		fb->sample = 0;
-		fb->fid = 0;
-		fb->error = 0;
-		fb->mmap_q_full = 0;
-	}
+	if (sh->bFlags & UVIDEO_SH_FLAG_EOF)
+		uvideo_frame_eof(sc);
 }
 
 static void
@@ -2790,18 +2485,10 @@ uvideo_vs_decode_stream_header_isight(struct uvideo_softc *sc,
 static void
 uvideo_frame_done(struct uvideo_softc *sc)
 {
-	struct video_buf *vb;
 
-	vb = video_buf_acquire(sc->sc_vd);
-	if (vb == NULL)
-		return;
-
-	if (video_buf_write(vb, 0, sc->sc_frame_buffer.buf,
-	    sc->sc_frame_buffer.offset) != 0) {
-		video_buf_error(vb);
-		return;
-	}
-	video_buf_done(vb, sc->sc_frame_buffer.offset, sc->sc_sequence++);
+	if (video_frame_put(sc->sc_vd, sc->sc_frame_buffer.buf,
+	    sc->sc_frame_buffer.offset, sc->sc_sequence) == 0)
+		sc->sc_sequence++;
 }
 
 static int
@@ -2853,22 +2540,14 @@ uvideo_hw_enum_format(device_t dev, uint32_t index, struct video_format *fmt)
 	switch (fmtgrp->format->bDescriptorSubtype) {
 	case UDESCSUB_VS_FORMAT_MJPEG:
 		fmt->flags = V4L2_FMT_FLAG_COMPRESSED;
-		strlcpy(fmt->description, "Motion-JPEG",
-		    sizeof(fmt->description));
 		break;
 	case UDESCSUB_VS_FORMAT_H264:
 	case UDESCSUB_VS_FORMAT_H264_SIMULCAST:
 		fmt->flags = V4L2_FMT_FLAG_COMPRESSED;
-		strlcpy(fmt->description, "H.264",
-		    sizeof(fmt->description));
 		break;
 	case UDESCSUB_VS_FORMAT_FRAME_BASED:
 		if (fmtgrp->format->u.fb.bVariableSize)
 			fmt->flags = V4L2_FMT_FLAG_COMPRESSED;
-		break;
-	default:
-		strlcpy(fmt->description, "YUV",
-		    sizeof(fmt->description));
 		break;
 	}
 
@@ -2950,6 +2629,10 @@ uvideo_frame_sizeimage(struct usb_video_frame_desc *frame)
 	case UDESCSUB_VS_FRAME_UNCOMPRESSED:
 	case UDESCSUB_VS_FRAME_MJPEG:
 		return (UGETDW(frame->u.uc.dwMaxVideoFrameBufferSize));
+	case UDESCSUB_VS_FRAME_FRAME_BASED:
+	case UDESCSUB_VS_FRAME_H264:
+		return ((uint32_t)MIN(uvideo_frame_max_bytes(frame),
+		    UINT32_MAX));
 	default:
 		return (0);
 	}
@@ -3147,34 +2830,65 @@ uvideo_hw_set_parm(device_t dev, struct video_fract *fract)
 }
 
 static int
-uvideo_hw_enum_input(device_t dev, uint32_t index, struct video_input *inp)
+uvideo_ctrl_lookup(struct uvideo_softc *sc, uint32_t id, uint8_t *unit_id)
+{
+	int i;
+
+	i = uvideo_find_ctrl(sc, id);
+	if (i < 0 || uvideo_ctrls[i].ctrl_len < 1 ||
+	    uvideo_ctrls[i].ctrl_len > 4)
+		return (-1);
+	if (sc->sc_desc_vc_ct_cur != NULL)
+		*unit_id = sc->sc_desc_vc_ct_cur->bTerminalID;
+	else
+		*unit_id = sc->sc_desc_vc_pu_cur->bUnitID;
+	return (i);
+}
+
+static uint16_t
+uvideo_ctrl_wlen(const struct uvideo_controls *c)
 {
 
-	if (index != 0)
-		return (EINVAL);
+	return (c->ctrl_wlen != 0 ? c->ctrl_wlen : c->ctrl_len);
+}
 
-	bzero(inp, sizeof(*inp));
-	inp->index = 0;
-	strlcpy(inp->name, "Camera Terminal", sizeof(inp->name));
-	inp->type = VIDEO_INPUT_TYPE_CAMERA;
+static const uint8_t uvideo_ae_modes[] = { 0x02, 0x01, 0x04, 0x08 };
 
-	return (0);
+static int32_t
+uvideo_ctrl_from_uvc(const struct uvideo_controls *c, int32_t v)
+{
+
+	if (c->cid != V4L2_CID_EXPOSURE_AUTO)
+		return (v);
+	for (u_int m = 0; m < nitems(uvideo_ae_modes); m++)
+		if (uvideo_ae_modes[m] == v)
+			return (m);
+	return (V4L2_EXPOSURE_MANUAL);
 }
 
 static int
-uvideo_hw_get_input(device_t dev, uint32_t *index)
+uvideo_ctrl_read(struct uvideo_softc *sc, int i, uint8_t unit_id,
+    uint8_t request, int32_t *value)
 {
+	const struct uvideo_controls *c = &uvideo_ctrls[i];
+	uint8_t data[8] = { 0 };
+	const uint8_t *v = data + c->ctrl_off;
 
-	*index = 0;
-	return (0);
-}
-
-static int
-uvideo_hw_set_input(device_t dev, uint32_t index)
-{
-
-	if (index != 0)
+	if (uvideo_vc_ctrl(sc, UVIDEO_GET_IF, request, unit_id,
+	    c->ctrl_selector, uvideo_ctrl_wlen(c), data) !=
+	    USB_ERR_NORMAL_COMPLETION)
 		return (EINVAL);
+	switch (c->ctrl_len) {
+	case 1:
+		*value = c->sig ? (int8_t)v[0] : v[0];
+		break;
+	case 2:
+		*value = c->sig ? (int16_t)UGETW(v) : UGETW(v);
+		break;
+	default:
+		*value = (int32_t)UGETDW(v);
+		break;
+	}
 	return (0);
 }
 
@@ -3182,235 +2896,99 @@ static int
 uvideo_hw_query_control(device_t dev, struct video_control_desc *qc)
 {
 	struct uvideo_softc *sc = device_get_softc(dev);
-	int i, ret = 0;
-	usb_error_t error;
-	uint8_t *ctrl_data;
-	uint16_t ctrl_len;
+	const struct uvideo_controls *c;
 	uint8_t unit_id;
+	int32_t cur;
+	int i;
 
-	i = uvideo_find_ctrl(sc, qc->id);
-	if (i == EINVAL)
-		return (i);
-
-	if (sc->sc_desc_vc_ct_cur != NULL)
-		unit_id = sc->sc_desc_vc_ct_cur->bTerminalID;
-	else
-		unit_id = sc->sc_desc_vc_pu_cur->bUnitID;
-
-	ctrl_len = uvideo_ctrls[i].ctrl_len;
-	if (ctrl_len < 1 || ctrl_len > 4)
+	if ((i = uvideo_ctrl_lookup(sc, qc->id, &unit_id)) < 0)
 		return (EINVAL);
-
-	ctrl_data = malloc(ctrl_len, M_USBDEV, M_WAITOK | M_ZERO);
-	if (ctrl_data == NULL)
-		return (ENOMEM);
-
-	qc->type = uvideo_ctrls[i].type;
-	strlcpy(qc->name, uvideo_ctrls[i].name, sizeof(qc->name));
-
-	/* get minimum */
-	error = uvideo_vc_get_ctrl(sc, ctrl_data, GET_MIN,
-	    unit_id,
-	    uvideo_ctrls[i].ctrl_selector, uvideo_ctrls[i].ctrl_len);
-	if (error != USB_ERR_NORMAL_COMPLETION) {
-		ret = EINVAL;
-		goto out;
-	}
-	switch (ctrl_len) {
-	case 1:
-		qc->minimum = uvideo_ctrls[i].sig ?
-		    *(int8_t *)ctrl_data : *ctrl_data;
-		break;
-	case 2:
-		qc->minimum = uvideo_ctrls[i].sig ?
-		    (int16_t)UGETW(ctrl_data) : UGETW(ctrl_data);
-		break;
-	case 4:
-		qc->minimum = uvideo_ctrls[i].sig ?
-		    (int32_t)UGETDW(ctrl_data) : UGETDW(ctrl_data);
-		break;
-	}
-
-	/* get maximum */
-	error = uvideo_vc_get_ctrl(sc, ctrl_data, GET_MAX,
-	    unit_id,
-	    uvideo_ctrls[i].ctrl_selector, uvideo_ctrls[i].ctrl_len);
-	if (error != USB_ERR_NORMAL_COMPLETION) {
-		ret = EINVAL;
-		goto out;
-	}
-	switch (ctrl_len) {
-	case 1:
-		qc->maximum = uvideo_ctrls[i].sig ?
-		    *(int8_t *)ctrl_data : *ctrl_data;
-		break;
-	case 2:
-		qc->maximum = uvideo_ctrls[i].sig ?
-		    (int16_t)UGETW(ctrl_data) : UGETW(ctrl_data);
-		break;
-	case 4:
-		qc->maximum = uvideo_ctrls[i].sig ?
-		    (int32_t)UGETDW(ctrl_data) : UGETDW(ctrl_data);
-		break;
-	}
-
-	/* get resolution/step */
-	error = uvideo_vc_get_ctrl(sc, ctrl_data, GET_RES,
-	    unit_id,
-	    uvideo_ctrls[i].ctrl_selector, uvideo_ctrls[i].ctrl_len);
-	if (error != USB_ERR_NORMAL_COMPLETION) {
-		ret = EINVAL;
-		goto out;
-	}
-	switch (ctrl_len) {
-	case 1:
-		qc->step = uvideo_ctrls[i].sig ?
-		    *(int8_t *)ctrl_data : *ctrl_data;
-		break;
-	case 2:
-		qc->step = uvideo_ctrls[i].sig ?
-		    (int16_t)UGETW(ctrl_data) : UGETW(ctrl_data);
-		break;
-	case 4:
-		qc->step = uvideo_ctrls[i].sig ?
-		    (int32_t)UGETDW(ctrl_data) : UGETDW(ctrl_data);
-		break;
-	}
-
-	/* get default */
-	error = uvideo_vc_get_ctrl(sc, ctrl_data, GET_DEF,
-	    unit_id,
-	    uvideo_ctrls[i].ctrl_selector, uvideo_ctrls[i].ctrl_len);
-	if (error != USB_ERR_NORMAL_COMPLETION) {
-		ret = EINVAL;
-		goto out;
-	}
-	switch (ctrl_len) {
-	case 1:
-		qc->default_value = uvideo_ctrls[i].sig ?
-		    *(int8_t *)ctrl_data : *ctrl_data;
-		break;
-	case 2:
-		qc->default_value = uvideo_ctrls[i].sig ?
-		    (int16_t)UGETW(ctrl_data) : UGETW(ctrl_data);
-		break;
-	case 4:
-		qc->default_value = uvideo_ctrls[i].sig ?
-		    (int32_t)UGETDW(ctrl_data) : UGETDW(ctrl_data);
-		break;
-	}
-
+	c = &uvideo_ctrls[i];
+	if (uvideo_ctrl_read(sc, i, unit_id, GET_CUR, &cur) != 0)
+		return (EINVAL);
+	qc->type = c->type;
+	strlcpy(qc->name, c->name, sizeof(qc->name));
 	qc->flags = 0;
+	if (uvideo_ctrl_read(sc, i, unit_id, GET_DEF,
+	    &qc->default_value) != 0)
+		qc->default_value = cur;
 
-out:
-	free(ctrl_data, M_USBDEV);
-	return (ret);
+	if (c->cid == V4L2_CID_EXPOSURE_AUTO) {
+		qc->minimum = V4L2_EXPOSURE_AUTO;
+		qc->maximum = V4L2_EXPOSURE_APERTURE_PRIORITY;
+		qc->step = 1;
+		qc->default_value = uvideo_ctrl_from_uvc(c,
+		    qc->default_value);
+		return (0);
+	}
+	if (uvideo_ctrl_read(sc, i, unit_id, GET_MIN, &qc->minimum) != 0 ||
+	    uvideo_ctrl_read(sc, i, unit_id, GET_MAX, &qc->maximum) != 0) {
+		if (c->type != V4L2_CTRL_TYPE_BOOLEAN)
+			return (EINVAL);
+		qc->minimum = 0;
+		qc->maximum = 1;
+	}
+	if (uvideo_ctrl_read(sc, i, unit_id, GET_RES, &qc->step) != 0 ||
+	    qc->step == 0)
+		qc->step = 1;
+	return (0);
 }
 
 static int
 uvideo_hw_get_control(device_t dev, struct video_control *ctrl)
 {
 	struct uvideo_softc *sc = device_get_softc(dev);
-	int i, ret = 0;
-	usb_error_t error;
-	uint8_t *ctrl_data;
-	uint16_t ctrl_len;
 	uint8_t unit_id;
+	int i, error;
 
-	i = uvideo_find_ctrl(sc, ctrl->id);
-	if (i == EINVAL)
-		return (i);
-
-	if (sc->sc_desc_vc_ct_cur != NULL)
-		unit_id = sc->sc_desc_vc_ct_cur->bTerminalID;
-	else
-		unit_id = sc->sc_desc_vc_pu_cur->bUnitID;
-
-	ctrl_len = uvideo_ctrls[i].ctrl_len;
-	if (ctrl_len < 1 || ctrl_len > 4)
+	if ((i = uvideo_ctrl_lookup(sc, ctrl->id, &unit_id)) < 0)
 		return (EINVAL);
-
-	ctrl_data = malloc(ctrl_len, M_USBDEV, M_WAITOK | M_ZERO);
-	if (ctrl_data == NULL)
-		return (ENOMEM);
-
-	error = uvideo_vc_get_ctrl(sc, ctrl_data, GET_CUR,
-	    unit_id,
-	    uvideo_ctrls[i].ctrl_selector, uvideo_ctrls[i].ctrl_len);
-	if (error != USB_ERR_NORMAL_COMPLETION) {
-		ret = EINVAL;
-		goto out;
-	}
-	switch (ctrl_len) {
-	case 1:
-		ctrl->value = uvideo_ctrls[i].sig ?
-		    *(int8_t *)ctrl_data : *ctrl_data;
-		break;
-	case 2:
-		ctrl->value = uvideo_ctrls[i].sig ?
-		    (int16_t)UGETW(ctrl_data) : UGETW(ctrl_data);
-		break;
-	case 4:
-		ctrl->value = uvideo_ctrls[i].sig ?
-		    (int32_t)UGETDW(ctrl_data) : UGETDW(ctrl_data);
-		break;
-	}
-
-out:
-	free(ctrl_data, M_USBDEV);
-	return (ret);
+	error = uvideo_ctrl_read(sc, i, unit_id, GET_CUR, &ctrl->value);
+	if (error == 0)
+		ctrl->value = uvideo_ctrl_from_uvc(&uvideo_ctrls[i],
+		    ctrl->value);
+	return (error);
 }
 
 static int
 uvideo_hw_set_control(device_t dev, const struct video_control *ctrl)
 {
 	struct uvideo_softc *sc = device_get_softc(dev);
-	int i, ret = 0;
-	usb_error_t error;
-	uint8_t *ctrl_data;
-	uint16_t ctrl_len;
-	uint8_t unit_id;
+	const struct uvideo_controls *c;
+	uint8_t data[8] = { 0 }, unit_id, *v;
+	int32_t value = ctrl->value;
+	int i;
 
-	i = uvideo_find_ctrl(sc, ctrl->id);
-	if (i == EINVAL)
-		return (i);
-
-	if (sc->sc_desc_vc_ct_cur != NULL)
-		unit_id = sc->sc_desc_vc_ct_cur->bTerminalID;
-	else
-		unit_id = sc->sc_desc_vc_pu_cur->bUnitID;
-
-	ctrl_len = uvideo_ctrls[i].ctrl_len;
-	if (ctrl_len < 1 || ctrl_len > 4)
+	if ((i = uvideo_ctrl_lookup(sc, ctrl->id, &unit_id)) < 0)
 		return (EINVAL);
-
-	ctrl_data = malloc(ctrl_len, M_USBDEV, M_WAITOK | M_ZERO);
-	if (ctrl_data == NULL)
-		return (ENOMEM);
-
-	switch (ctrl_len) {
+	c = &uvideo_ctrls[i];
+	if (c->cid == V4L2_CID_EXPOSURE_AUTO) {
+		if (value < 0 || value >= (int32_t)nitems(uvideo_ae_modes))
+			return (ERANGE);
+		value = uvideo_ae_modes[value];
+	}
+	if (uvideo_ctrl_wlen(c) > c->ctrl_len &&
+	    uvideo_vc_ctrl(sc, UVIDEO_GET_IF, GET_CUR, unit_id,
+	    c->ctrl_selector, uvideo_ctrl_wlen(c), data) !=
+	    USB_ERR_NORMAL_COMPLETION)
+		return (EINVAL);
+	v = data + c->ctrl_off;
+	switch (c->ctrl_len) {
 	case 1:
-		if (uvideo_ctrls[i].sig)
-			*(int8_t *)ctrl_data = ctrl->value;
-		else
-			*ctrl_data = ctrl->value;
+		v[0] = (uint8_t)value;
 		break;
 	case 2:
-		USETW(ctrl_data, ctrl->value);
+		USETW(v, value);
 		break;
-	case 4:
-		USETDW(ctrl_data, ctrl->value);
+	default:
+		USETDW(v, value);
 		break;
 	}
-
-	error = uvideo_vc_set_ctrl(sc, ctrl_data, SET_CUR,
-	    unit_id,
-	    uvideo_ctrls[i].ctrl_selector, uvideo_ctrls[i].ctrl_len);
-	if (error != USB_ERR_NORMAL_COMPLETION)
-		ret = EINVAL;
-
-	free(ctrl_data, M_USBDEV);
-	return (ret);
+	if (uvideo_vc_ctrl(sc, UVIDEO_SET_IF, SET_CUR, unit_id,
+	    c->ctrl_selector, uvideo_ctrl_wlen(c), data) !=
+	    USB_ERR_NORMAL_COMPLETION)
+		return (EINVAL);
+	return (0);
 }
 
 static int

@@ -2,9 +2,22 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Copyright (c) 2025 Michal Scigocki <michal.os@hotmail.com>
+# Copyright (c) 2026 Devin Teske <dteske@FreeBSD.org>
 #
 
 readonly SYSRC_CONF="${PWD}/sysrc_test.conf"
+
+#
+# Usage
+# NB: aligned to output of `sysrc -h`
+#
+SYSRC_USAGE="
+Usage: sysrc [OPTIONS] {name[[+|-|.]=value] ... | -a | -A | -l | -L [name ...]}
+Try \`sysrc --help' for more information.
+" # END-QUOTE
+SYSRC_USAGE="${SYSRC_USAGE#?}" # Trim leading NL
+SYSRC_USAGE="${SYSRC_USAGE%?}" # Trim trailing NL
+readonly SYSRC_USAGE
 
 atf_test_case check_variable
 check_variable_head()
@@ -791,6 +804,35 @@ sysrc_dev_cleanup()
 	umount "$mnt"
 }
 
+sysrc_mkrc()
+{
+	local root="$1"
+
+	# This path must not exist on the host, or -E cannot tell the two apart
+	[ -e /etc/rc.conf.extra ] &&
+		atf_skip "host has /etc/rc.conf.extra"
+	atf_check mkdir -p "$root/etc/defaults" \
+		"$root/opt/svc/rc.d" "$root/opt/svc/rc.conf.d"
+	cat > "$root/etc/defaults/rc.conf" << EOF
+source_rc_confs() {
+	local i
+	for i in \${rc_conf_files}; do
+		[ -r "\$i" ] && . "\$i"
+	done
+}
+rc_conf_files="/etc/rc.conf /etc/rc.conf.extra"
+local_startup="/opt/svc/rc.d"
+EOF
+	printf '%s\n' 'base_enable="YES"' > "$root/etc/rc.conf"
+	printf '%s\n' 'jailonly_enable="YES"' \
+		> "$root/etc/rc.conf.extra"
+	printf '%s\n' '#!/bin/sh' 'load_rc_config cron' \
+		> "$root/opt/svc/rc.d/cron"
+	atf_check chmod 755 "$root/opt/svc/rc.d/cron"
+	printf '%s\n' 'cron_jailonly="YES"' \
+		> "$root/opt/svc/rc.conf.d/cron"
+}
+
 atf_test_case u_flag_chroot cleanup
 u_flag_chroot_head()
 {
@@ -930,6 +972,159 @@ U_flag_jail_cleanup()
 	sysrc_jail_cleanup
 }
 
+atf_test_case list_user_flags
+list_user_flags_head()
+{
+	atf_set "descr" "-u/-U with -l/-L fail before listing"
+}
+list_user_flags_body()
+{
+	local msg
+
+	msg="sysrc: -u and -U are mutually exclusive"
+	printf '%s\n' "$msg" "$SYSRC_USAGE" > err
+	atf_check -s exit:1 -o empty -e file:err sysrc -u a -U b -L
+
+	msg="sysrc: -u requires -j or -R"
+	printf '%s\n' "$msg" "$SYSRC_USAGE" > err
+	atf_check -s exit:1 -o empty -e file:err sysrc -u nobody -l
+
+	msg="sysrc: -U requires -j"
+	printf '%s\n' "$msg" "$SYSRC_USAGE" > err
+	atf_check -s exit:1 -o empty -e file:err sysrc -U nobody -L
+	# Missing jail must not fall through to a host listing
+	atf_check -s not-exit:0 -o empty -e ignore \
+		sysrc -U nobody -j "sysrc_nosuch_$$" -L
+}
+
+atf_test_case rootdir_target_files cleanup
+rootdir_target_files_head()
+{
+	atf_set "descr" "-R applies -l/-L/-s/-E inside the root"
+	atf_set "require.user" "root"
+}
+rootdir_target_files_body()
+{
+	local root="$PWD/root"
+
+	sysrc_mkroot "$root" sh awk grep mktemp mv chmod chown stat
+	sysrc_mount_dev "$root"
+	sysrc_mkrc "$root"
+	# Host cron makes the old -s path forward the host file list
+	[ -x /etc/rc.d/cron ] || atf_skip "host has no /etc/rc.d/cron"
+
+	atf_check -o inline:"/etc/rc.conf\n/etc/rc.conf.extra\n" \
+		sysrc -R "$root" -l
+	atf_check -o inline:"jailonly_enable: YES\n" \
+		sysrc -R "$root" -E jailonly_enable
+	atf_check -o inline:"cron_jailonly: YES\n" \
+		sysrc -R "$root" -s cron cron_jailonly
+	atf_check \
+		-o inline:"/etc/rc.conf.d/cron\n/opt/svc/rc.conf.d/cron\n" \
+		sysrc -R "$root" -L cron
+
+	# -u drops before -l; nobody cannot read the defaults file
+	atf_check chmod 600 "$root/etc/defaults/rc.conf"
+	atf_check -o empty -e empty sysrc -u nobody -R "$root" -l
+	atf_check -o inline:"/etc/rc.conf\n/etc/rc.conf.extra\n" \
+		sysrc -R "$root" -l
+
+	# Without -E the taint check runs sh -n on each rc file
+	printf '%s\n' 'foo="' > "$root/etc/rc.conf.extra"
+	atf_check -s exit:1 -e match:"syntax errors" \
+		sysrc -R "$root" base_enable
+}
+rootdir_target_files_cleanup()
+{
+	sysrc_dev_cleanup
+}
+
+atf_test_case jail_rc_files cleanup
+jail_rc_files_head()
+{
+	atf_set "descr" "-j -l and -j -E read the jail's rc files"
+	atf_set "require.user" "root"
+}
+jail_rc_files_body()
+{
+	local root="$PWD/root" name="sysrc_l_$$"
+
+	# A nested jail cannot be created here
+	[ "$( sysctl -n security.jail.jailed )" = 0 ] ||
+		atf_skip "cannot create a jail from inside a jail"
+	sysrc_mkroot "$root" sh awk grep mktemp mv chmod chown stat
+	sysrc_mkrc "$root"
+	printf '%s\n' "$name" > jail.name
+	atf_check mkdir -p "$root/dev"
+	printf '%s\n' "$root/dev" > dev.mount
+	atf_check -o ignore jail -c name="$name" path="$root" \
+		host.hostname="$name" ip4=disable ip6=disable \
+		mount.devfs persist
+	atf_check -o inline:"/etc/rc.conf\n/etc/rc.conf.extra\n" \
+		sysrc -j "$name" -l
+	atf_check -o inline:"jailonly_enable: YES\n" \
+		sysrc -j "$name" -E jailonly_enable
+	# -D must survive re-exec; a trailing -f '' would clear it
+	atf_check -o inline:"/etc/defaults/rc.conf\n" \
+		sysrc -j "$name" -D -l
+}
+jail_rc_files_cleanup()
+{
+	sysrc_jail_cleanup
+}
+
+atf_test_case rootdir_reexec_args cleanup
+rootdir_reexec_args_head()
+{
+	atf_set "descr" "-R keeps -D and the whitespace in re-exec arguments"
+	atf_set "require.user" "root"
+}
+rootdir_reexec_args_body()
+{
+	local root="$PWD/root"
+
+	# A new name in an existing file runs wc -l
+	sysrc_mkroot "$root" sh awk grep mktemp mv chmod chown stat wc
+	sysrc_mount_dev "$root"
+	sysrc_mkrc "$root"
+
+	# -D must not be cleared by a forwarded -f ''
+	atf_check -o inline:"/etc/defaults/rc.conf\n" \
+		sysrc -R "$root" -D -l
+	atf_check -o match:"base_enable: YES" sysrc -R "$root" -a
+	atf_check -o empty -e empty sysrc -R "$root" -a -D -s cron
+
+	# Runs of spaces, a tab, a newline, and a bare star
+	atf_check -o inline:'spaces:  -> a   b\n' \
+		sysrc -R "$root" -f /tmp/ws.conf 'spaces=a   b'
+	atf_check -o inline:'a   b\n' \
+		sysrc -R "$root" -f /tmp/ws.conf -nr spaces
+
+	local val
+	val=$( printf 'a\tb' )
+	atf_check -o inline:"spaces: a   b -> ${val}\n" \
+		sysrc -R "$root" -f /tmp/ws.conf "spaces=$val"
+	atf_check -o inline:"${val}\n" \
+		sysrc -R "$root" -f /tmp/ws.conf -nr spaces
+
+	local nl
+	nl=$( printf 'YES\nNOX' )
+	nl="${nl%X}"
+	atf_check -o inline:"spaces: ${val} -> ${nl}
+" sysrc -R "$root" -f /tmp/ws.conf "spaces=$nl"
+	atf_check -o inline:"${nl}\n" \
+		sysrc -R "$root" -f /tmp/ws.conf -nr spaces
+
+	atf_check -o inline:'star:  -> a * b\n' \
+		sysrc -R "$root" -f /tmp/ws.conf 'star=a * b'
+	atf_check -o inline:'a * b\n' \
+		sysrc -R "$root" -f /tmp/ws.conf -nr star
+}
+rootdir_reexec_args_cleanup()
+{
+	sysrc_dev_cleanup
+}
+
 atf_init_test_cases()
 {
 	atf_add_test_case check_variable
@@ -956,4 +1151,8 @@ atf_init_test_cases()
 	atf_add_test_case u_flag_chroot
 	atf_add_test_case u_flag_jail
 	atf_add_test_case U_flag_jail
+	atf_add_test_case list_user_flags
+	atf_add_test_case rootdir_target_files
+	atf_add_test_case jail_rc_files
+	atf_add_test_case rootdir_reexec_args
 }

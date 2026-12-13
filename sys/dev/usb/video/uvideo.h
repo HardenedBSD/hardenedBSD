@@ -710,6 +710,8 @@ struct uvideo_controls {
 	uint16_t	ctrl_len;
 	int		sig;
 	int		ctrl_unit;
+	uint8_t		ctrl_wlen;
+	uint8_t		ctrl_off;
 };
 
 #endif /* _UVIDEO_H_ */

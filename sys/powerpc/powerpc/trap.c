@@ -77,8 +77,12 @@
 #define	FAULTBUF_CR	22
 #define	FAULTBUF_R14	3
 
+#ifdef __powerpc64__
 #define	MOREARGS(sp)	((caddr_t)((uintptr_t)(sp) + \
     sizeof(struct callframe) - 3*sizeof(register_t))) /* more args go here */
+#else
+#define	MOREARGS(sp)	((caddr_t)((uintptr_t)(sp) + 8)) /* SVR4 ABI */
+#endif
 
 static void	trap_fatal(struct trapframe *frame);
 static void	printtrap(u_int vector, struct trapframe *frame, int isfatal,
@@ -666,7 +670,6 @@ cpu_fetch_syscall_args(struct thread *td)
 	struct trapframe *frame;
 	struct syscall_args *sa;
 	caddr_t	params;
-	size_t argsz;
 	int error, n, narg, i;
 
 	p = td->td_proc;
@@ -710,43 +713,37 @@ cpu_fetch_syscall_args(struct thread *td)
 		sa->callp = &p->p_sysent->sv_table[sa->code];
 
 	narg = sa->callp->sy_narg;
-
-	if (SV_PROC_FLAG(p, SV_ILP32)) {
-		argsz = sizeof(uint32_t);
-
-		for (i = 0; i < n; i++)
-			sa->args[i] = ((u_register_t *)(params))[i] &
-			    0xffffffff;
-	} else {
-		argsz = sizeof(uint64_t);
-
-		for (i = 0; i < n; i++)
-			sa->args[i] = ((u_register_t *)(params))[i];
-	}
-
-	if (narg > n) {
-		caddr_t morestack;
-
-		/*
-		 * A 32-bit process passes the arguments that don't fit in
-		 * registers at sp + 8 (SVR4 ABI).
-		 */
-		if (SV_PROC_FLAG(p, SV_ILP32))
-			morestack = (caddr_t)(uintptr_t)(frame->fixreg[1] + 8);
-		else
-			morestack = MOREARGS(frame->fixreg[1]);
-		error = copyin(morestack, sa->args + n, (narg - n) * argsz);
-	} else
-		error = 0;
+	error = 0;
 
 #ifdef __powerpc64__
-	if (SV_PROC_FLAG(p, SV_ILP32) && narg > n) {
-		/* Expand the size of arguments copied from the stack */
+	if (SV_PROC_FLAG(p, SV_ILP32)) {
+		uint32_t args32[nitems(sa->args)];
+		uint32_t usp;
 
-		for (i = narg - 1; i >= n; i--)
-			sa->args[i] = ((uint32_t *)(&sa->args[n]))[i-n];
-	}
+		for (i = 0; i < n; i++)
+			sa->args[i] = (uint32_t)((u_register_t *)(params))[i];
+
+		/*
+		 * The arguments that don't fit in registers are at sp + 8.
+		 * The CPU ignores the upper half of r1 in 32-bit mode, so
+		 * ignore it here too.
+		 */
+		if (narg > n) {
+			usp = frame->fixreg[1];
+			error = copyin((void *)(uintptr_t)(usp + 8), args32,
+			    (narg - n) * sizeof(args32[0]));
+			for (i = n; error == 0 && i < narg; i++)
+				sa->args[i] = args32[i - n];
+		}
+	} else
 #endif
+	{
+		for (i = 0; i < n; i++)
+			sa->args[i] = ((u_register_t *)(params))[i];
+		if (narg > n)
+			error = copyin(MOREARGS(frame->fixreg[1]),
+			    sa->args + n, (narg - n) * sizeof(sa->args[0]));
+	}
 
 	if (error == 0) {
 		td->td_retval[0] = 0;
