@@ -284,9 +284,11 @@ tmpfs_rw_to_ro(struct mount *mp)
 
 	if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0)
 		return (error);
-	error = vfs_write_suspend_umnt(mp);
-	if (error != 0)
+	error = vfs_write_suspend_umnt(mp, 0);
+	if (error != 0) {
+		vn_finished_write(mp);
 		return (error);
+	}
 	if (!forced && tmpfs_check_rw_maps(mp)) {
 		error = EBUSY;
 		goto out;
@@ -376,8 +378,10 @@ tmpfs_mount(struct mount *mp)
 		/*
 		 * These options can be modified.
 		 */
-		if (vfs_getopt_size(opts, "easize", &ea_max_size) != 0)
-			tmp->tm_ea_memory_max = ea_max_size;
+		if (vfs_getopt_size(opts, "easize", &ea_max_size) == 0) {
+			tmp->tm_ea_memory_max = ea_max_size > 0 ?
+			    ea_max_size : TMPFS_EA_MEMORY_RESERVED;
+		}
 		tmp->tm_nomtime = (vfs_getopt(opts, "nomtime", NULL, 0) == 0);
 
 		/*
@@ -526,7 +530,7 @@ tmpfs_unmount(struct mount *mp, int mntflags)
 	tmp = VFS_TO_TMPFS(mp);
 
 	/* Stop writers */
-	error = vfs_write_suspend_umnt(mp);
+	error = vfs_write_suspend_umnt(mp, 0);
 	if (error != 0)
 		return (error);
 	/*
