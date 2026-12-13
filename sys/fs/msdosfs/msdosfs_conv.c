@@ -654,7 +654,7 @@ win2unixfn(struct mbnambuf *nbp, struct winentry *wep, int chksum,
 {
 	u_char *c, tmpbuf[5];
 	uint8_t *cp;
-	uint8_t *np, name[WIN_CHARS * 3 + 1];
+	uint8_t *np, name[WIN_CHARS * 4 + 1];
 	uint32_t code, keep, kept;
 	int i;
 
@@ -1137,17 +1137,15 @@ mbnambuf_write(struct mbnambuf *nbp, char *name, int id)
 		return (ENAMETOOLONG);
 	}
 
+	if (id * WIN_CHARS + count + nbp->nb_len > sizeof(nbp->nb_buf))
+		return (ENAMETOOLONG);
+
 	/*
 	 * Shift suffix upwards or downwards by the amount length differs
 	 * from WIN_CHARS.
 	 */
-	if (count != WIN_CHARS && nbp->nb_len != 0) {
-		if ((id * WIN_CHARS + count + nbp->nb_len) >
-		    sizeof(nbp->nb_buf))
-			return (ENAMETOOLONG);
-
+	if (count != WIN_CHARS && nbp->nb_len != 0)
 		memmove(slot + count, slot + WIN_CHARS, nbp->nb_len);
-	}
 
 	/* Copy in the substring to its slot and update length so far. */
 	memcpy(slot, name, count);
