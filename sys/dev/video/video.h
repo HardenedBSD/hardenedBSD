@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 Abdelkader Boudih <freebsd@seuros.com>
+ * Copyright (c) 2026 Abdelkader Boudih <seuros@FreeBSD.org>
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
@@ -105,13 +105,21 @@ struct video_frmivalenum {
 };
 
 int	video_register(device_t dev, struct video_device **vdp);
+
+int	video_mode_format(device_t dev, uint32_t index, struct video_format *f);
+int	video_mode_framesize(device_t dev, struct video_frmsizeenum *fs);
+int	video_mode_find(device_t dev, struct video_format *f, uint32_t *mode);
 void	video_unregister(struct video_device *vd);
 
 struct video_buf	*video_buf_acquire(struct video_device *vd);
-int			 video_buf_write(struct video_buf *vb,
-			    size_t offset, const void *src, size_t len);
+void			*video_buf_data(struct video_buf *vb);
+size_t			 video_buf_size(struct video_buf *vb);
+u_int			 video_buf_index(struct video_buf *vb);
 void			 video_buf_done(struct video_buf *vb,
 			    size_t bytesused, uint32_t sequence);
 void			 video_buf_error(struct video_buf *vb);
+void			 video_frame_drop(struct video_device *vd);
+int			 video_frame_put(struct video_device *vd,
+			    const void *src, size_t len, uint32_t sequence);
 
 #endif /* _DEV_VIDEO_VIDEO_H_ */

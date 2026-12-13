@@ -156,6 +156,7 @@ enum libusb_standard_request {
 	LIBUSB_REQUEST_SYNCH_FRAME = 0x0C,
 	LIBUSB_REQUEST_SET_SEL = 0x30,
 	LIBUSB_REQUEST_SET_ISOCH_DELAY = 0x31,
+	LIBUSB_SET_ISOCH_DELAY = LIBUSB_REQUEST_SET_ISOCH_DELAY,
 };
 
 enum libusb_request_type {
@@ -581,7 +582,7 @@ int 	libusb_detach_kernel_driver(libusb_device_handle * devh, int interface);
 int 	libusb_attach_kernel_driver(libusb_device_handle * devh, int interface);
 int	libusb_set_auto_detach_kernel_driver(libusb_device_handle *dev, int enable);
 int	libusb_set_interface_alt_setting(libusb_device_handle * devh, int interface_number, int alternate_setting);
-unsigned char *libusb_dev_mem_alloc(libusb_device_handle *devh);
+unsigned char *libusb_dev_mem_alloc(libusb_device_handle *devh, size_t length);
 int	libusb_dev_mem_free(libusb_device_handle *devh, unsigned char *buffer,
     size_t size);
 

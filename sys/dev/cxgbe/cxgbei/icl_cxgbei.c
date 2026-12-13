@@ -725,7 +725,7 @@ icl_cxgbei_conn_pdu_append_bio(struct icl_conn *ic, struct icl_pdu *ip,
 		} while (todo > 0);
 
 		if (__predict_false(mapped))
-			pmap_unmap_io_transient(bp->bio_ma + 1, &vaddr, 1,
+			pmap_unmap_io_transient(bp->bio_ma + i, &vaddr, 1,
 			    false);
 
 		page_offset = 0;
@@ -837,7 +837,7 @@ icl_cxgbei_conn_pdu_get_bio(struct icl_conn *ic, struct icl_pdu *ip,
 		m_copydata(ip->ip_data_mbuf, pdu_off, todo, (char *)vaddr +
 		    page_offset);
 		if (__predict_false(mapped))
-			pmap_unmap_io_transient(bp->bio_ma + 1, &vaddr, 1,
+			pmap_unmap_io_transient(bp->bio_ma + i, &vaddr, 1,
 			    false);
 
 		page_offset = 0;

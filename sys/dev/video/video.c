@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 Abdelkader Boudih <freebsd@seuros.com>
+ * Copyright (c) 2026 Abdelkader Boudih <seuros@FreeBSD.org>
  * Copyright (c) 2008 Robert Nagy <robert@openbsd.org>
  * Copyright (c) 2008 Marcus Glocker <mglocker@openbsd.org>
  *
@@ -165,6 +165,37 @@ video_pool_detach(struct video_device *vd)
 }
 
 static void
+video_stop(struct video_device *vd)
+{
+	u_int active = 0;
+
+	sx_assert(&vd->cfg_sx, SA_XLOCKED);
+
+	mtx_lock(&vd->mtx);
+	vd->stopping = true;
+	wakeup(&vd->done);
+	mtx_unlock(&vd->mtx);
+
+	VIDEO_STOP_STREAM(vd->dev);
+
+	mtx_lock(&vd->mtx);
+	if (vd->pool != NULL)
+		for (u_int i = 0; i < vd->pool->nbufs; i++)
+			if (vd->pool->bufs[i].state == VB_ACTIVE)
+				active++;
+	vd->streaming = false;
+	vd->stopping = false;
+	STAILQ_INIT(&vd->queued);
+	STAILQ_INIT(&vd->done);
+	mtx_unlock(&vd->mtx);
+
+	if (active != 0)
+		device_printf(vd->dev,
+		    "stop_stream returned with %u buffer(s) still active\n",
+		    active);
+}
+
+static void
 video_file_dtor(void *arg)
 {
 	struct video_file *vf = arg;
@@ -173,20 +204,8 @@ video_file_dtor(void *arg)
 	sx_xlock(&vd->cfg_sx);
 
 	if (vf->is_owner) {
-		if (vd->streaming) {
-			mtx_lock(&vd->mtx);
-			vd->stopping = true;
-			mtx_unlock(&vd->mtx);
-
-			VIDEO_STOP_STREAM(vd->dev);
-
-			mtx_lock(&vd->mtx);
-			vd->streaming = false;
-			vd->stopping = false;
-			STAILQ_INIT(&vd->queued);
-			STAILQ_INIT(&vd->done);
-			mtx_unlock(&vd->mtx);
-		}
+		if (vd->streaming)
+			video_stop(vd);
 
 		video_pool_detach(vd);
 
@@ -256,7 +275,7 @@ video_buf_acquire(struct video_device *vd)
 	struct video_buf *vb;
 
 	mtx_lock(&vd->mtx);
-	vb = STAILQ_FIRST(&vd->queued);
+	vb = vd->stopping ? NULL : STAILQ_FIRST(&vd->queued);
 	if (vb != NULL) {
 		STAILQ_REMOVE_HEAD(&vd->queued, entry);
 		vb->state = VB_ACTIVE;
@@ -266,7 +285,28 @@ video_buf_acquire(struct video_device *vd)
 	return (vb);
 }
 
-int
+void *
+video_buf_data(struct video_buf *vb)
+{
+
+	return (vb->buf);
+}
+
+size_t
+video_buf_size(struct video_buf *vb)
+{
+
+	return (vb->length);
+}
+
+u_int
+video_buf_index(struct video_buf *vb)
+{
+
+	return (vb->index);
+}
+
+static int
 video_buf_write(struct video_buf *vb, size_t offset, const void *src,
     size_t len)
 {
@@ -329,6 +369,119 @@ video_buf_error(struct video_buf *vb)
 	mtx_unlock(&vd->mtx);
 }
 
+void
+video_frame_drop(struct video_device *vd)
+{
+	struct video_buf *vb;
+
+	if ((vb = video_buf_acquire(vd)) != NULL)
+		video_buf_error(vb);
+}
+
+int
+video_frame_put(struct video_device *vd, const void *src, size_t len,
+    uint32_t sequence)
+{
+	struct video_buf *vb;
+
+	if (len == 0) {
+		video_frame_drop(vd);
+		return (EINVAL);
+	}
+	if ((vb = video_buf_acquire(vd)) == NULL)
+		return (ENOBUFS);
+	if (video_buf_write(vb, 0, src, len) != 0) {
+		video_buf_error(vb);
+		return (ENOSPC);
+	}
+	video_buf_done(vb, len, sequence);
+	return (0);
+}
+
+int
+video_mode_format(device_t dev, uint32_t index, struct video_format *f)
+{
+	struct video_format m, p;
+	uint32_t n = 0;
+	int error;
+
+	for (uint32_t i = 0; (error = VIDEO_ENUM_MODE(dev, i, &m)) == 0;
+	    i++) {
+		bool seen = false;
+
+		for (uint32_t j = 0; j < i && !seen; j++)
+			seen = VIDEO_ENUM_MODE(dev, j, &p) == 0 &&
+			    p.pixelformat == m.pixelformat;
+		if (seen)
+			continue;
+		if (n++ == index) {
+			*f = m;
+			return (0);
+		}
+	}
+	return (error == ENOTTY && index == 0 ? ENOTTY : EINVAL);
+}
+
+int
+video_mode_framesize(device_t dev, struct video_frmsizeenum *fs)
+{
+	struct video_format m;
+	uint32_t n = 0;
+	int error;
+
+	for (uint32_t i = 0; (error = VIDEO_ENUM_MODE(dev, i, &m)) == 0;
+	    i++) {
+		if (m.pixelformat != fs->pixelformat)
+			continue;
+		if (n++ == fs->index) {
+			fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+			fs->discrete.width = m.width;
+			fs->discrete.height = m.height;
+			return (0);
+		}
+	}
+	return (error == ENOTTY && fs->index == 0 ? ENOTTY : EINVAL);
+}
+
+int
+video_mode_find(device_t dev, struct video_format *f, uint32_t *mode)
+{
+	struct video_format m, best = { 0 };
+	uint32_t pixfmt = f->pixelformat, besti = 0;
+	bool have = false, fits = false, any = false;
+	int error;
+
+	for (uint32_t i = 0; VIDEO_ENUM_MODE(dev, i, &m) == 0; i++)
+		if (m.pixelformat == pixfmt)
+			any = true;
+	if (!any) {
+		if ((error = VIDEO_ENUM_MODE(dev, 0, &m)) != 0)
+			return (error);
+		pixfmt = m.pixelformat;
+	}
+	for (uint32_t i = 0; VIDEO_ENUM_MODE(dev, i, &m) == 0; i++) {
+		bool mfits;
+		uint64_t area, barea;
+
+		if (m.pixelformat != pixfmt)
+			continue;
+		mfits = m.width <= f->width && m.height <= f->height;
+		area = (uint64_t)m.width * m.height;
+		barea = (uint64_t)best.width * best.height;
+		if (!have || (mfits && !fits) ||
+		    (mfits == fits && (fits ? area > barea : area < barea))) {
+			best = m;
+			besti = i;
+			fits = mfits;
+			have = true;
+		}
+	}
+	*f = best;
+	if (mode != NULL)
+		*mode = besti;
+	return (0);
+}
+
 static int
 video_querycap(struct video_device *vd, struct v4l2_capability *cap)
 {
@@ -351,6 +504,46 @@ video_querycap(struct video_device *vd, struct v4l2_capability *cap)
 	return (0);
 }
 
+static const struct {
+	uint32_t	fourcc;
+	const char	*name;
+} video_fourcc_names[] = {
+	{ V4L2_PIX_FMT_YUYV,	"YUYV 4:2:2" },
+	{ V4L2_PIX_FMT_UYVY,	"UYVY 4:2:2" },
+	{ V4L2_PIX_FMT_YVYU,	"YVYU 4:2:2" },
+	{ V4L2_PIX_FMT_Y41P,	"YUV 4:1:1 (Packed)" },
+	{ V4L2_PIX_FMT_NV12,	"Y/UV 4:2:0" },
+	{ V4L2_PIX_FMT_NV21,	"Y/VU 4:2:0" },
+	{ V4L2_PIX_FMT_M420,	"YUV 4:2:0 (M420)" },
+	{ V4L2_PIX_FMT_YUV420,	"Planar YUV 4:2:0" },
+	{ V4L2_PIX_FMT_YVU420,	"Planar YVU 4:2:0" },
+	{ V4L2_PIX_FMT_GREY,	"8-bit Greyscale" },
+	{ V4L2_PIX_FMT_Y10,	"10-bit Greyscale" },
+	{ V4L2_PIX_FMT_Y12,	"12-bit Greyscale" },
+	{ V4L2_PIX_FMT_Y16,	"16-bit Greyscale" },
+	{ V4L2_PIX_FMT_Z16,	"16-bit Depth" },
+	{ V4L2_PIX_FMT_RGB565,	"16-bit RGB 5-6-5" },
+	{ V4L2_PIX_FMT_RGB24,	"24-bit RGB 8-8-8" },
+	{ V4L2_PIX_FMT_BGR24,	"24-bit BGR 8-8-8" },
+	{ V4L2_PIX_FMT_MJPEG,	"Motion-JPEG" },
+	{ V4L2_PIX_FMT_H264,	"H.264" },
+	{ V4L2_PIX_FMT_HEVC,	"HEVC" },
+};
+
+static void
+video_fourcc_name(uint32_t fourcc, char *buf, size_t len)
+{
+
+	for (u_int i = 0; i < nitems(video_fourcc_names); i++) {
+		if (video_fourcc_names[i].fourcc == fourcc) {
+			strlcpy(buf, video_fourcc_names[i].name, len);
+			return;
+		}
+	}
+	snprintf(buf, len, "%c%c%c%c", fourcc & 0x7f, (fourcc >> 8) & 0x7f,
+	    (fourcc >> 16) & 0x7f, (fourcc >> 24) & 0x7f);
+}
+
 static int
 video_enum_fmt(struct video_device *vd, struct v4l2_fmtdesc *fd)
 {
@@ -367,8 +560,12 @@ video_enum_fmt(struct video_device *vd, struct v4l2_fmtdesc *fd)
 
 	fd->pixelformat = vf.pixelformat;
 	fd->flags = vf.flags;
-	strlcpy((char *)fd->description, vf.description,
-	    sizeof(fd->description));
+	if (vf.description[0] != '\0')
+		strlcpy((char *)fd->description, vf.description,
+		    sizeof(fd->description));
+	else
+		video_fourcc_name(vf.pixelformat, (char *)fd->description,
+		    sizeof(fd->description));
 	return (0);
 }
 
@@ -610,6 +807,8 @@ video_qbuf(struct video_device *vd, struct video_file *vf,
 	vb->bytesused = 0;
 	vb->vd = vd;
 	STAILQ_INSERT_TAIL(&vd->queued, vb, entry);
+	if (vd->streaming)
+		VIDEO_BUF_QUEUED(vd->dev);
 	mtx_unlock(&vd->mtx);
 
 	b->flags = V4L2_BUF_FLAG_QUEUED | V4L2_BUF_FLAG_MAPPED;
@@ -712,7 +911,6 @@ static int
 video_streamoff(struct video_device *vd, struct video_file *vf, int *type)
 {
 	struct video_buf *vb;
-	u_int i;
 
 	if (*type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return (EINVAL);
@@ -727,19 +925,10 @@ video_streamoff(struct video_device *vd, struct video_file *vf, int *type)
 		return (0);
 	}
 
-	mtx_lock(&vd->mtx);
-	vd->stopping = true;
-	wakeup(&vd->done);
-	mtx_unlock(&vd->mtx);
-
-	VIDEO_STOP_STREAM(vd->dev);
+	video_stop(vd);
 
 	mtx_lock(&vd->mtx);
-	vd->streaming = false;
-	vd->stopping = false;
-	STAILQ_INIT(&vd->queued);
-	STAILQ_INIT(&vd->done);
-	for (i = 0; i < vd->pool->nbufs; i++) {
+	for (u_int i = 0; i < vd->pool->nbufs; i++) {
 		vb = &vd->pool->bufs[i];
 		vb->state = VB_IDLE;
 		vb->bytesused = 0;
@@ -753,21 +942,71 @@ video_streamoff(struct video_device *vd, struct video_file *vf, int *type)
 	return (0);
 }
 
+static uint64_t
+video_fract_100ns(const struct video_fract *f)
+{
+
+	return (f->denominator == 0 ? 0 :
+	    (uint64_t)f->numerator * 10000000 / f->denominator);
+}
+
+static bool
+video_snap_interval(struct video_device *vd, struct video_fract *want)
+{
+	struct video_frmivalenum fi;
+	struct video_format fmt;
+	struct video_fract best = *want;
+	uint64_t t = video_fract_100ns(want), bestd = UINT64_MAX, d, lo, hi;
+	uint32_t n = 0;
+
+	memset(&fmt, 0, sizeof(fmt));
+	if (VIDEO_GET_FORMAT(vd->dev, &fmt) != 0)
+		return (false);
+	for (;; n++) {
+		memset(&fi, 0, sizeof(fi));
+		fi.index = n;
+		fi.pixelformat = fmt.pixelformat;
+		fi.width = fmt.width;
+		fi.height = fmt.height;
+		if (VIDEO_ENUM_FRAMEINTERVALS(vd->dev, &fi) != 0)
+			break;
+		if (fi.type != V4L2_FRMIVAL_TYPE_DISCRETE) {
+			lo = video_fract_100ns(&fi.stepwise.min);
+			hi = video_fract_100ns(&fi.stepwise.max);
+			want->numerator = (uint32_t)MAX(lo, MIN(t, hi));
+			want->denominator = 10000000;
+			return (true);
+		}
+		d = video_fract_100ns(&fi.discrete);
+		d = d > t ? d - t : t - d;
+		if (d < bestd) {
+			bestd = d;
+			best = fi.discrete;
+		}
+	}
+	if (n > 0)
+		*want = best;
+	return (n > 1);
+}
+
 static int
 video_g_parm(struct video_device *vd, struct v4l2_streamparm *sp)
 {
-	struct video_fract fract;
+	struct video_fract fract = { 0, 0 };
+	bool choice;
 	int error;
 
 	if (sp->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
 		return (EINVAL);
-	memset(&fract, 0, sizeof(fract));
 	error = VIDEO_GET_PARM(vd->dev, &fract);
-	if (error != 0)
+	choice = video_snap_interval(vd, &fract);
+	if (error != 0 && error != ENOTTY)
 		return (error);
+	if (fract.denominator == 0)
+		return (ENOTTY);
 
 	memset(&sp->parm.capture, 0, sizeof(sp->parm.capture));
-	sp->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+	sp->parm.capture.capability = choice ? V4L2_CAP_TIMEPERFRAME : 0;
 	sp->parm.capture.timeperframe.numerator = fract.numerator;
 	sp->parm.capture.timeperframe.denominator = fract.denominator;
 	return (0);
@@ -783,26 +1022,47 @@ video_s_parm(struct video_device *vd, struct v4l2_streamparm *sp)
 		return (EINVAL);
 	fract.numerator = sp->parm.capture.timeperframe.numerator;
 	fract.denominator = sp->parm.capture.timeperframe.denominator;
+	if (fract.numerator == 0 || fract.denominator == 0)
+		return (video_g_parm(vd, sp));
 
+	(void)video_snap_interval(vd, &fract);
 	error = VIDEO_SET_PARM(vd->dev, &fract);
+	if (error == ENOTTY)
+		return (video_g_parm(vd, sp));
 	if (error != 0)
 		return (error);
-
-	sp->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
-	sp->parm.capture.timeperframe.numerator = fract.numerator;
-	sp->parm.capture.timeperframe.denominator = fract.denominator;
-	return (0);
+	return (video_g_parm(vd, sp));
 }
 
 static int
 video_queryctrl(struct video_device *vd, struct v4l2_queryctrl *qc)
 {
+	static const uint32_t ranges[][2] = {
+		{ V4L2_CID_BASE, V4L2_CID_LASTP1 },
+		{ V4L2_CID_CAMERA_CLASS_BASE, V4L2_CID_CAMERA_CLASS_BASE + 64 },
+		{ V4L2_CID_PRIVATE_BASE, V4L2_CID_PRIVATE_BASE + 64 },
+	};
 	struct video_control_desc desc;
-	int error;
+	uint32_t start;
+	int error = EINVAL;
 
 	memset(&desc, 0, sizeof(desc));
-	desc.id = qc->id;
-	error = VIDEO_QUERY_CONTROL(vd->dev, &desc);
+	if ((qc->id & V4L2_CTRL_FLAG_NEXT_CTRL) == 0) {
+		desc.id = qc->id;
+		error = VIDEO_QUERY_CONTROL(vd->dev, &desc);
+	} else {
+		start = (qc->id & V4L2_CTRL_ID_MASK) + 1;
+		for (u_int r = 0; r < nitems(ranges) && error != 0; r++) {
+			for (uint32_t id = MAX(start, ranges[r][0]);
+			    id < ranges[r][1]; id++) {
+				memset(&desc, 0, sizeof(desc));
+				desc.id = id;
+				error = VIDEO_QUERY_CONTROL(vd->dev, &desc);
+				if (error == 0)
+					break;
+			}
+		}
+	}
 	if (error != 0)
 		return (error);
 
@@ -882,6 +1142,11 @@ video_enum_frameintervals(struct video_device *vd,
 	vfi.width = fi->width;
 	vfi.height = fi->height;
 	error = VIDEO_ENUM_FRAMEINTERVALS(vd->dev, &vfi);
+	if (error == ENOTTY && vfi.index == 0 &&
+	    VIDEO_GET_PARM(vd->dev, &vfi.discrete) == 0) {
+		vfi.type = V4L2_FRMIVAL_TYPE_DISCRETE;
+		error = 0;
+	}
 	if (error != 0)
 		return (error);
 
@@ -1094,9 +1359,16 @@ video_read(struct cdev *dev, struct uio *uio, int ioflag)
 
 	mtx_lock(&vd->mtx);
 	while (vf->read_buf == NULL) {
-		if (!STAILQ_EMPTY(&vd->done)) {
-			vf->read_buf = STAILQ_FIRST(&vd->done);
+		if ((vb = STAILQ_FIRST(&vd->done)) != NULL) {
 			STAILQ_REMOVE_HEAD(&vd->done, entry);
+			if (vb->state == VB_ERROR || vb->bytesused == 0) {
+				vb->state = VB_QUEUED;
+				vb->bytesused = 0;
+				STAILQ_INSERT_TAIL(&vd->queued, vb, entry);
+				VIDEO_BUF_QUEUED(vd->dev);
+				continue;
+			}
+			vf->read_buf = vb;
 			vf->read_offset = 0;
 			break;
 		}
@@ -1146,6 +1418,7 @@ video_read(struct cdev *dev, struct uio *uio, int ioflag)
 			vb->state = VB_QUEUED;
 			vb->bytesused = 0;
 			STAILQ_INSERT_TAIL(&vd->queued, vb, entry);
+			VIDEO_BUF_QUEUED(vd->dev);
 		}
 	}
 	mtx_unlock(&vd->mtx);
@@ -1329,21 +1602,8 @@ video_unregister(struct video_device *vd)
 	sx_xlock(&vd->cfg_sx);
 	vd->dying = true;
 
-	if (vd->streaming) {
-		mtx_lock(&vd->mtx);
-		vd->stopping = true;
-		wakeup(&vd->done);
-		mtx_unlock(&vd->mtx);
-
-		VIDEO_STOP_STREAM(vd->dev);
-
-		mtx_lock(&vd->mtx);
-		vd->streaming = false;
-		vd->stopping = false;
-		STAILQ_INIT(&vd->queued);
-		STAILQ_INIT(&vd->done);
-		mtx_unlock(&vd->mtx);
-	}
+	if (vd->streaming)
+		video_stop(vd);
 
 	sx_xunlock(&vd->cfg_sx);
 

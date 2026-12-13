@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026 Abdelkader Boudih <freebsd@seuros.com>
+ * Copyright (c) 2026 Abdelkader Boudih <seuros@FreeBSD.org>
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
@@ -63,14 +63,8 @@ static void	fwcam_frame_done(struct fwcam_softc *);
 
 static int	fwcam_hw_open(device_t);
 static int	fwcam_hw_querycap(device_t, struct video_caps *);
-static int	fwcam_hw_enum_format(device_t, uint32_t, struct video_format *);
 static int	fwcam_hw_get_format(device_t, struct video_format *);
-static int	fwcam_hw_try_format(device_t, struct video_format *);
 static int	fwcam_hw_set_format(device_t, const struct video_format *);
-static int	fwcam_hw_enum_framesizes(device_t, struct video_frmsizeenum *);
-static int	fwcam_hw_enum_input(device_t, uint32_t, struct video_input *);
-static int	fwcam_hw_get_input(device_t, uint32_t *);
-static int	fwcam_hw_set_input(device_t, uint32_t);
 static int	fwcam_hw_query_control(device_t, struct video_control_desc *);
 static int	fwcam_hw_get_control(device_t, struct video_control *);
 static int	fwcam_hw_set_control(device_t, const struct video_control *);
@@ -590,17 +584,10 @@ fwcam_iso_stop(struct fwcam_softc *sc)
 static void
 fwcam_frame_done(struct fwcam_softc *sc)
 {
-	struct video_buf *vb;
 
-	vb = video_buf_acquire(sc->sc_vd);
-	if (vb == NULL)
-		return;
-
-	if (video_buf_write(vb, 0, sc->frame_buf, sc->frame_offset) != 0) {
-		video_buf_error(vb);
-		return;
-	}
-	video_buf_done(vb, sc->frame_offset, sc->sc_sequence++);
+	if (video_frame_put(sc->sc_vd, sc->frame_buf, sc->frame_offset,
+	    sc->sc_sequence) == 0)
+		sc->sc_sequence++;
 }
 
 static void
@@ -642,11 +629,7 @@ fwcam_iso_input(struct fw_xferq *xferq)
 			    sc->frame_offset == sc->frame_size) {
 				fwcam_frame_done(sc);
 			} else if (sc->frame_offset > 0) {
-				struct video_buf *vb;
-
-				vb = video_buf_acquire(sc->sc_vd);
-				if (vb != NULL)
-					video_buf_error(vb);
+				video_frame_drop(sc->sc_vd);
 				sc->frame_dropped++;
 			}
 			sc->frame_offset = 0;
@@ -664,11 +647,7 @@ fwcam_iso_input(struct fw_xferq *xferq)
 			memcpy(sc->frame_buf + sc->frame_offset, payload, plen);
 			sc->frame_offset += plen;
 		} else {
-			struct video_buf *vb;
-
-			vb = video_buf_acquire(sc->sc_vd);
-			if (vb != NULL)
-				video_buf_error(vb);
+			video_frame_drop(sc->sc_vd);
 			sc->frame_dropped++;
 			sc->frame_offset = 0;
 		}
@@ -889,53 +868,6 @@ fwcam_hw_querycap(device_t dev, struct video_caps *caps)
 	return (0);
 }
 
-/*
- * Map a sequential enum index to an IIDC mode number.
- * Returns -1 if index is out of range.
- */
-static int
-fwcam_index_to_mode(struct fwcam_softc *sc, uint32_t index)
-{
-	int m;
-	uint32_t count = 0;
-
-	if (!(sc->formats & IIDC_FORMAT_VGA))
-		return (-1);
-
-	for (m = 0; m < (int)FWCAM_FMT0_V4L2_NMODES; m++) {
-		if (sc->modes[IIDC_FMT_VGA] & (1 << (31 - m))) {
-			if (count == index)
-				return (m);
-			count++;
-		}
-	}
-	return (-1);
-}
-
-static int
-fwcam_hw_enum_format(device_t dev, uint32_t index, struct video_format *fmt)
-{
-	struct fwcam_softc *sc = device_get_softc(dev);
-	const struct fwcam_v4l2_mode *vm;
-	int m;
-
-	m = fwcam_index_to_mode(sc, index);
-	if (m < 0)
-		return (EINVAL);
-
-	vm = &fwcam_fmt0_v4l2[m];
-
-	bzero(fmt, sizeof(*fmt));
-	fmt->pixelformat = vm->pixelformat;
-	fmt->width = vm->width;
-	fmt->height = vm->height;
-	fmt->bytesperline = vm->bytesperline;
-	fmt->sizeimage = vm->sizeimage;
-	fmt->field = V4L2_FIELD_NONE;
-
-	return (0);
-}
-
 static int
 fwcam_hw_get_format(device_t dev, struct video_format *fmt)
 {
@@ -959,66 +891,51 @@ fwcam_hw_get_format(device_t dev, struct video_format *fmt)
 	return (0);
 }
 
-/*
- * Find the IIDC mode that best matches a V4L2 format request.
- * Returns -1 if no match.
- */
+static const struct video_fract fwcam_iidc_rates[] = {
+	{ 8, 15 }, { 4, 15 }, { 2, 15 }, { 1, 15 },
+	{ 1, 30 }, { 1, 60 }, { 1, 120 }, { 1, 240 },
+};
+
 static int
-fwcam_find_mode_for_format(struct fwcam_softc *sc,
-    const struct video_format *fmt)
+fwcam_mode_at(struct fwcam_softc *sc, uint32_t index)
 {
-	int m, best = -1;
+	uint32_t n = 0;
 
 	if (!(sc->formats & IIDC_FORMAT_VGA))
 		return (-1);
-
-	for (m = 0; m < (int)FWCAM_FMT0_V4L2_NMODES; m++) {
+	for (int m = 0; m < (int)FWCAM_FMT0_V4L2_NMODES; m++) {
 		if (!(sc->modes[IIDC_FMT_VGA] & (1 << (31 - m))))
 			continue;
-		if (fwcam_fmt0_v4l2[m].pixelformat == fmt->pixelformat &&
-		    fwcam_fmt0_v4l2[m].width == fmt->width &&
-		    fwcam_fmt0_v4l2[m].height == fmt->height) {
-			best = m;
-			break;
-		}
+		if (n++ == index)
+			return (m);
 	}
+	return (-1);
+}
 
-	/* If exact match failed, try matching just pixelformat */
-	if (best < 0) {
-		for (m = 0; m < (int)FWCAM_FMT0_V4L2_NMODES; m++) {
-			if (!(sc->modes[IIDC_FMT_VGA] & (1 << (31 - m))))
-				continue;
-			if (fwcam_fmt0_v4l2[m].pixelformat ==
-			    fmt->pixelformat) {
-				best = m;
-				break;
-			}
-		}
-	}
+static bool
+fwcam_rate_ok(struct fwcam_softc *sc, int m, int r)
+{
 
-	return (best);
+	return ((sc->rates[IIDC_FMT_VGA][m] & (1 << (31 - r))) != 0);
 }
 
 static int
-fwcam_hw_try_format(device_t dev, struct video_format *fmt)
+fwcam_hw_enum_mode(device_t dev, uint32_t index, struct video_format *fmt)
 {
 	struct fwcam_softc *sc = device_get_softc(dev);
 	const struct fwcam_v4l2_mode *vm;
 	int m;
 
-	m = fwcam_find_mode_for_format(sc, fmt);
-	if (m < 0)
+	if ((m = fwcam_mode_at(sc, index)) < 0)
 		return (EINVAL);
-
 	vm = &fwcam_fmt0_v4l2[m];
-
+	bzero(fmt, sizeof(*fmt));
 	fmt->pixelformat = vm->pixelformat;
 	fmt->width = vm->width;
 	fmt->height = vm->height;
 	fmt->bytesperline = vm->bytesperline;
 	fmt->sizeimage = vm->sizeimage;
 	fmt->field = V4L2_FIELD_NONE;
-
 	return (0);
 }
 
@@ -1026,18 +943,17 @@ static int
 fwcam_hw_set_format(device_t dev, const struct video_format *fmt)
 {
 	struct fwcam_softc *sc = device_get_softc(dev);
-	int m, err;
+	struct video_format t = *fmt;
+	uint32_t idx;
+	int m, r, err;
 
-	m = fwcam_find_mode_for_format(sc, fmt);
-	if (m < 0)
+	if ((err = video_mode_find(dev, &t, &idx)) != 0)
+		return (err);
+	if ((m = fwcam_mode_at(sc, idx)) < 0)
 		return (EINVAL);
-
-	if (!(sc->rates[IIDC_FMT_VGA][m] &
-	    (1 << (31 - sc->cur_framerate)))) {
-		/* Current framerate not supported in new mode, pick first */
-		int r;
-		for (r = 0; r < 8; r++) {
-			if (sc->rates[IIDC_FMT_VGA][m] & (1 << (31 - r))) {
+	if (!fwcam_rate_ok(sc, m, sc->cur_framerate)) {
+		for (r = 0; r < (int)nitems(fwcam_iidc_rates); r++) {
+			if (fwcam_rate_ok(sc, m, r)) {
 				sc->cur_framerate = r;
 				break;
 			}
@@ -1062,62 +978,66 @@ fwcam_hw_set_format(device_t dev, const struct video_format *fmt)
 }
 
 static int
-fwcam_hw_enum_framesizes(device_t dev, struct video_frmsizeenum *fse)
+fwcam_hw_enum_frameintervals(device_t dev, struct video_frmivalenum *fi)
 {
 	struct fwcam_softc *sc = device_get_softc(dev);
+	struct video_format t;
+	uint32_t idx, n = 0;
 	int m;
-	uint32_t count = 0;
 
-	if (!(sc->formats & IIDC_FORMAT_VGA))
+	memset(&t, 0, sizeof(t));
+	t.pixelformat = fi->pixelformat;
+	t.width = fi->width;
+	t.height = fi->height;
+	if (video_mode_find(dev, &t, &idx) != 0 ||
+	    t.pixelformat != fi->pixelformat || t.width != fi->width ||
+	    t.height != fi->height || (m = fwcam_mode_at(sc, idx)) < 0)
 		return (EINVAL);
-
-	for (m = 0; m < (int)FWCAM_FMT0_V4L2_NMODES; m++) {
-		if (!(sc->modes[IIDC_FMT_VGA] & (1 << (31 - m))))
+	for (int r = (int)nitems(fwcam_iidc_rates) - 1; r >= 0; r--) {
+		if (!fwcam_rate_ok(sc, m, r))
 			continue;
-		if (fwcam_fmt0_v4l2[m].pixelformat != fse->pixelformat)
-			continue;
-		if (count == fse->index) {
-			fse->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-			fse->discrete.width = fwcam_fmt0_v4l2[m].width;
-			fse->discrete.height = fwcam_fmt0_v4l2[m].height;
+		if (n++ == fi->index) {
+			fi->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+			fi->discrete = fwcam_iidc_rates[r];
 			return (0);
 		}
-		count++;
 	}
-
 	return (EINVAL);
 }
 
 static int
-fwcam_hw_enum_input(device_t dev, uint32_t index, struct video_input *inp)
+fwcam_hw_get_parm(device_t dev, struct video_fract *fr)
 {
+	struct fwcam_softc *sc = device_get_softc(dev);
 
-	if (index != 0)
-		return (EINVAL);
-
-	bzero(inp, sizeof(*inp));
-	inp->index = 0;
-	strlcpy(inp->name, "IIDC Camera", sizeof(inp->name));
-	inp->type = VIDEO_INPUT_TYPE_CAMERA;
-
+	if (sc->cur_framerate >= nitems(fwcam_iidc_rates))
+		return (EIO);
+	*fr = fwcam_iidc_rates[sc->cur_framerate];
 	return (0);
 }
 
 static int
-fwcam_hw_get_input(device_t dev, uint32_t *index)
+fwcam_hw_set_parm(device_t dev, struct video_fract *fr)
 {
+	struct fwcam_softc *sc = device_get_softc(dev);
+	int err;
 
-	*index = 0;
-	return (0);
-}
-
-static int
-fwcam_hw_set_input(device_t dev, uint32_t index)
-{
-
-	if (index != 0)
-		return (EINVAL);
-	return (0);
+	for (int r = 0; r < (int)nitems(fwcam_iidc_rates); r++) {
+		if (fwcam_iidc_rates[r].numerator != fr->numerator ||
+		    fwcam_iidc_rates[r].denominator != fr->denominator ||
+		    !fwcam_rate_ok(sc, sc->cur_mode, r))
+			continue;
+		if (r == (int)sc->cur_framerate)
+			return (0);
+		if (sc->dma_ch >= 0)
+			return (EBUSY);
+		err = fwcam_write_quadlet(sc, IIDC_CUR_V_FRM_RATE,
+		    (uint32_t)r << IIDC_CUR_V_SHIFT);
+		if (err == 0)
+			sc->cur_framerate = r;
+		return (err);
+	}
+	return (EINVAL);
 }
 
 static int
@@ -1311,14 +1231,12 @@ static device_method_t fwcam_methods[] = {
 	/* video(4) interface */
 	DEVMETHOD(video_open,		fwcam_hw_open),
 	DEVMETHOD(video_querycap,	fwcam_hw_querycap),
-	DEVMETHOD(video_enum_format,	fwcam_hw_enum_format),
+	DEVMETHOD(video_enum_mode,	fwcam_hw_enum_mode),
 	DEVMETHOD(video_get_format,	fwcam_hw_get_format),
-	DEVMETHOD(video_try_format,	fwcam_hw_try_format),
 	DEVMETHOD(video_set_format,	fwcam_hw_set_format),
-	DEVMETHOD(video_enum_framesizes, fwcam_hw_enum_framesizes),
-	DEVMETHOD(video_enum_input,	fwcam_hw_enum_input),
-	DEVMETHOD(video_get_input,	fwcam_hw_get_input),
-	DEVMETHOD(video_set_input,	fwcam_hw_set_input),
+	DEVMETHOD(video_enum_frameintervals, fwcam_hw_enum_frameintervals),
+	DEVMETHOD(video_get_parm,	fwcam_hw_get_parm),
+	DEVMETHOD(video_set_parm,	fwcam_hw_set_parm),
 	DEVMETHOD(video_query_control,	fwcam_hw_query_control),
 	DEVMETHOD(video_get_control,	fwcam_hw_get_control),
 	DEVMETHOD(video_set_control,	fwcam_hw_set_control),

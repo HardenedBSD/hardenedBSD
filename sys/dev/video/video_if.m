@@ -1,5 +1,5 @@
 #
-# Copyright (c) 2026 Abdelkader Boudih <freebsd@seuros.com>
+# Copyright (c) 2026 Abdelkader Boudih <seuros@FreeBSD.org>
 #
 # SPDX-License-Identifier: BSD-2-Clause
 #
@@ -23,24 +23,38 @@ CODE {
 	}
 
 	static int
-	video_default_frmsize(device_t dev __unused,
-	    struct video_frmsizeenum *fs __unused)
+	video_default_enum_mode(device_t dev __unused, uint32_t index __unused,
+	    struct video_format *f __unused)
 	{
 
 		return (ENOTTY);
+	}
+
+	static int
+	video_default_enum_format(device_t dev, uint32_t index,
+	    struct video_format *f)
+	{
+
+		return (video_mode_format(dev, index, f));
+	}
+
+	static int
+	video_default_frmsize(device_t dev, struct video_frmsizeenum *fs)
+	{
+
+		return (video_mode_framesize(dev, fs));
+	}
+
+	static int
+	video_default_try_format(device_t dev, struct video_format *f)
+	{
+
+		return (video_mode_find(dev, f, NULL));
 	}
 
 	static int
 	video_default_frmival(device_t dev __unused,
 	    struct video_frmivalenum *fi __unused)
-	{
-
-		return (ENOTTY);
-	}
-
-	static int
-	video_default_format(device_t dev __unused,
-	    struct video_format *fmt __unused)
 	{
 
 		return (ENOTTY);
@@ -55,25 +69,35 @@ CODE {
 	}
 
 	static int
-	video_default_enum_input(device_t dev __unused, uint32_t index __unused,
-	    struct video_input *inp __unused)
+	video_default_enum_input(device_t dev __unused, uint32_t index,
+	    struct video_input *inp)
 	{
 
-		return (ENOTTY);
+		if (index != 0)
+			return (EINVAL);
+		strlcpy(inp->name, "Camera", sizeof(inp->name));
+		inp->type = VIDEO_INPUT_TYPE_CAMERA;
+		return (0);
 	}
 
 	static int
-	video_default_get_input(device_t dev __unused, uint32_t *idx __unused)
+	video_default_get_input(device_t dev __unused, uint32_t *idx)
 	{
 
-		return (ENOTTY);
+		*idx = 0;
+		return (0);
 	}
 
 	static int
-	video_default_set_input(device_t dev __unused, uint32_t idx __unused)
+	video_default_set_input(device_t dev __unused, uint32_t idx)
 	{
 
-		return (ENOTTY);
+		return (idx == 0 ? 0 : EINVAL);
+	}
+
+	static void
+	video_default_buf_queued(device_t dev __unused)
+	{
 	}
 
 	static int
@@ -114,11 +138,19 @@ METHOD int querycap {
 	struct video_caps	*caps;
 };
 
+# One entry per pixelformat and frame size; the format, frame size and
+# try_format defaults are built on it.
+METHOD int enum_mode {
+	device_t		 dev;
+	uint32_t		 index;
+	struct video_format	*format;
+} DEFAULT video_default_enum_mode;
+
 METHOD int enum_format {
 	device_t		 dev;
 	uint32_t		 index;
 	struct video_format	*format;
-};
+} DEFAULT video_default_enum_format;
 
 METHOD int enum_framesizes {
 	device_t			 dev;
@@ -133,7 +165,7 @@ METHOD int enum_frameintervals {
 METHOD int try_format {
 	device_t		 dev;
 	struct video_format	*format;
-} DEFAULT video_default_format;
+} DEFAULT video_default_try_format;
 
 METHOD int set_format {
 	device_t			 dev;
@@ -194,3 +226,9 @@ METHOD int start_stream {
 METHOD void stop_stream {
 	device_t	dev;
 };
+
+# Called with the video lock held when a buffer joins the queue during
+# streaming; must not sleep or call back into video(4).
+METHOD void buf_queued {
+	device_t	dev;
+} DEFAULT video_default_buf_queued;

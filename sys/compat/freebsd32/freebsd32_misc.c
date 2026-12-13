@@ -3846,7 +3846,12 @@ convert_sigevent32(struct sigevent32 *sig32, struct sigevent *sig)
 		/* FALLTHROUGH */
 	case SIGEV_SIGNAL:
 		CP(*sig32, *sig, sigev_signo);
-		PTRIN_CP(*sig32, *sig, sigev_value.sival_ptr);
+		/*
+		 * si_value reaches a 32-bit process through sival_int, which
+		 * is the high word of the union on big endian; copy the value
+		 * there, as siginfo_to_siginfo32() and freebsd32_sigqueue() do.
+		 */
+		CP(*sig32, *sig, sigev_value.sival_int);
 		break;
 	case SIGEV_KEVENT:
 		CP(*sig32, *sig, sigev_notify_kqueue);
