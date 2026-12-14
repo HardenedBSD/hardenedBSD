@@ -18,8 +18,10 @@
 #include <sys/param.h>
 #include <sys/extattr.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 
 #include <atf-c.h>
 #include <err.h>
@@ -33,6 +35,8 @@
 #define	MNT		"mnt"
 #define	FILE1		MNT "/file1"
 #define	FILE2		MNT "/file2"
+#define	SOCK		MNT "/sock"
+#define	CHR		MNT "/chr"
 #define	VALSZ		3000
 #define	FILLSZ		4096
 
@@ -209,11 +213,82 @@ ATF_TC_CLEANUP(replace_fault, tc)
 	unmount_tmpfs();
 }
 
+ATF_TC_WITH_CLEANUP(ro);
+ATF_TC_HEAD(ro, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Attributes cannot be set or deleted on a read-only mount");
+	atf_tc_set_md_var(tc, "require.user", "root");
+}
+ATF_TC_BODY(ro, tc)
+{
+	struct sockaddr_un sa;
+	int s;
+
+	mount_tmpfs("0", "0");
+	create(FILE1);
+	s = socket(PF_LOCAL, SOCK_STREAM, 0);
+	ATF_REQUIRE_MSG(s >= 0, "socket: %s", strerror(errno));
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_LOCAL;
+	strlcpy(sa.sun_path, SOCK, sizeof(sa.sun_path));
+	ATF_REQUIRE_MSG(bind(s, (struct sockaddr *)&sa, SUN_LEN(&sa)) == 0,
+	    "bind: %s", strerror(errno));
+	ATF_REQUIRE(close(s) == 0);
+	ATF_REQUIRE_MSG(extattr_set_file(FILE1, EXTATTR_NAMESPACE_SYSTEM, "a",
+	    val, 1) == 1, "extattr_set_file: %s", strerror(errno));
+	ATF_REQUIRE_MSG(setea(SOCK, "a", 1) == 1,
+	    "extattr_set_file: %s", strerror(errno));
+	ATF_REQUIRE_MSG(tmpfs_nmount(MNT_UPDATE, "ro", NULL, NULL) == 0,
+	    "nmount: %s", errmsg);
+
+	/*
+	 * VOP_ACCESS(VWRITE) fails with EROFS for the user attributes of
+	 * a regular file, but not for the system attributes, which only
+	 * need the privilege, and not for a socket.
+	 */
+	ATF_CHECK_ERRNO(EROFS, extattr_set_file(FILE1,
+	    EXTATTR_NAMESPACE_SYSTEM, "b", val, 1) == -1);
+	ATF_CHECK_ERRNO(EROFS, extattr_delete_file(FILE1,
+	    EXTATTR_NAMESPACE_SYSTEM, "a") == -1);
+	ATF_CHECK_ERRNO(EROFS, setea(SOCK, "b", 1) == -1);
+	ATF_CHECK_ERRNO(EROFS, extattr_delete_file(SOCK,
+	    EXTATTR_NAMESPACE_USER, "a") == -1);
+}
+ATF_TC_CLEANUP(ro, tc)
+{
+	unmount_tmpfs();
+}
+
+ATF_TC_WITH_CLEANUP(device);
+ATF_TC_HEAD(device, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Deleting an attribute of a device node fails with EOPNOTSUPP");
+	atf_tc_set_md_var(tc, "require.user", "root");
+}
+ATF_TC_BODY(device, tc)
+{
+	mount_tmpfs("0", "0");
+	ATF_REQUIRE_MSG(mknod(CHR, S_IFCHR | 0644, makedev(0, 0)) == 0,
+	    "mknod: %s", strerror(errno));
+
+	/* The deletion is retried as VOP_SETEXTATTR() with a NULL uio. */
+	ATF_CHECK_ERRNO(EOPNOTSUPP, extattr_delete_file(CHR,
+	    EXTATTR_NAMESPACE_USER, "a") == -1);
+}
+ATF_TC_CLEANUP(device, tc)
+{
+	unmount_tmpfs();
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, free_node);
 	ATF_TP_ADD_TC(tp, limit_lowered);
 	ATF_TP_ADD_TC(tp, replace_fault);
+	ATF_TP_ADD_TC(tp, ro);
+	ATF_TP_ADD_TC(tp, device);
 
 	return (atf_no_error());
 }
