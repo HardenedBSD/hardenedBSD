@@ -36,12 +36,13 @@
  * SUCH DAMAGE.
  */
 
-#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/ckdint.h>
 #include <sys/conf.h>
-#include <sys/smp.h>
 #include <sys/devctl.h>
 #include <sys/eventhandler.h>
 #include <sys/fcntl.h>
+#include <sys/filedesc.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/ktr.h>
@@ -53,15 +54,14 @@
 #include <sys/namei.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
-#include <sys/filedesc.h>
 #include <sys/reboot.h>
 #include <sys/sbuf.h>
+#include <sys/smp.h>
 #include <sys/stdarg.h>
-#include <sys/syscallsubr.h>
-#include <sys/sysproto.h>
 #include <sys/sx.h>
+#include <sys/syscallsubr.h>
 #include <sys/sysctl.h>
-#include <sys/systm.h>
+#include <sys/sysproto.h>
 #include <sys/taskqueue.h>
 #include <sys/vnode.h>
 #include <vm/uma.h>
@@ -2699,25 +2699,31 @@ vfs_getopt_size(struct vfsoptlist *opts, const char *name, off_t *value)
 	iv = strtoq(opt_value, &vtp, 0);
 	if (vtp == opt_value || (vtp[0] != '\0' && vtp[1] != '\0'))
 		return (EINVAL);
-	if (iv < 0)
+	if (iv < 0 || iv == QUAD_MAX)
 		return (EINVAL);
 	switch (vtp[0]) {
 	case 't': case 'T':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 		/* FALLTHROUGH */
 	case 'g': case 'G':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 		/* FALLTHROUGH */
 	case 'm': case 'M':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 		/* FALLTHROUGH */
 	case 'k': case 'K':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 	case '\0':
 		break;
 	default:
 		return (EINVAL);
 	}
+	if (iv < 0 || iv > OFF_MAX)
+		return (EINVAL);
 	*value = iv;
 
 	return (0);
