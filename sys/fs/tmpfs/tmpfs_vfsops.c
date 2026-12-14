@@ -273,6 +273,15 @@ tmpfs_check_rw_maps(struct mount *mp)
 	return (ca.found);
 }
 
+static u_quad_t
+tmpfs_pages_max(off_t size_max)
+{
+	if (size_max == 0 || size_max > OFF_MAX - PAGE_SIZE ||
+	    (SIZE_MAX < OFF_MAX && size_max / PAGE_SIZE >= SIZE_MAX))
+		return (SIZE_MAX);
+	return (howmany(size_max, PAGE_SIZE));
+}
+
 static int
 tmpfs_rw_to_ro(struct mount *mp)
 {
@@ -316,11 +325,25 @@ out:
 	return (error);
 }
 
-static int
-tmpfs_mount(struct mount *mp)
+static off_t
+tmpfs_nodes_max(u_quad_t pages, off_t nodes_max)
 {
 	const size_t nodes_per_page = howmany(PAGE_SIZE,
 	    sizeof(struct tmpfs_dirent) + sizeof(struct tmpfs_node));
+	off_t res;
+
+	res = nodes_max;
+	if (res <= 3)
+		res = pages < INT_MAX / nodes_per_page ? pages *
+		    nodes_per_page : INT_MAX;
+	if (res > INT_MAX)
+		res = INT_MAX;
+	return (res);
+}
+
+static int
+tmpfs_mount(struct mount *mp)
+{
 	struct tmpfs_mount *tmp;
 	struct tmpfs_node *root;
 	struct vfsoptlist *opts;
@@ -360,10 +383,12 @@ tmpfs_mount(struct mount *mp)
 		    (root_mode & S_IFMT) != (tmp->tm_root->tn_mode & S_IFMT))
 			return (EOPNOTSUPP);
 		if (vfs_getopt_size(opts, "inodes", &nodes_max) == 0 &&
-		    nodes_max != 0 && nodes_max != tmp->tm_nodes_max)
+		    nodes_max != 0 && tmpfs_nodes_max(tmp->tm_pages_max,
+		    nodes_max) != tmp->tm_nodes_max)
 			return (EOPNOTSUPP);
 		if (vfs_getopt_size(opts, "size", &size_max) == 0 &&
-		    size_max != 0 && size_max != tmp->tm_size_max)
+		    size_max != 0 && tmpfs_pages_max(size_max) !=
+		    tmp->tm_pages_max)
 			return (EOPNOTSUPP);
 		if (vfs_getopt_size(opts, "maxfilesize", &maxfilesize) == 0 &&
 		    maxfilesize != 0 && maxfilesize != tmp->tm_maxfilesize)
@@ -439,32 +464,25 @@ tmpfs_mount(struct mount *mp)
 	nomtime = vfs_getopt(opts, "nomtime", NULL, NULL) == 0;
 	pgread = vfs_getopt(opts, "pgread", NULL, NULL) == 0;
 
-	/* Do not allow mounts if we do not have enough memory to preserve
-	 * the minimum reserved pages. */
+	/*
+	 * Do not allow mounts if we do not have enough memory to preserve
+	 * the minimum reserved pages.
+	 */
 	if (tmpfs_mem_avail() < TMPFS_PAGES_MINRESERVED)
 		return (ENOSPC);
 
-	/* Get the maximum number of memory pages this file system is
+	/*
+	 * Get the maximum number of memory pages this file system is
 	 * allowed to use, based on the maximum size the user passed in
 	 * the mount structure.  A value of zero is treated as if the
-	 * maximum available space was requested. */
-	if (size_max == 0 || size_max > OFF_MAX - PAGE_SIZE ||
-	    (SIZE_MAX < OFF_MAX && size_max / PAGE_SIZE >= SIZE_MAX))
-		pages = SIZE_MAX;
-	else {
+	 * maximum available space was requested.
+	 */
+	pages = tmpfs_pages_max(size_max);
+	if (pages != SIZE_MAX)
 		size_max = roundup(size_max, PAGE_SIZE);
-		pages = howmany(size_max, PAGE_SIZE);
-	}
 	MPASS(pages > 0);
 
-	if (nodes_max <= 3) {
-		if (pages < INT_MAX / nodes_per_page)
-			nodes_max = pages * nodes_per_page;
-		else
-			nodes_max = INT_MAX;
-	}
-	if (nodes_max > INT_MAX)
-		nodes_max = INT_MAX;
+	nodes_max = tmpfs_nodes_max(pages, nodes_max);
 	MPASS(nodes_max >= 3);
 
 	/* Allocate the tmpfs mount structure and fill it. */
