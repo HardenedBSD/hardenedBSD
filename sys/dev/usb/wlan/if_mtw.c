@@ -2476,7 +2476,7 @@ mtw_rx_frame(struct mtw_softc *sc, struct mbuf *m, uint32_t dmalen)
 	 */
 	nf = -96;
 	/* Converting dBm to 1/2 dBm; cap at int8_t */
-	rssi = mtw_phy_get_rx_signal(sc, rxwi) - nf;
+	rssi = (mtw_phy_get_rx_signal(sc, rxwi) - nf) * 2;
 	if (rssi > 127)
 		rssi = 127;
 
@@ -2487,8 +2487,8 @@ mtw_rx_frame(struct mtw_softc *sc, struct mbuf *m, uint32_t dmalen)
 		tap->wr_flags = 0;
 		if (flags & MTW_RX_L2PAD)
 			tap->wr_flags |= IEEE80211_RADIOTAP_F_DATAPAD;
-		tap->wr_antsignal = rssi;
 		tap->wr_antenna = 0; /* note: only one antenna */
+		tap->wr_antsignal = (mtw_phy_get_rx_signal(sc, rxwi) - nf);
 		tap->wr_dbm_antsignal = mtw_phy_get_rx_signal(sc, rxwi);
 		tap->wr_rate = 2; /* in case it can't be found below */
 		//MTW_LOCK(sc);
@@ -4154,7 +4154,7 @@ mtw_phy_get_rx_signal(struct mtw_softc *sc, const struct mtw_rxwi *rxwi)
 {
 	int bw = !! (le16toh(rxwi->phy) & MTW_RXWI_RATE_BW);
 	int aux_lna = !! (rxwi->bbp_ant & MTW_RXWI_BBP_ANT_AUX_LNA);
-	uint8_t lna_id = _IEEE80211_SHIFTMASK(rxwi->bbp_gain,
+	uint8_t lna_id = _IEEE80211_MASKSHIFT(rxwi->bbp_gain,
 	    MTW_RXWI_BBP_GAIN_LNA_ID);
 	int val;
 
@@ -4168,7 +4168,7 @@ mtw_phy_get_rx_signal(struct mtw_softc *sc, const struct mtw_rxwi *rxwi)
 	val -= rx_bbp_lna_table[aux_lna][bw][lna_id];
 
 	/* Offset by the provided baseband gain in the RX header. */
-	val -= _IEEE80211_SHIFTMASK(rxwi->bbp_gain,
+	val -= _IEEE80211_MASKSHIFT(rxwi->bbp_gain,
 	    MTW_RXWI_BBP_GAIN_RSSI_VAL);
 
 	/* Offset by the calibrated 2GHz LNA. (Which I guess is in-chip?) */
