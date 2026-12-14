@@ -764,6 +764,8 @@ tmpfs_free_node_locked(struct tmpfs_mount *tmp, struct tmpfs_node *node,
 
 	while ((ea = LIST_FIRST(&node->tn_extattrs)) != NULL) {
 		LIST_REMOVE(ea, ea_extattrs);
+		tmp->tm_ea_memory_inuse -= sizeof(struct tmpfs_extattr) +
+		    ea->ea_namelen + ea->ea_size;
 		tmpfs_extattr_free(ea);
 	}
 
@@ -2329,10 +2331,11 @@ tmpfs_chtimes(struct vnode *vp, struct vattr *vap,
 	acc = mod = NULL;
 	if (vap->va_atime.tv_sec != VNOVAL) {
 		node->tn_accessed = true;
+		node->tn_status |= TMPFS_NODE_CHANGED;
 		acc = &vap->va_atime;
 	}
 	if (vap->va_mtime.tv_sec != VNOVAL) {
-		node->tn_status |= TMPFS_NODE_MODIFIED;
+		node->tn_status |= TMPFS_NODE_MODIFIED | TMPFS_NODE_CHANGED;
 		mod = &vap->va_mtime;
 	}
 	if (vap->va_birthtime.tv_sec != VNOVAL)
