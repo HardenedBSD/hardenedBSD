@@ -176,8 +176,18 @@ gve_up(struct gve_priv *priv)
 
 	GVE_IFACE_LOCK_ASSERT(priv->gve_iface_lock);
 
+	if (gve_get_state_flag(priv, GVE_STATE_FLAG_DETACHING)) {
+		device_printf(priv->dev,
+		    "Cannot bring the iface up when detached\n");
+		return (ENXIO);
+	}
+
+	if ((if_getflags(ifp) & IFF_UP) == 0)
+		return (0);
+
 	if (device_is_attached(priv->dev) == 0) {
-		device_printf(priv->dev, "Cannot bring the iface up when detached\n");
+		device_printf(priv->dev,
+		    "Cannot bring the iface up when detached\n");
 		return (ENXIO);
 	}
 
@@ -199,6 +209,10 @@ gve_up(struct gve_priv *priv)
 		if (err != 0)
 			goto reset;
 	}
+
+	err = gve_setup_queue_irqs(priv);
+	if (err != 0)
+		goto reset;
 
 	err = gve_create_rx_rings(priv);
 	if (err != 0)
@@ -224,17 +238,39 @@ gve_up(struct gve_priv *priv)
 	return (0);
 
 reset:
+	/*
+	 * Best-effort rollback: these commands can fail if the device
+	 * has stopped responding. Clear the flags even then, so that
+	 * they match the taskqueues freed below. A reset normally
+	 * follows and releases the admin queue, which makes the device
+	 * drop its queues and page lists. When called from
+	 * gve_restore() no reset is scheduled, and a flag left set
+	 * would make the next gve_up() skip gve_start_{rx,tx}_ring().
+	 */
+	(void)gve_destroy_tx_rings(priv);
+	gve_clear_state_flag(priv, GVE_STATE_FLAG_TX_RINGS_OK);
+	(void)gve_destroy_rx_rings(priv);
+	gve_clear_state_flag(priv, GVE_STATE_FLAG_RX_RINGS_OK);
+	gve_teardown_queue_irqs(priv);
+	gve_stop_tx_rings(priv);
+	gve_stop_rx_rings(priv);
+	if (gve_is_qpl(priv)) {
+		(void)gve_unregister_qpls(priv);
+		gve_clear_state_flag(priv, GVE_STATE_FLAG_QPLREG_OK);
+	}
 	gve_schedule_reset(priv);
 	return (err);
 }
 
-static void
+static int
 gve_down(struct gve_priv *priv)
 {
+	int err;
+
 	GVE_IFACE_LOCK_ASSERT(priv->gve_iface_lock);
 
 	if (!gve_get_state_flag(priv, GVE_STATE_FLAG_QUEUES_UP))
-		return;
+		return (0);
 
 	gve_stop_tx_timeout_service(priv);
 
@@ -253,25 +289,42 @@ gve_down(struct gve_priv *priv)
 	 */
 	NET_EPOCH_WAIT();
 
-	if (gve_destroy_rx_rings(priv) != 0)
-		goto reset;
+	gve_quiesce_rx_rings(priv);
+	gve_quiesce_tx_rings(priv);
+	gve_mask_all_queue_irqs(priv);
 
-	if (gve_destroy_tx_rings(priv) != 0)
+	/*
+	 * Destroy HW queues before tearing down queue IRQ handlers so any
+	 * MSI-X interrupt raised by the device during queue teardown is caught
+	 * by the registered filter instead of being reported as a stray IRQ.
+	 * Ring taskqueues remain allocated until gve_teardown_queue_irqs()
+	 * synchronously drains any in-flight interrupt filters.
+	 */
+	err = gve_destroy_rx_rings(priv);
+	if (err == 0)
+		err = gve_destroy_tx_rings(priv);
+
+	gve_teardown_queue_irqs(priv);
+
+	gve_stop_rx_rings(priv);
+	gve_stop_tx_rings(priv);
+
+	if (err != 0)
 		goto reset;
 
 	if (gve_is_qpl(priv)) {
-		if (gve_unregister_qpls(priv) != 0)
+		err = gve_unregister_qpls(priv);
+		if (err != 0)
 			goto reset;
 	}
 
-	if (gve_is_gqi(priv))
-		gve_mask_all_queue_irqs(priv);
 	gve_clear_state_flag(priv, GVE_STATE_FLAG_QUEUES_UP);
 	priv->interface_down_cnt++;
-	return;
+	return (0);
 
 reset:
 	gve_schedule_reset(priv);
+	return (err);
 }
 
 int
@@ -281,13 +334,11 @@ gve_adjust_rx_queues(struct gve_priv *priv, uint16_t new_queue_cnt)
 
 	GVE_IFACE_LOCK_ASSERT(priv->gve_iface_lock);
 
-	gve_down(priv);
+	err = gve_down(priv);
+	if (err != 0)
+		return (err);
 
 	if (new_queue_cnt < priv->rx_cfg.num_queues) {
-		/*
-		 * Freeing a ring still preserves its ntfy_id,
-		 * which is needed if we create the ring again.
-		 */
 		gve_free_rx_rings(priv, new_queue_cnt, priv->rx_cfg.num_queues);
 	} else {
 		err = gve_alloc_rx_rings(priv, priv->rx_cfg.num_queues, new_queue_cnt);
@@ -315,13 +366,11 @@ gve_adjust_tx_queues(struct gve_priv *priv, uint16_t new_queue_cnt)
 
 	GVE_IFACE_LOCK_ASSERT(priv->gve_iface_lock);
 
-	gve_down(priv);
+	err = gve_down(priv);
+	if (err != 0)
+		return (err);
 
 	if (new_queue_cnt < priv->tx_cfg.num_queues) {
-		/*
-		 * Freeing a ring still preserves its ntfy_id,
-		 * which is needed if we create the ring again.
-		 */
 		gve_free_tx_rings(priv, new_queue_cnt, priv->tx_cfg.num_queues);
 	} else {
 		err = gve_alloc_tx_rings(priv, priv->tx_cfg.num_queues, new_queue_cnt);
@@ -350,7 +399,9 @@ gve_adjust_ring_sizes(struct gve_priv *priv, uint16_t new_desc_cnt, bool is_rx)
 
 	GVE_IFACE_LOCK_ASSERT(priv->gve_iface_lock);
 
-	gve_down(priv);
+	err = gve_down(priv);
+	if (err != 0)
+		return (err);
 
 	if (is_rx) {
 		gve_free_rx_rings(priv, 0, priv->rx_cfg.num_queues);
@@ -479,9 +530,14 @@ gve_ioctl(if_t ifp, u_long command, caddr_t data)
 		if (if_getmtu(ifp) == ifr->ifr_mtu)
 			break;
 		GVE_IFACE_LOCK_LOCK(priv->gve_iface_lock);
-		gve_down(priv);
-		gve_set_mtu(ifp, ifr->ifr_mtu);
-		rc = gve_up(priv);
+		rc = gve_down(priv);
+		if (rc == 0) {
+			rc = gve_set_mtu(ifp, ifr->ifr_mtu);
+			if (rc == 0)
+				rc = gve_up(priv);
+			else
+				(void)gve_up(priv);
+		}
 		GVE_IFACE_LOCK_UNLOCK(priv->gve_iface_lock);
 		break;
 
@@ -495,7 +551,7 @@ gve_ioctl(if_t ifp, u_long command, caddr_t data)
 		} else {
 			if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0) {
 				GVE_IFACE_LOCK_LOCK(priv->gve_iface_lock);
-				gve_down(priv);
+				rc = gve_down(priv);
 				GVE_IFACE_LOCK_UNLOCK(priv->gve_iface_lock);
 			}
 		}
@@ -505,9 +561,11 @@ gve_ioctl(if_t ifp, u_long command, caddr_t data)
 		if (ifr->ifr_reqcap == if_getcapenable(ifp))
 			break;
 		GVE_IFACE_LOCK_LOCK(priv->gve_iface_lock);
-		gve_down(priv);
-		if_setcapenable(ifp, ifr->ifr_reqcap);
-		rc = gve_up(priv);
+		rc = gve_down(priv);
+		if (rc == 0) {
+			if_setcapenable(ifp, ifr->ifr_reqcap);
+			rc = gve_up(priv);
+		}
 		GVE_IFACE_LOCK_UNLOCK(priv->gve_iface_lock);
 		break;
 
@@ -700,8 +758,6 @@ gve_free_irq_db_array(struct gve_priv *priv)
 static void
 gve_free_rings(struct gve_priv *priv)
 {
-	gve_free_irqs(priv);
-
 	if (priv->tx != NULL) {
 		gve_free_tx_rings(priv, 0, priv->tx_cfg.num_queues);
 		free(priv->tx, M_GVE);
@@ -729,10 +785,6 @@ gve_alloc_rings(struct gve_priv *priv)
 	priv->tx = malloc(sizeof(struct gve_tx_ring) * priv->tx_cfg.max_queues,
 	    M_GVE, M_WAITOK | M_ZERO);
 	err = gve_alloc_tx_rings(priv, 0, priv->tx_cfg.num_queues);
-	if (err != 0)
-		goto abort;
-
-	err = gve_alloc_irqs(priv);
 	if (err != 0)
 		goto abort;
 
@@ -864,7 +916,8 @@ abort:
 void
 gve_schedule_reset(struct gve_priv *priv)
 {
-	if (gve_get_state_flag(priv, GVE_STATE_FLAG_IN_RESET))
+	if (gve_get_state_flag(priv, GVE_STATE_FLAG_IN_RESET) ||
+	    gve_get_state_flag(priv, GVE_STATE_FLAG_DETACHING))
 		return;
 
 	device_printf(priv->dev, "Scheduling reset task!\n");
@@ -875,7 +928,12 @@ gve_schedule_reset(struct gve_priv *priv)
 static void
 gve_destroy(struct gve_priv *priv)
 {
-	gve_down(priv);
+	/*
+	 * Nothing to do on failure: gve_down() has already torn down the
+	 * driver side, and releasing the admin queue below makes the device
+	 * drop its queues and page lists.
+	 */
+	(void)gve_down(priv);
 	gve_deconfigure_and_free_device_resources(priv);
 	gve_release_adminq(priv);
 }
@@ -965,7 +1023,7 @@ gve_handle_reset(struct gve_priv *priv)
 	gve_clear_state_flag(priv, GVE_STATE_FLAG_RX_RINGS_OK);
 	gve_clear_state_flag(priv, GVE_STATE_FLAG_TX_RINGS_OK);
 
-	gve_down(priv);
+	(void)gve_down(priv);
 	gve_clear_device_resources(priv);
 
 	gve_restore(priv);
@@ -979,11 +1037,19 @@ gve_handle_reset(struct gve_priv *priv)
 static void
 gve_handle_link_status(struct gve_priv *priv)
 {
-	uint32_t status = gve_reg_bar_read_4(priv, DEVICE_STATUS);
-	bool link_up = status & GVE_DEVICE_STATUS_LINK_STATUS;
+	uint32_t status;
+	bool link_up;
+
+	GVE_IFACE_LOCK_LOCK(priv->gve_iface_lock);
+
+	if (!gve_get_state_flag(priv, GVE_STATE_FLAG_QUEUES_UP))
+		goto unlock;
+
+	status = gve_reg_bar_read_4(priv, DEVICE_STATUS);
+	link_up = (status & GVE_DEVICE_STATUS_LINK_STATUS) != 0;
 
 	if (link_up == gve_get_state_flag(priv, GVE_STATE_FLAG_LINK_UP))
-		return;
+		goto unlock;
 
 	if (link_up) {
 		if (bootverbose)
@@ -995,13 +1061,21 @@ gve_handle_link_status(struct gve_priv *priv)
 		if_link_state_change(priv->ifp, LINK_STATE_DOWN);
 		gve_clear_state_flag(priv, GVE_STATE_FLAG_LINK_UP);
 	}
+
+unlock:
+	GVE_IFACE_LOCK_UNLOCK(priv->gve_iface_lock);
 }
 
 static void
 gve_service_task(void *arg, int pending)
 {
 	struct gve_priv *priv = (struct gve_priv *)arg;
-	uint32_t status = gve_reg_bar_read_4(priv, DEVICE_STATUS);
+	uint32_t status;
+
+	if (gve_get_state_flag(priv, GVE_STATE_FLAG_DETACHING))
+		return;
+
+	status = gve_reg_bar_read_4(priv, DEVICE_STATUS);
 
 	if (((GVE_DEVICE_STATUS_RESET_MASK & status) != 0) &&
 	    !gve_get_state_flag(priv, GVE_STATE_FLAG_IN_RESET)) {
@@ -1046,6 +1120,43 @@ gve_free_sys_res_mem(struct gve_priv *priv)
 	if (priv->reg_bar != NULL)
 		bus_release_resource(priv->dev, SYS_RES_MEMORY,
 		    rman_get_rid(priv->reg_bar), priv->reg_bar);
+}
+
+static void
+gve_teardown_priv(struct gve_priv *priv)
+{
+	if_t ifp = priv->ifp;
+
+	gve_set_state_flag(priv, GVE_STATE_FLAG_DETACHING);
+
+	if (ifp != NULL)
+		ether_ifdetach(ifp);
+
+	gve_teardown_mgmt_irq(priv);
+	if (priv->service_tq != NULL)
+		taskqueue_drain(priv->service_tq, &priv->service_task);
+
+	GVE_IFACE_LOCK_LOCK(priv->gve_iface_lock);
+	gve_destroy(priv);
+	GVE_IFACE_LOCK_UNLOCK(priv->gve_iface_lock);
+
+	if (priv->service_tq != NULL) {
+		while (taskqueue_cancel(priv->service_tq, &priv->service_task,
+		    NULL))
+			taskqueue_drain(priv->service_tq, &priv->service_task);
+		taskqueue_free(priv->service_tq);
+		priv->service_tq = NULL;
+	}
+
+	gve_free_rings(priv);
+	gve_free_msix(priv);
+	gve_free_sys_res_mem(priv);
+	GVE_IFACE_LOCK_DESTROY(priv->gve_iface_lock);
+
+	if (ifp != NULL) {
+		if_free(ifp);
+		priv->ifp = NULL;
+	}
 }
 
 static int
@@ -1095,6 +1206,10 @@ gve_attach(device_t dev)
 	if (err != 0)
 		goto abort;
 
+	err = gve_alloc_msix(priv);
+	if (err != 0)
+		goto abort;
+
 	err = gve_alloc_and_configure_device_resources(priv);
 	if (err != 0)
 		goto abort;
@@ -1117,18 +1232,20 @@ gve_attach(device_t dev)
 	taskqueue_start_threads(&priv->service_tq, 1, PI_NET, "%s service tq",
 	    device_get_nameunit(priv->dev));
 
-        gve_setup_sysctl(priv);
+	err = gve_setup_mgmt_irq(priv);
+	if (err != 0)
+		goto abort;
+
+	gve_setup_sysctl(priv);
+
+	taskqueue_enqueue(priv->service_tq, &priv->service_task);
 
 	if (bootverbose)
 		device_printf(priv->dev, "Successfully attached %s", GVE_DRIVER_VERSION);
 	return (0);
 
 abort:
-	gve_free_rings(priv);
-	gve_deconfigure_and_free_device_resources(priv);
-	gve_release_adminq(priv);
-	gve_free_sys_res_mem(priv);
-	GVE_IFACE_LOCK_DESTROY(priv->gve_iface_lock);
+	gve_teardown_priv(priv);
 	return (err);
 }
 
@@ -1136,28 +1253,13 @@ static int
 gve_detach(device_t dev)
 {
 	struct gve_priv *priv = device_get_softc(dev);
-	if_t ifp = priv->ifp;
 	int error;
 
 	error = bus_generic_detach(dev);
 	if (error != 0)
 		return (error);
 
-	ether_ifdetach(ifp);
-
-	GVE_IFACE_LOCK_LOCK(priv->gve_iface_lock);
-	gve_destroy(priv);
-	GVE_IFACE_LOCK_UNLOCK(priv->gve_iface_lock);
-
-	gve_free_rings(priv);
-	gve_free_sys_res_mem(priv);
-	GVE_IFACE_LOCK_DESTROY(priv->gve_iface_lock);
-
-	while (taskqueue_cancel(priv->service_tq, &priv->service_task, NULL))
-		taskqueue_drain(priv->service_tq, &priv->service_task);
-	taskqueue_free(priv->service_tq);
-
-	if_free(ifp);
+	gve_teardown_priv(priv);
 	return (0);
 }
 

@@ -282,6 +282,55 @@ ATF_TC_CLEANUP(device, tc)
 	unmount_tmpfs();
 }
 
+ATF_TC_WITH_CLEANUP(overflow);
+ATF_TC_HEAD(overflow, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Setting a value of SSIZE_MAX bytes fails");
+	atf_tc_set_md_var(tc, "require.user", "root");
+}
+ATF_TC_BODY(overflow, tc)
+{
+	mount_tmpfs("0", "4096");
+	create(FILE1);
+
+	/*
+	 * A 64-bit process hits the INT_MAX limit.  For a 32-bit process,
+	 * the charge fails, and on a 32-bit kernel it overflows ssize_t.  The
+	 * value must not be copied in, and nothing must stay charged.
+	 */
+	ATF_CHECK_ERRNO(SSIZE_MAX > INT_MAX ? EINVAL : ENOSPC,
+	    extattr_set_file(FILE1, EXTATTR_NAMESPACE_USER, "a", NULL,
+	    SSIZE_MAX) == -1);
+	ATF_CHECK_MSG(setea(FILE1, "a", VALSZ) == VALSZ,
+	    "extattr_set_file: %s", strerror(errno));
+}
+ATF_TC_CLEANUP(overflow, tc)
+{
+	unmount_tmpfs();
+}
+
+ATF_TC_WITH_CLEANUP(int_max);
+ATF_TC_HEAD(int_max, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Setting a value above INT_MAX bytes fails with EINVAL");
+	atf_tc_set_md_var(tc, "require.user", "root");
+}
+ATF_TC_BODY(int_max, tc)
+{
+	mount_tmpfs("0", "4g");
+	create(FILE1);
+
+	/* easize allows the value, but uiomove() takes int length. */
+	ATF_CHECK_ERRNO(EINVAL, extattr_set_file(FILE1,
+	    EXTATTR_NAMESPACE_USER, "a", NULL, (size_t)INT_MAX + 1) == -1);
+}
+ATF_TC_CLEANUP(int_max, tc)
+{
+	unmount_tmpfs();
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, free_node);
@@ -289,6 +338,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, replace_fault);
 	ATF_TP_ADD_TC(tp, ro);
 	ATF_TP_ADD_TC(tp, device);
+	ATF_TP_ADD_TC(tp, overflow);
+	ATF_TP_ADD_TC(tp, int_max);
 
 	return (atf_no_error());
 }
