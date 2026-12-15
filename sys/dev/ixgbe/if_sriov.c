@@ -2160,6 +2160,12 @@ ixgbe_initialize_iov(struct ixgbe_softc *sc)
 	vt_ctl |= (sc->pool << IXGBE_VT_CTL_POOL_SHIFT);
 	IXGBE_WRITE_REG(hw, IXGBE_VT_CTL, vt_ctl);
 
+	/*
+	 * Reset clears the pool selection for RAR[0].  Program the pool
+	 * and address together so the switch delivers VF unicast to the PF.
+	 */
+	ixgbe_set_rar(hw, 0, hw->mac.addr, sc->pool, IXGBE_RAH_AV);
+
 	for (i = 0; i < sc->num_vfs; i++) {
 		if (ixgbe_init_vf(sc, &sc->vfs[i]) != IXGBE_SUCCESS)
 			device_printf(sc->dev,
