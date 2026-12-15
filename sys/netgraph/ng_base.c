@@ -66,7 +66,6 @@
 
 #include <machine/stack.h>
 
-#include <net/netisr.h>
 #include <net/vnet.h>
 
 #include <netgraph/ng_message.h>
@@ -245,7 +244,6 @@ int	ng_path2noderef(node_p here, const char *path,
 int	ng_make_node(const char *type, node_p *nodepp);
 int	ng_path_parse(char *addr, char **node, char **path, char **hook);
 void	ng_rmnode(node_p node, hook_p dummy1, void *dummy2, int dummy3);
-void	ng_unname(node_p node);
 
 /* Our own netgraph malloc type */
 MALLOC_DEFINE(M_NETGRAPH, "netgraph", "netgraph structures and ctrl messages");
@@ -254,8 +252,6 @@ static MALLOC_DEFINE(M_NETGRAPH_HOOK, "netgraph_hook",
     "netgraph hook structures");
 static MALLOC_DEFINE(M_NETGRAPH_NODE, "netgraph_node",
     "netgraph node structures");
-static MALLOC_DEFINE(M_NETGRAPH_ITEM, "netgraph_item",
-    "netgraph item structures");
 
 /* Should not be visible outside this file */
 
@@ -773,8 +769,6 @@ ng_rmnode(node_p node, hook_p dummy1, void *dummy2, int dummy3)
 		NG_NODE_UNREF(node);
 	}
 
-	ng_unname(node); /* basically a NOP these days */
-
 	/*
 	 * Remove extra reference, possibly the last
 	 * Possible other holders of references may include
@@ -914,7 +908,7 @@ ng_name2noderef(node_p here, const char *name)
 {
 	node_p node;
 	ng_ID_t temp;
-	int	hash;
+	uint32_t hash;
 
 	/* "." means "this node" */
 	if (strcmp(name, ".") == 0) {
@@ -928,8 +922,9 @@ ng_name2noderef(node_p here, const char *name)
 	}
 
 	/* Find node by name. */
-	hash = hash32_str(name, HASHINIT) & V_ng_name_hmask;
+	hash = hash32_str(name, HASHINIT);
 	NAMEHASH_RLOCK();
+	hash &= V_ng_name_hmask;
 	LIST_FOREACH(node, &V_ng_name_hash[hash], nd_nodes)
 		if (NG_NODE_IS_VALID(node) &&
 		    (strcmp(NG_NODE_NAME(node), name) == 0)) {
@@ -963,15 +958,6 @@ ng_decodeidname(const char *name)
 		return ((ng_ID_t)0);
 
 	return ((ng_ID_t)val);
-}
-
-/*
- * Remove a name from a node. This should only be called
- * when shutting down and removing the node.
- */
-void
-ng_unname(node_p node)
-{
 }
 
 /*
@@ -1031,7 +1017,7 @@ ng_ID_rehash(void)
 			LIST_INSERT_HEAD(&new[hash], node, nd_idnodes);
 		}
 
-	hashdestroy(V_ng_ID_hash, M_NETGRAPH_NODE, V_ng_name_hmask);
+	hashdestroy(V_ng_ID_hash, M_NETGRAPH_NODE, V_ng_ID_hmask);
 	V_ng_ID_hash = new;
 	V_ng_ID_hmask = hmask;
 }
@@ -2635,27 +2621,31 @@ ng_generic_msg(node_p here, item_p item, hook_p lasthook)
 
 		/* Cycle through the linked list of hooks */
 		ni->hooks = 0;
+		TOPOLOGY_RLOCK();
 		LIST_FOREACH(hook, &here->nd_hooks, hk_hooks) {
 			struct linkinfo *const link = &hl->link[ni->hooks];
+			hook_p peer;
+			node_p peernode;
 
-			if (ni->hooks >= nhooks) {
-				log(LOG_ERR, "%s: number of %s changed\n",
-				    __func__, "hooks");
+			if (ni->hooks >= nhooks)
 				break;
-			}
 			if (NG_HOOK_NOT_VALID(hook))
 				continue;
+			peer = NG_HOOK_PEER(hook);
+			if (NG_HOOK_NOT_VALID(peer))
+				continue;
+			peernode = NG_HOOK_NODE(peer);
 			strcpy(link->ourhook, NG_HOOK_NAME(hook));
-			strcpy(link->peerhook, NG_PEER_HOOK_NAME(hook));
-			if (NG_PEER_NODE_NAME(hook)[0] != '\0')
+			strcpy(link->peerhook, NG_HOOK_NAME(peer));
+			if (NG_NODE_HAS_NAME(peernode))
 				strcpy(link->nodeinfo.name,
-				    NG_PEER_NODE_NAME(hook));
-			strcpy(link->nodeinfo.type,
-			   NG_PEER_NODE(hook)->nd_type->name);
-			link->nodeinfo.id = ng_node2ID(NG_PEER_NODE(hook));
-			link->nodeinfo.hooks = NG_PEER_NODE(hook)->nd_numhooks;
+				    NG_NODE_NAME(peernode));
+			strcpy(link->nodeinfo.type, peernode->nd_type->name);
+			link->nodeinfo.id = ng_node2ID(peernode);
+			link->nodeinfo.hooks = peernode->nd_numhooks;
 			ni->hooks++;
 		}
+		TOPOLOGY_RUNLOCK();
 		break;
 	    }
 
@@ -3194,7 +3184,6 @@ VNET_SYSUNINIT(vnet_netgraph_uninit, SI_SUB_NETGRAPH, SI_ORDER_FIRST,
 
 /*
  * Handle loading and unloading for this code.
- * The only thing we need to link into is the NETISR strucure.
  */
 static int
 ngb_mod_event(module_t mod, int event, void *data)
