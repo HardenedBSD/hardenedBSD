@@ -85,10 +85,17 @@ mlx5e_alloc_rx_wqe(struct mlx5e_rq *rq,
 	for (i = 1; i != nsegs; i++) {
 		wqe->data[i].addr = cpu_to_be64(segs[i].ds_addr);
 		wqe->data[i].byte_count = cpu_to_be32(segs[i].ds_len);
+		/*
+		 * This entry may have terminated the previous mapping of this
+		 * reused WQE. Restore the normal memory key for active entries.
+		 */
+		wqe->data[i].lkey = wqe->data[0].lkey;
 	}
 	for (; i < rq->nsegs; i++) {
 		wqe->data[i].addr = 0;
 		wqe->data[i].byte_count = 0;
+		wqe->data[i].lkey = rq->channel->priv->mdev->
+		    special_contexts.terminate_scatter_list_mkey;
 	}
 
 	rq->mbuf[ix].mbuf = mb;
@@ -265,6 +272,7 @@ mlx5e_mbuf_tstmp(struct mlx5e_priv *priv, uint64_t hw_tstmp)
 	uint64_t rt_cur_to_prev, res_ivl, res_hi, res_lo, res_hi_modulo, res;
 	uint64_t hw_clk_div;
 	u_int gen;
+	bool sub;
 
 	do {
 		cp = &priv->clbr_points[priv->clbr_curr];
@@ -307,7 +315,18 @@ mlx5e_mbuf_tstmp(struct mlx5e_priv *priv, uint64_t hw_tstmp)
 	 */
 	rt_cur_to_prev = dcp.base_curr - dcp.base_prev;
 	hw_clk_div = dcp.clbr_hw_curr - dcp.clbr_hw_prev;
-	hw_clocks = hw_tstmp - dcp.clbr_hw_prev;
+
+	/*
+	 * RX completion might be processed more than one calibration
+	 * interval after the hardware stamped it.
+	 */
+	if (__predict_false(hw_tstmp < dcp.clbr_hw_prev)) {
+		sub = true;
+		hw_clocks = dcp.clbr_hw_prev - hw_tstmp;
+	} else {
+		sub = false;
+		hw_clocks = hw_tstmp - dcp.clbr_hw_prev;
+	}
 	/* Take out the whole calibration intervals */
 	res_ivl = (hw_clocks / hw_clk_div) * rt_cur_to_prev;
 	hw_clocks %= hw_clk_div;
@@ -325,7 +344,10 @@ mlx5e_mbuf_tstmp(struct mlx5e_priv *priv, uint64_t hw_tstmp)
 	/* Recombine the three */
 	res = res_ivl + (res_hi << MLX5E_TSTMP_SPLIT) + res_lo;
 	/* And now add in the base time to get to the real timestamp */
-	res += dcp.base_prev;
+	if (__predict_false(sub))
+		res = dcp.base_prev - res;
+	else
+		res += dcp.base_prev;
 	return (res);
 }
 
