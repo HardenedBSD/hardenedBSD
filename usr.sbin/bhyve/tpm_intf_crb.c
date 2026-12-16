@@ -183,8 +183,24 @@ struct tpm_crb {
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
 	bool closing;
+	bool warned_locality;
+	uint32_t warned_regs;	/* one bit per control area dword */
 };
+static_assert(offsetof(struct tpm_crb_regs, data_buffer) / sizeof(uint32_t) <=
+    sizeof(((struct tpm_crb *)NULL)->warned_regs) * NBBY,
+    "warned_regs is too small for the control area");
 
+/*
+ * Complete a command that cannot be executed.  As QEMU does, report a fatal
+ * TPM error through tpmSts, which stays set until the TPM is reset, instead of
+ * leaving the start bit set forever.  Called with the CRB mutex held.
+ */
+static void
+tpm_crb_cmd_failed(struct tpm_crb *const crb)
+{
+	crb->regs.ctrl_sts.tpm_sts = true;
+	crb->regs.ctrl_start.start = false;
+}
 
 static void *
 tpm_crb_thread(void *const arg)
@@ -193,14 +209,9 @@ tpm_crb_thread(void *const arg)
 
 	pthread_mutex_lock(&crb->mutex);
 	for (;;) {
-		/*
-		 * We're releasing the lock after wake up. Therefore, we have to
-		 * check the closing condition before and after going to sleep.
-		 */
-		if (crb->closing)
-			break;
-
-		pthread_cond_wait(&crb->cond, &crb->mutex);
+		/* Sleep until the guest starts a command or we are closing. */
+		while (!crb->closing && !crb->regs.ctrl_start.start)
+			pthread_cond_wait(&crb->cond, &crb->mutex);
 
 		if (crb->closing)
 			break;
@@ -217,7 +228,8 @@ tpm_crb_thread(void *const arg)
 		     TPM_CRB_DATA_BUFFER_ADDRESS + TPM_CRB_DATA_BUFFER_SIZE)) {
 			warnx("%s: invalid cmd [%16lx/%8x] outside of TPM "
 			    "buffer", __func__, cmd_addr, cmd_size);
-			break;
+			tpm_crb_cmd_failed(crb);
+			continue;
 		}
 
 		if ((rsp_addr < TPM_CRB_DATA_BUFFER_ADDRESS) ||
@@ -227,7 +239,8 @@ tpm_crb_thread(void *const arg)
 		     TPM_CRB_DATA_BUFFER_ADDRESS + TPM_CRB_DATA_BUFFER_SIZE)) {
 			warnx("%s: invalid rsp [%16lx/%8x] outside of TPM "
 			    "buffer", __func__, rsp_addr, rsp_size);
-			break;
+			tpm_crb_cmd_failed(crb);
+			continue;
 		}
 
 		const uint64_t cmd_off = cmd_addr - TPM_CRB_DATA_BUFFER_ADDRESS;
@@ -241,7 +254,8 @@ tpm_crb_thread(void *const arg)
 			    "%s: invalid cmd [%16lx, %16lx] --> [%16lx, %16lx]\n\r",
 			    __func__, cmd_addr, cmd_addr + cmd_size, rsp_addr,
 			    rsp_addr + rsp_size);
-			break;
+			tpm_crb_cmd_failed(crb);
+			continue;
 		}
 
 		uint8_t cmd[TPM_CRB_DATA_BUFFER_SIZE];
@@ -255,7 +269,8 @@ tpm_crb_thread(void *const arg)
 		if (be32toh(req->len) < sizeof (struct tpm_cmd_hdr) ||
 		    be32toh(req->len) > cmd_size) {
 			warnx("%s: invalid TPM request header", __func__);
-			break;
+			tpm_crb_cmd_failed(crb);
+			continue;
 		}
 
 		/*
@@ -321,9 +336,25 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 	crb = arg1;
 
 	off = addr - TPM_CRB_ADDRESS;
-	if (off > TPM_CRB_REGS_SIZE || off + size > TPM_CRB_REGS_SIZE) {
-		return (EINVAL);
+
+	/*
+	 * Only locality 0 is implemented.  Reading the others as zero leaves
+	 * tpmRegValidSts clear in TPM_LOC_STATE.
+	 */
+	if (off >= TPM_CRB_REGS_SIZE) {
+		if (!crb->warned_locality) {
+			crb->warned_locality = true;
+			warnx("%s: %s to unimplemented locality %u, reporting "
+			    "it as unavailable", __func__,
+			    (dir == MEM_F_READ) ? "read" : "write",
+			    (unsigned)(off / TPM_CRB_REGS_SIZE));
+		}
+		if (dir == MEM_F_READ)
+			*val = 0;
+		return (0);
 	}
+	if (off + size > TPM_CRB_REGS_SIZE)
+		return (EINVAL);
 
 	shift = 8 * (off & 3);
 	ptr = (uint8_t *)&crb->regs + off;
@@ -436,10 +467,22 @@ tpm_crb_mem_handler(struct vcpu *vcpu __unused, const int dir,
 		default:
 			/*
 			 * The other fields are either readonly or we do not
-			 * support writing them.
+			 * support writing them.  The data buffer case covers
+			 * every offset from data_buffer on: reaching default
+			 * there means the switch is wrong, and dropping the
+			 * write would corrupt a TPM command.
 			 */
-			error = EINVAL;
-			goto err_out;
+			if (off >= offsetof(struct tpm_crb_regs, data_buffer)) {
+				error = EINVAL;
+				goto err_out;
+			}
+			if ((crb->warned_regs & (1u << (off >> 2))) == 0) {
+				crb->warned_regs |= 1u << (off >> 2);
+				warnx("%s: ignoring write to unimplemented "
+				    "register @ %16lx [size = %d]", __func__,
+				    addr, size);
+			}
+			break;
 		}
 	}
 
@@ -578,8 +621,10 @@ tpm_crb_deinit(void *sc)
 
 	crb = sc;
 
+	pthread_mutex_lock(&crb->mutex);
 	crb->closing = true;
 	pthread_cond_signal(&crb->cond);
+	pthread_mutex_unlock(&crb->mutex);
 	pthread_join(crb->thread, NULL);
 
 	pthread_cond_destroy(&crb->cond);

@@ -80,6 +80,7 @@
 #include "mem.h"
 #include "pci_emul.h"
 #include "snapshot.h"
+#include "tpm_device.h"
 
 #include <libxo/xo.h>
 #include <ucl.h>
@@ -657,12 +658,16 @@ static int
 vm_snapshot_mem_part(const int snapfd, const size_t foff, void *src,
 		     const size_t len, const size_t totalmem, const bool op_wr)
 {
-	int rc;
+	int error, rc;
 	size_t part_done, todo, rem;
 	ssize_t done;
 	bool show_progress;
 	pthread_t spinner_th;
-	struct spinner_info *si;
+	struct spinner_info si = {
+		.crtval = &part_done,
+		.maxval = foff + len,
+		.total = totalmem,
+	};
 
 	if (lseek(snapfd, foff, SEEK_SET) < 0) {
 		perror("Failed to change file offset");
@@ -675,15 +680,10 @@ vm_snapshot_mem_part(const int snapfd, const size_t foff, void *src,
 
 	part_done = foff;
 	rem = len;
+	error = 0;
 
 	if (show_progress) {
-		si = &(struct spinner_info) {
-			.crtval = &part_done,
-			.maxval = foff + len,
-			.total = totalmem
-		};
-
-		rc = pthread_create(&spinner_th, 0, snapshot_spinner_cb, si);
+		rc = pthread_create(&spinner_th, 0, snapshot_spinner_cb, &si);
 		if (rc) {
 			perror("Unable to create spinner thread");
 			show_progress = false;
@@ -701,8 +701,12 @@ vm_snapshot_mem_part(const int snapfd, const size_t foff, void *src,
 		else
 			done = read(snapfd, src, todo);
 		if (done < 0) {
-			perror("Failed to write in file");
-			return (-1);
+			if (op_wr)
+				perror("Failed to write to file");
+			else
+				perror("Failed to read from file");
+			error = -1;
+			break;
 		}
 
 		src = (uint8_t *)src + done;
@@ -711,12 +715,14 @@ vm_snapshot_mem_part(const int snapfd, const size_t foff, void *src,
 	}
 
 	if (show_progress) {
+		if (error != 0)
+			pthread_cancel(spinner_th);
 		rc = pthread_join(spinner_th, NULL);
 		if (rc)
 			perror("Unable to end spinner thread");
 	}
 
-	return (0);
+	return (error);
 }
 
 static size_t
@@ -1097,6 +1103,11 @@ vm_can_snapshot_devices(void)
 			    pdi->pi_name);
 			return (false);
 		}
+	}
+
+	if (!tpm_can_snapshot()) {
+		EPRINTLN("tpm does not support checkpointing");
+		return (false);
 	}
 
 	return (true);
