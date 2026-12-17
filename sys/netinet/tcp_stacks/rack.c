@@ -17520,6 +17520,9 @@ rack_get_pacing_delay(struct tcp_rack *rack, struct tcpcb *tp, uint32_t len, str
 			 */
 			goto old_method;
 		}
+		if (rate_wanted == 0) {
+			goto old_method;
+		}
 		rack_rate_cap_bw(rack, &rate_wanted, &capped);
 		/* We need to account for all the overheads */
 		segs = (len + segsiz - 1) / segsiz;
@@ -23338,6 +23341,10 @@ rack_process_option(struct tcpcb *tp, struct tcp_rack *rack, int sopt_name,
 			error = EBUSY;
 			break;
 		}
+		if (optval == 0) {
+			error = EINVAL;
+			break;
+		}
 		rack->r_ctl.rc_fixed_pacing_rate_rec = optval;
 		if (rack->r_ctl.rc_fixed_pacing_rate_ca == 0)
 			rack->r_ctl.rc_fixed_pacing_rate_ca = optval;
@@ -23368,6 +23375,10 @@ rack_process_option(struct tcpcb *tp, struct tcp_rack *rack, int sopt_name,
 			error = EBUSY;
 			break;
 		}
+		if (optval == 0) {
+			error = EINVAL;
+			break;
+		}
 		rack->r_ctl.rc_fixed_pacing_rate_ss = optval;
 		if (rack->r_ctl.rc_fixed_pacing_rate_ca == 0)
 			rack->r_ctl.rc_fixed_pacing_rate_ca = optval;
@@ -23396,6 +23407,10 @@ rack_process_option(struct tcpcb *tp, struct tcp_rack *rack, int sopt_name,
 			 * way.
 			 */
 			error = EBUSY;
+			break;
+		}
+		if (optval == 0) {
+			error = EINVAL;
 			break;
 		}
 		rack->r_ctl.rc_fixed_pacing_rate_ca = optval;
