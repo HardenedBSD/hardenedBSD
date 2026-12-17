@@ -55,6 +55,8 @@
 #include <netinet6/nd6.h>
 #include <netinet6/scope6_var.h>
 
+#include <security/mac/mac_framework.h>
+
 #if defined(SCTP) || defined(SCTP_SUPPORT)
 #include <netinet/sctp_crc32.h>
 #endif
@@ -100,19 +102,25 @@ struct mbuf*
 ip6_tryforward(struct mbuf *m)
 {
 	struct sockaddr_in6 dst;
-	struct in6_addr odst;
+	struct in6_addr in_src, in_dst;	/* before the inbound hooks */
+	struct in6_addr odst;		/* before the outbound hooks */
 	struct nhop_object *nh;
 	struct m_tag *fwd_tag;
 	struct ip6_hdr *ip6;
 	struct ifnet *rcvif;
+	struct mbuf *mcopy = NULL;
 	uint32_t plen;
 	int error;
 
 	/*
 	 * Fallback conditions to ip6_input for slow path processing.
+	 * As in ip_tryforward(), this includes packets received on a
+	 * loopback interface: this host routed them there, and their
+	 * destination may be an address in another FIB.
 	 */
 	ip6 = mtod(m, struct ip6_hdr *);
 	if ((m->m_flags & (M_BCAST | M_MCAST)) != 0 ||
+	    (m->m_pkthdr.rcvif->if_flags & IFF_LOOPBACK) != 0 ||
 	    ip6->ip6_nxt == IPPROTO_HOPOPTS ||
 	    IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst) ||
 	    IN6_IS_ADDR_LINKLOCAL(&ip6->ip6_dst) ||
@@ -121,7 +129,7 @@ ip6_tryforward(struct mbuf *m)
 	    IN6_IS_ADDR_UNSPECIFIED(&ip6->ip6_src) ||
 	    IN6_IS_ADDR_LOOPBACK(&ip6->ip6_dst) ||
 	    IN6_IS_ADDR_LOOPBACK(&ip6->ip6_src) ||
-	    in6_localip_fib(&ip6->ip6_dst, M_GETFIB(m)))
+	    in6_fibhasaddr(M_GETFIB(m), &ip6->ip6_dst))
 		return (m);
 	/*
 	 * Check that the amount of data in the buffers
@@ -157,6 +165,8 @@ ip6_tryforward(struct mbuf *m)
 	dst.sin6_family = AF_INET6;
 	dst.sin6_len = sizeof(dst);
 	dst.sin6_addr = ip6->ip6_dst;
+	in_src = ip6->ip6_src;
+	in_dst = ip6->ip6_dst;
 
 	/*
 	 * Incoming packet firewall processing.
@@ -193,8 +203,17 @@ ip6_tryforward(struct mbuf *m)
 		bcopy((fwd_tag + 1), &dst, sizeof(dst));
 		m->m_flags &= ~M_IP6_NEXTHOP;
 		m_tag_delete(m, fwd_tag);
-	} else {
-		/* Update dst since pfil could change it */
+	} else if (!IN6_ARE_ADDR_EQUAL(&dst.sin6_addr, &ip6->ip6_dst)) {
+		/*
+		 * A hook rewrote the destination (pf rdr).  If it is now one
+		 * of our addresses, ip6_input() delivers the packet; the
+		 * route to a local address would send it out the loopback
+		 * interface instead.
+		 */
+		if (in6_fibhasaddr(M_GETFIB(m), &ip6->ip6_dst)) {
+			m->m_flags |= M_FASTFWD_OURS;
+			return (m);
+		}
 		dst.sin6_addr = ip6->ip6_dst;
 	}
 passin:
@@ -229,15 +248,8 @@ passin:
 		in6_ifstat_inc(rcvif, ifs6_in_noroute);
 		goto dropin;
 	}
-	if (!PFIL_HOOKED_OUT(V_inet6_pfil_head)) {
-		if (m->m_pkthdr.len > nh->nh_mtu) {
-			in6_ifstat_inc(nh->nh_ifp, ifs6_in_toobig);
-			icmp6_error(m, ICMP6_PACKET_TOO_BIG, 0, nh->nh_mtu);
-			m = NULL;
-			goto dropout;
-		}
+	if (!PFIL_HOOKED_OUT(V_inet6_pfil_head))
 		goto passout;
-	}
 
 	/*
 	 * Outgoing packet firewall processing.
@@ -253,17 +265,6 @@ passin:
 		 */
 		return (NULL);
 	default:
-		goto dropout;
-	}
-
-	/*
-	 * We used slow path processing for packets with scoped addresses.
-	 * So, scope checks aren't needed here.
-	 */
-	if (m->m_pkthdr.len > nh->nh_mtu) {
-		in6_ifstat_inc(nh->nh_ifp, ifs6_in_toobig);
-		icmp6_error(m, ICMP6_PACKET_TOO_BIG, 0, nh->nh_mtu);
-		m = NULL;
 		goto dropout;
 	}
 
@@ -297,8 +298,14 @@ passin:
 			bcopy((fwd_tag + 1), &dst, sizeof(dst));
 			m->m_flags &= ~M_IP6_NEXTHOP;
 			m_tag_delete(m, fwd_tag);
-		} else
+		} else {
+			/* As after the inbound hooks. */
+			if (in6_fibhasaddr(M_GETFIB(m), &ip6->ip6_dst)) {
+				m->m_flags |= M_FASTFWD_OURS;
+				return (m);
+			}
 			dst.sin6_addr = ip6->ip6_dst;
+		}
 		/*
 		 * Redo route lookup with new destination address
 		 */
@@ -308,6 +315,27 @@ passin:
 		}
 	}
 passout:
+	/* The route the packet leaves by: an outbound hook may have changed it. */
+	if (m->m_pkthdr.len > nh->nh_mtu) {
+		in6_ifstat_inc(nh->nh_ifp, ifs6_in_toobig);
+		icmp6_error(m, ICMP6_PACKET_TOO_BIG, 0, nh->nh_mtu);
+		m = NULL;
+		goto dropout;
+	}
+
+	/*
+	 * A packet leaving through the interface it arrived on could have
+	 * gone to the next hop directly, so keep a copy to send its source a
+	 * redirect.  Not when the route came from a redirect, nor when a
+	 * packet filter rewrote the addresses or chose the next hop: the
+	 * packets must then keep coming through us.
+	 */
+	if (nh->nh_ifp == rcvif && V_ip6_sendredirects &&
+	    (nh->nh_flags & NHF_REDIRECT) == 0 &&
+	    IN6_ARE_ADDR_EQUAL(&dst.sin6_addr, &in_dst) &&
+	    IN6_ARE_ADDR_EQUAL(&ip6->ip6_src, &in_src))
+		mcopy = m_copym(m, 0, imin(m->m_pkthdr.len, ICMPV6_PLD_MAXLEN),
+		    M_NOWAIT);
 
 	/*
 	 * If TCP/UDP header still needs a valid checksum and interface will not
@@ -332,6 +360,14 @@ passout:
 	}
 #endif
 
+#ifdef MAC
+	/*
+	 * With redirects enabled, ip6_forward() used to send these packets
+	 * through nd6_output_ifp().  Preserve its transmit labeling.
+	 */
+	if (V_ip6_sendredirects)
+		mac_netinet6_nd6_send(nh->nh_ifp, m);
+#endif
 	m_clrprotoflags(m);	/* Avoid confusing lower layers. */
 	IP_PROBE(send, NULL, NULL, ip6, nh->nh_ifp, NULL, ip6);
 
@@ -342,9 +378,14 @@ passout:
 	if (error != 0) {
 		in6_ifstat_inc(nh->nh_ifp, ifs6_out_discard);
 		IP6STAT_INC(ip6s_cantforward);
+		m_freem(mcopy);
 	} else {
 		in6_ifstat_inc(nh->nh_ifp, ifs6_out_forward);
 		IP6STAT_INC(ip6s_forward);
+		if (mcopy != NULL) {
+			IP6STAT_INC(ip6s_redirectsent);
+			icmp6_redirect_output(mcopy, nh);
+		}
 	}
 	return (NULL);
 dropin:
@@ -355,5 +396,6 @@ dropout:
 drop:
 	if (m != NULL)
 		m_freem(m);
+	m_freem(mcopy);
 	return (NULL);
 }

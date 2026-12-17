@@ -318,6 +318,14 @@ generic_netmap_register(struct netmap_adapter *na, int enable)
 	}
 
 	if (na->active_fds == 0) {
+#ifdef NM_GENERIC_MAX_BUF_SIZE
+		if (NETMAP_BUF_SIZE(na) > NM_GENERIC_MAX_BUF_SIZE) {
+			nm_prerr("%s: buf size %u exceeds emulated mode max %d",
+			    na->name, NETMAP_BUF_SIZE(na),
+			    NM_GENERIC_MAX_BUF_SIZE);
+			return (EINVAL);
+		}
+#endif
 		nm_prinf("Emulated adapter for %s activated", na->name);
 		/* Do all memory allocations when (na->active_fds == 0), to
 		 * simplify error management. */
@@ -412,10 +420,10 @@ catch_rx:
 	nm_os_catch_rx(gna, 0);
 free_tx_pools:
 	for_each_tx_kring(r, kring, na) {
-		mtx_destroy(&kring->tx_event_lock);
 		if (kring->tx_pool == NULL) {
 			continue;
 		}
+		mtx_destroy(&kring->tx_event_lock);
 		nm_os_free(kring->tx_pool);
 		kring->tx_pool = NULL;
 	}
