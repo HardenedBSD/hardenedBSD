@@ -30,6 +30,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -420,6 +421,62 @@ ATF_TC_BODY(abort, tc)
 
 }
 
+/*
+ * Check for input on embryonic socket when the listener is closed.
+ */
+ATF_TC(listener_closed);
+ATF_TC_HEAD(listener_closed, tc)
+{
+	atf_tc_set_md_var(tc, "require.kmods", "accf_data");
+}
+ATF_TC_BODY(listener_closed, tc)
+{
+	struct accept_filter_arg afa = {
+		.af_name = "dataready"
+	};
+	struct sockaddr_in sin;
+	int l, s;
+
+	l = listensock(&sin);
+	accfon(l, &afa);
+	s = clientsock(&sin);
+	ATF_REQUIRE_ERRNO(EAGAIN, accept(l, NULL, 0) == -1);
+	close(l);
+	usleep(100000);
+	ATF_REQUIRE(sigaction(SIGPIPE,
+	    &(struct sigaction){ .sa_handler = SIG_IGN }, NULL) == 0);
+	ATF_REQUIRE_ERRNO(EPIPE, usend(s, "foo", sizeof("foo")) == -1);
+}
+
+/*
+ * Check for listening socket overflow.
+ */
+ATF_TC(listener_overflow);
+ATF_TC_HEAD(listener_overflow, tc)
+{
+	atf_tc_set_md_var(tc, "require.kmods", "accf_data");
+}
+ATF_TC_BODY(listener_overflow, tc)
+{
+	struct accept_filter_arg afa = {
+		.af_name = "dataready"
+	};
+	struct sockaddr_in sin;
+#define	NSOCK	5
+	int l, s[NSOCK];
+
+	ATF_REQUIRE(sigaction(SIGPIPE,
+	    &(struct sigaction){ .sa_handler = SIG_IGN }, NULL) == 0);
+
+	l = listensock(&sin);
+	accfon(l, &afa);
+	ATF_REQUIRE(listen(l, 2) == 0);
+
+	for (u_int i = 0; i < NSOCK; i++)
+		s[i] = clientsock(&sin);
+	ATF_REQUIRE_ERRNO(EPIPE, usend(s[0], "foo", sizeof("foo")) == -1);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, data);
@@ -429,6 +486,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, tls);
 	ATF_TP_ADD_TC(tp, change);
 	ATF_TP_ADD_TC(tp, abort);
+	ATF_TP_ADD_TC(tp, listener_closed);
+	ATF_TP_ADD_TC(tp, listener_overflow);
 
 	return (atf_no_error());
 }
