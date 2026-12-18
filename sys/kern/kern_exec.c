@@ -479,6 +479,7 @@ do_execve(struct thread *td, struct image_args *args, struct mac *mac_p,
 	struct vnode *oldtextdvp, *newtextdvp;
 	char *oldbinname, *newbinname;
 	bool credential_changing;
+	bool textvp_installed;
 #ifdef MAC
 	struct label *interpvplabel = NULL;
 	bool will_transition;
@@ -526,6 +527,7 @@ do_execve(struct thread *td, struct image_args *args, struct mac *mac_p,
 	imgp->td = td;
 	imgp->attr = &attr;
 	imgp->args = args;
+	textvp_installed = false;
 	oldcred = p->p_ucred;
 	orig_osrel = p->p_osrel;
 	orig_fctl0 = p->p_fctl0;
@@ -1054,6 +1056,7 @@ interpret:
 	oldbinname = p->p_binname;
 	p->p_binname = newbinname;
 	newbinname = NULL;
+	textvp_installed = true;
 
 #ifdef KDTRACE_HOOKS
 	/*
@@ -1120,7 +1123,9 @@ interpret:
 #endif
 
 	/* Set values passed into the program in registers. */
-	(*p->p_sysent->sv_setregs)(td, imgp, stack_base);
+	error = (*p->p_sysent->sv_setregs)(td, imgp, stack_base);
+	if (error != 0)
+		goto exec_fail_dealloc;
 
 	VOP_UPDATE_ATIME(imgp->vp, NULL);
 
@@ -1141,7 +1146,11 @@ exec_fail_dealloc:
 			VOP_CLOSE(imgp->vp, FREAD, td->td_ucred, td);
 		if (imgp->textset)
 			VOP_UNSET_TEXT_CHECKED(imgp->vp);
-		if (error != 0)
+		/*
+		 * Once installed, p_textvp owns the reference taken by
+		 * namei(), even if the exec fails after that.
+		 */
+		if (error != 0 && !textvp_installed)
 			vput(imgp->vp);
 		else
 			VOP_UNLOCK(imgp->vp);

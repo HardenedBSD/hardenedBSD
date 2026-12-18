@@ -417,7 +417,7 @@ exec_splitlock(struct thread *td)
 /*
  * Reset registers to default values on exec.
  */
-void
+int
 exec_setregs(struct thread *td, struct image_params *imgp, uintptr_t stack)
 {
 	struct trapframe *regs;
@@ -458,6 +458,7 @@ exec_setregs(struct thread *td, struct image_params *imgp, uintptr_t stack)
 	 * clean FP state if it uses the FPU again.
 	 */
 	fpstate_drop(td);
+	return (0);
 }
 
 int

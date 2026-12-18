@@ -113,6 +113,10 @@
 	/* Restore the saved x0 & x1 and save them */
 	ldp	x2,  x3,  [sp], #(2 * 8)
 	stp	x2,  x3,  [x0, #(HYPCTX_GPR_X0 + (0 * 8))]
+
+	/* Save guest tpidr_el1 in hypctx */
+	mrs	x2, tpidr_el1
+	str	x2, [x0, #HYPCTX_TPIDR_EL1]
 .endm
 
 .macro	restore_guest_registers
@@ -182,6 +186,10 @@ hyp_vectors:
 	mov	x9, #VTTBR_HOST
 	msr	vttbr_el2, x9
 
+	/* Restore host TPIDR_EL1 */
+	ldr	x9, [sp, #(18 * 8)] /* Saved host pcpup (from x18) */
+	msr	tpidr_el1, x9
+
 #ifdef VMM_VHE
 	/* Restore the previously saved vbar */
 	ldr x9, [sp, #(31 * 8)]
@@ -239,8 +247,30 @@ hyp_vectors:
 #endif /* !VMM_VHE */
 .endm
 
+.macro try_fixup_sync_excp fault, fixup
+	stp	x0, x1, [sp, #-16]!
+
+	/* Check if we faulted on the fault address */
+	mrs	x0, elr_el2
+	adrp	x1, \fault
+	add	x1, x1, :lo12:\fault
+	cmp	x0, x1
+	b.ne	.Lno_fixup\@
+
+	/* Redirect ERET to the fixup */
+	adrp	x0, \fixup
+	add	x0, x0, :lo12:\fixup
+	msr	elr_el2, x0
+
+	ldp	x0, x1, [sp], #16
+	ERET
+
+.Lno_fixup\@:
+	ldp	x0, x1, [sp], #16
+.endm
 
 LENTRY(handle_el2_el2h_sync)
+	try_fixup_sync_excp VMM_HYP_FUNC(at_fault), VMM_HYP_FUNC(at_fixup)
 	handle_el2_excp #EXCP_TYPE_EL2_SYNC
 LEND(handle_el2_el2h_sync)
 
@@ -341,6 +371,9 @@ ENTRY(VMM_HYP_FUNC(do_call_guest))
 
 	save_host_registers
 
+	/* Load in guest TPIDR_EL1 */
+	ldr	x10, [x0, #HYPCTX_TPIDR_EL1]
+
 #ifdef VMM_VHE
 	/* Store VBAR in a free stack slot */
 	mrs	x9, vbar_el1
@@ -353,6 +386,8 @@ ENTRY(VMM_HYP_FUNC(do_call_guest))
 	isb
 #endif
 
+	/* Now that we have private EL2 vectors, set TPIDR */
+	msr	tpidr_el1, x10
 	restore_guest_registers
 
 	/* Enter guest */

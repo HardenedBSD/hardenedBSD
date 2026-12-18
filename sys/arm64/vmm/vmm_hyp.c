@@ -354,9 +354,9 @@ static void
 vmm_hyp_reg_store_special(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 {
 	/* Store the special to from the trapframe */
-	hypctx_write_sys_reg(hypctx, HOST_SP_EL1, READ_SPECIALREG(sp_el1));
-	hypctx_write_sys_reg(hypctx, HOST_ELR_EL2, READ_SPECIALREG(elr_el2));
-	hypctx_write_sys_reg(hypctx, HOST_SPSR_EL2, READ_SPECIALREG(spsr_el2));
+	hypctx_write_sys_reg(hypctx, SP_EL2, READ_SPECIALREG(sp_el1));
+	hypctx_write_sys_reg(hypctx, PC, READ_SPECIALREG(elr_el2));
+	hypctx_write_sys_reg(hypctx, CPSR, READ_SPECIALREG(spsr_el2));
 
 	if (guest) {
 		hypctx_write_sys_reg(hypctx, HOST_ESR_EL2,
@@ -371,7 +371,6 @@ vmm_hyp_reg_store_special(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 	hypctx_write_sys_reg(hypctx, SP_EL0, READ_SPECIALREG(sp_el0));
 	hypctx_write_sys_reg(hypctx, TPIDR_EL0, READ_SPECIALREG(tpidr_el0));
 	hypctx_write_sys_reg(hypctx, TPIDRRO_EL0, READ_SPECIALREG(tpidrro_el0));
-	hypctx_write_sys_reg(hypctx, TPIDR_EL1, READ_SPECIALREG(tpidr_el1));
 
 	hypctx_write_sys_reg(hypctx, ACTLR_EL1, READ_SPECIALREG(actlr_el1));
 	hypctx_write_sys_reg(hypctx, CSSELR_EL1, READ_SPECIALREG(csselr_el1));
@@ -474,7 +473,6 @@ vmm_hyp_reg_restore_special(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 	WRITE_SPECIALREG(sp_el0, hypctx_read_sys_reg(hypctx, SP_EL0));
 	WRITE_SPECIALREG(tpidr_el0, hypctx_read_sys_reg(hypctx, TPIDR_EL0));
 	WRITE_SPECIALREG(tpidrro_el0, hypctx_read_sys_reg(hypctx, TPIDRRO_EL0));
-	WRITE_SPECIALREG(tpidr_el1, hypctx_read_sys_reg(hypctx, TPIDR_EL1));
 
 	WRITE_SPECIALREG(actlr_el1, hypctx_read_sys_reg(hypctx, ACTLR_EL1));
 	WRITE_SPECIALREG(csselr_el1, hypctx_read_sys_reg(hypctx, CSSELR_EL1));
@@ -527,9 +525,9 @@ vmm_hyp_reg_restore_special(struct hypctx *hypctx, struct hyp *hyp, bool guest)
 	    hypctx_read_sys_reg(hypctx, HOST_VMPIDR_EL2));
 
 	/* Load the special regs from the trapframe */
-	WRITE_SPECIALREG(sp_el1, hypctx_read_sys_reg(hypctx, HOST_SP_EL1));
-	WRITE_SPECIALREG(elr_el2, hypctx_read_sys_reg(hypctx, HOST_ELR_EL2));
-	WRITE_SPECIALREG(spsr_el2, hypctx_read_sys_reg(hypctx, HOST_SPSR_EL2));
+	WRITE_SPECIALREG(sp_el1, hypctx_read_sys_reg(hypctx, SP_EL2));
+	WRITE_SPECIALREG(elr_el2, hypctx_read_sys_reg(hypctx, PC));
+	WRITE_SPECIALREG(spsr_el2, hypctx_read_sys_reg(hypctx, CPSR));
 }
 
 static void
@@ -942,13 +940,12 @@ VMM_HYP_FUNC(handle_sync_exit)(struct hypctx *hypctx)
 	spsr = READ_SPECIALREG(spsr_el2);
 	par = READ_SPECIALREG(par_el1);
 
-	/*
-	 * TODO: There is a risk the at instruction could cause an
-	 * exception here. We should handle it & return a failure.
-	 */
-	s1e1r = arm64_address_translate_s1e1r(far);
+	/* TODO: Use s1e1a if FEAT_ATS1A is available */
+	s1e1r = vmm_protected_at(s1e1r, far, at_fault, at_fixup);
 
-	if (PAR_SUCCESS(s1e1r)) {
+	if (s1e1r == VMM_AT_FAULT_MARKER) {
+		ret = EXCP_TYPE_WIDE_REENTER;
+	} else if (PAR_SUCCESS(s1e1r)) {
 		hpfar = (s1e1r & PAR_PA_MASK) >> PAR_PA_SHIFT;
 		hpfar <<= HPFAR_EL2_FIPA_SHIFT;
 		hypctx_write_sys_reg(hypctx, HOST_HPFAR_EL2, hpfar);
@@ -1045,6 +1042,9 @@ VMM_HYP_FUNC(s2_tlbi_range)(uint64_t vttbr, vm_offset_t sva, vm_offset_t eva,
 	uint64_t host_vttbr;
 #ifdef VMM_VHE
 	uint64_t host_hcr;
+	register_t daif;
+
+	daif = intr_disable();
 #endif
 
 	dsb(ishst);
@@ -1098,12 +1098,21 @@ VMM_HYP_FUNC(s2_tlbi_range)(uint64_t vttbr, vm_offset_t sva, vm_offset_t eva,
 	/* Switch back to the host vttbr */
 	WRITE_SPECIALREG(vttbr_el2, host_vttbr);
 	isb();
+
+#ifdef VMM_VHE
+	intr_restore(daif);
+#endif
 }
 
 VMM_STATIC void
 VMM_HYP_FUNC(s2_tlbi_all)(uint64_t vttbr)
 {
 	uint64_t host_vttbr;
+#ifdef VMM_VHE
+	register_t daif;
+
+	daif = intr_disable();
+#endif
 
 	dsb(ishst);
 
@@ -1120,4 +1129,8 @@ VMM_HYP_FUNC(s2_tlbi_all)(uint64_t vttbr)
 	/* Switch back t othe host vttbr */
 	WRITE_SPECIALREG(vttbr_el2, host_vttbr);
 	isb();
+
+#ifdef VMM_VHE
+	intr_restore(daif);
+#endif
 }
