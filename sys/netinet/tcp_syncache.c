@@ -617,7 +617,8 @@ syncache_lookup(struct in_conninfo *inc, struct syncache_head **schp)
  * If required send a challenge ACK.
  */
 void
-syncache_chkrst(struct in_conninfo *inc, struct tcphdr *th, uint16_t port)
+syncache_chkrst(struct in_conninfo *inc, struct tcpopt *to,
+    struct tcphdr *th, struct mbuf *m, uint16_t port)
 {
 	struct syncache *sc;
 	struct syncache_head *sch;
@@ -644,6 +645,35 @@ syncache_chkrst(struct in_conninfo *inc, struct tcphdr *th, uint16_t port)
 		TCPSTAT_INC(tcps_badrst);
 		goto done;
 	}
+
+#if defined(IPSEC_SUPPORT) || defined(TCP_SIGNATURE)
+	/*
+	 * If listening socket requested TCP digests, check that
+	 * received RST has a signature and it is correct.
+	 * If not, drop the RST and leave sc entry in the cache,
+	 * because a SYN with a correct signature was received.
+	 */
+	if (sc->sc_flags & SCF_SIGNATURE) {
+		if ((to->to_flags & TOF_SIGNATURE) == 0) {
+			/* No signature */
+			if ((s = tcp_log_addrs(inc, th, NULL, NULL)))
+				log(LOG_DEBUG, "%s; %s: Segment "
+				    "rejected, MD5 signature wasn't "
+				    "provided.\n", s, __func__);
+			TCPSTAT_INC(tcps_sig_err_nosigopt);
+			goto done;
+		}
+		if (!TCPMD5_ENABLED() ||
+		    TCPMD5_INPUT(m, th, to->to_signature) != 0) {
+			/* Doesn't match or no SA */
+			if ((s = tcp_log_addrs(inc, th, NULL, NULL)))
+				log(LOG_DEBUG, "%s; %s: Segment "
+				    "rejected, MD5 signature doesn't "
+				    "match.\n", s, __func__);
+			goto done;
+		}
+	}
+#endif /* TCP_SIGNATURE */
 
 	/* The remote UDP encaps port does not match. */
 	if (sc->sc_port != port) {
@@ -1961,10 +1991,6 @@ syncache_respond(struct syncache *sc, int flags)
 			}
 			if (sc->sc_flags & SCF_SACK)
 				to.to_flags |= TOF_SACKPERM;
-#if defined(IPSEC_SUPPORT) || defined(TCP_SIGNATURE)
-			if (sc->sc_flags & SCF_SIGNATURE)
-				to.to_flags |= TOF_SIGNATURE;
-#endif
 			if (sc->sc_tfo_cookie) {
 				to.to_flags |= TOF_FASTOPEN;
 				to.to_tfo_len = TCP_FASTOPEN_COOKIE_LEN;
@@ -1973,6 +1999,10 @@ syncache_respond(struct syncache *sc, int flags)
 				sc->sc_tfo_cookie = NULL;
 			}
 		}
+#if defined(IPSEC_SUPPORT) || defined(TCP_SIGNATURE)
+		if (sc->sc_flags & SCF_SIGNATURE)
+			to.to_flags |= TOF_SIGNATURE;
+#endif
 		if (sc->sc_flags & SCF_TIMESTAMP) {
 			to.to_tsval = sc->sc_tsoff + tcp_ts_getticks();
 			to.to_tsecr = sc->sc_tsreflect;

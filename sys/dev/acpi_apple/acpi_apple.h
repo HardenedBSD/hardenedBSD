@@ -122,13 +122,17 @@ struct apple_bl_hw {
 	uint32_t		commit;
 };
 
+struct acpi_apple_gmux {
+	u_int			refs;		/* ACPI_SERIAL(apple) */
+};
+
 struct acpi_apple_softc {
 	device_t		dev;
 	ACPI_HANDLE		handle;
 	enum acpi_apple_mode	mode;
 
 	/* Backlight */
-	struct mtx		bl_mtx;		/* protects hw access + cache */
+	struct sx		bl_lock;	/* protects hw access + cache */
 	struct cdev		*bl_cdev;
 	ACPI_HANDLE		bl_acpi_lcd;	/* _BCM/_BQC LCD, NULL=none */
 	const struct apple_bl_hw *bl_hw;
@@ -136,6 +140,8 @@ struct acpi_apple_softc {
 	uint16_t		bl_gmux_base;	/* GMUX I/O port base, 0=none */
 	void			*bl_gmux_mmio;	/* GMUX MMIO base, NULL=none */
 	uint8_t			bl_gmux_type;	/* GMUX_TYPE_* */
+	struct acpi_apple_gmux	bl_gmux;
+	struct intr_config_hook	bl_hook;
 	uint32_t		bl_max;
 	uint32_t		bl_brightness;	/* cached percent 0..100 */
 };
@@ -146,7 +152,7 @@ void	acpi_apple_platform_detach(struct acpi_apple_softc *sc);
 
 /* acpi_apple_bl.c */
 int	acpi_apple_backlight_attach(struct acpi_apple_softc *sc);
-void	acpi_apple_backlight_detach(struct acpi_apple_softc *sc);
+int	acpi_apple_backlight_detach(struct acpi_apple_softc *sc);
 void	acpi_apple_backlight_restore(void);
 void	acpi_apple_backlight_off(void);
 int	acpi_apple_bl_update_status(device_t dev,
