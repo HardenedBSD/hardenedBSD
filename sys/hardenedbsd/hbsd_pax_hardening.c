@@ -255,12 +255,26 @@ pax_hardening_init_prison(struct prison *pr, struct vfsoptlist *opts)
 		    pr_p->pr_hbsd.hardening.harden_shm;
 		error = pax_handle_prison_param(opts, "hardening.harden_rtld",
 		    &(pr->pr_hbsd.hardening.harden_rtld));
+		if (error) {
+			return (error);
+		}
 		error = pax_handle_prison_param(opts, "hardening.harden_tty",
 		    &(pr->pr_hbsd.hardening.harden_tty));
+		if (error) {
+			return (error);
+		}
 		error = pax_handle_prison_param(opts, "hardening.harden_shm",
 		    &(pr->pr_hbsd.hardening.harden_shm));
+		if (error) {
+			return (error);
+		}
 		error = pax_handle_prison_param(opts, "hardening.prohibit_ptrace_capsicum",
 		    &(pr->pr_hbsd.hardening.prohibit_ptrace_capsicum));
+		if (error) {
+			return (error);
+		}
+		error = pax_handle_prison_param(opts, "hardening.prohibit_ptrace_syscall",
+		    &(pr->pr_hbsd.hardening.prohibit_ptrace_syscall));
 	}
 
 	return (error);
