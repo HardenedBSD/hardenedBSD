@@ -249,6 +249,7 @@ static int	bwn_dma_allocringmemory(struct bwn_dma_ring *);
 static void	bwn_dma_setup(struct bwn_dma_ring *);
 static void	bwn_dma_free_ringmemory(struct bwn_dma_ring *);
 static void	bwn_dma_cleanup(struct bwn_dma_ring *);
+static void	bwn_dma_tx_drop(struct bwn_dma_ring *);
 static void	bwn_dma_free_descbufs(struct bwn_dma_ring *);
 static int	bwn_dma_tx_reset(struct bwn_mac *, uint16_t, int);
 static void	bwn_dma_rx(struct bwn_dma_ring *);
@@ -1000,6 +1001,7 @@ bwn_start(struct bwn_softc *sc)
 			continue;
 		}
 		wh = mtod(m, struct ieee80211_frame *);
+		ieee80211_output_seqno_assign(ni, -1, m);
 		if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
 			k = ieee80211_crypto_encap(ni, m);
 			if (k == NULL) {
@@ -1070,8 +1072,6 @@ bwn_tx_start(struct bwn_softc *sc, struct ieee80211_node *ni, struct mbuf *m)
 		m_freem(m);
 		return (ENXIO);
 	}
-
-	ieee80211_output_seqno_assign(ni, -1, m);
 
 	error = (mac->mac_flags & BWN_MAC_FLAG_DMA) ?
 	    bwn_dma_tx_start(mac, ni, &m) : bwn_pio_tx_start(mac, ni, &m);
@@ -1163,6 +1163,18 @@ bwn_pio_select(struct bwn_mac *mac, uint8_t prio)
 	if ((mac->mac_flags & BWN_MAC_FLAG_WME) == 0)
 		return (&mac->mac_method.pio.wme[WME_AC_BE]);
 
+	if (prio >= WME_NUM_AC) {
+		static struct timeval lasterr;
+		static int curpps;
+
+		/* Never return NULL here; callers dereference the queue. */
+		if (ppsratecheck(&lasterr, &curpps, 1))
+			device_printf(mac->mac_sc->sc_dev,
+			    "%s: invalid WME AC %u, using BE\n", __func__,
+			    prio);
+		prio = WME_AC_BE;
+	}
+
 	switch (prio) {
 	case 0:
 		return (&mac->mac_method.pio.wme[WME_AC_BE]);
@@ -1186,7 +1198,7 @@ bwn_dma_tx_start(struct bwn_mac *mac, struct ieee80211_node *ni,
 	struct bwn_dma *dma = &mac->mac_method.dma;
 	struct bwn_dma_ring *dr = bwn_dma_select(mac, M_WME_GETAC(*mp));
 	struct bwn_dmadesc_generic *desc;
-	struct bwn_dmadesc_meta *mt;
+	struct bwn_dmadesc_meta *mt, *hmt = NULL, *bmt = NULL;
 	struct bwn_softc *sc = mac->mac_sc;
 	struct mbuf *m;
 	uint8_t *txhdr_cache = (uint8_t *)dr->dr_txhdr_cache;
@@ -1216,6 +1228,7 @@ bwn_dma_tx_start(struct bwn_mac *mac, struct ieee80211_node *ni,
 		    __func__, error);
 		goto fail;
 	}
+	hmt = mt;
 	bus_dmamap_sync(dr->dr_txring_dtag, mt->mt_dmap,
 	    BUS_DMASYNC_PREWRITE);
 	dr->setdesc(dr, desc, mt->mt_paddr, BWN_HDRSIZE(mac), 1, 0, 0);
@@ -1228,6 +1241,7 @@ bwn_dma_tx_start(struct bwn_mac *mac, struct ieee80211_node *ni,
 	    mt->mt_islast == 1, ("%s:%d: fail", __func__, __LINE__));
 	mt->mt_m = m;
 	mt->mt_ni = ni;
+	bmt = mt;
 
 	error = bus_dmamap_load_mbuf(dma->txbuf_dtag, mt->mt_dmap, m,
 	    bwn_dma_buf_addr, &mt->mt_paddr, BUS_DMA_NOWAIT);
@@ -1269,6 +1283,16 @@ bwn_dma_tx_start(struct bwn_mac *mac, struct ieee80211_node *ni,
 	dr->start_transfer(dr, bwn_dma_nextslot(dr, slot));
 	return (0);
 fail:
+	/*
+	 * The caller frees the mbuf: don't leave it (or the node) in the
+	 * ring, where bwn_dma_tx_drop() would complete it a second time.
+	 */
+	if (hmt != NULL)
+		bus_dmamap_unload(dr->dr_txring_dtag, hmt->mt_dmap);
+	if (bmt != NULL) {
+		bmt->mt_m = NULL;
+		bmt->mt_ni = NULL;
+	}
 	dr->dr_curslot = backup[0];
 	dr->dr_usedslot = backup[1];
 	return (error);
@@ -1849,6 +1873,8 @@ bwn_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 		return (ENOBUFS);
 	}
 
+	ieee80211_output_seqno_assign(ni, -1, m);
+
 	error = bwn_tx_start(sc, ni, m);
 	if (error == 0)
 		sc->sc_watchdog_timer = 5;
@@ -1977,6 +2003,7 @@ bwn_set_channel(struct ieee80211com *ic)
 		goto fail;
 	bwn_mac_suspend(mac);
 	bwn_set_txretry(mac, BWN_RETRY_SHORT, BWN_RETRY_LONG);
+	bwn_set_slot_time(mac, IEEE80211_GET_SLOTTIME(ic));
 	chan = ieee80211_chan2ieee(ic, ic->ic_curchan);
 	if (chan != phy->chan)
 		bwn_switch_channel(mac, chan);
@@ -2212,7 +2239,7 @@ bwn_core_init(struct bwn_mac *mac)
 {
 	struct bwn_softc *sc = mac->mac_sc;
 	uint64_t hf;
-	int error;
+	int error, i;
 
 	KASSERT(mac->mac_status == BWN_MAC_STATUS_UNINIT,
 	    ("%s:%d: fail", __func__, __LINE__));
@@ -2236,6 +2263,9 @@ bwn_core_init(struct bwn_mac *mac)
 	mac->mac_stats.link_noise = -95;
 	mac->mac_reason_intr = 0;
 	bzero(mac->mac_reason, sizeof(mac->mac_reason));
+	atomic_store_32(&mac->mac_reason_intr_pend, 0);
+	for (i = 0; i < N(mac->mac_reason_pend); i++)
+		atomic_store_32(&mac->mac_reason_pend[i], 0);
 	mac->mac_intr_mask = BWN_INTR_MASKTEMPLATE;
 #ifdef BWN_DEBUG
 	if (sc->sc_debug & BWN_DEBUG_XMIT)
@@ -3342,17 +3372,59 @@ bwn_dma_free_ringmemory(struct bwn_dma_ring *dr)
 	    dr->dr_ring_dmap);
 }
 
+/*
+ * The TX engine of the ring has been reset: the hardware will never report
+ * the frames that are still queued.  Complete them as failed now, while
+ * their nodes (and vap) still exist, and mark the ring empty.
+ */
+static void
+bwn_dma_tx_drop(struct bwn_dma_ring *dr)
+{
+	struct bwn_dma *dma = &dr->dr_mac->mac_method.dma;
+	struct bwn_dmadesc_generic *desc;
+	struct bwn_dmadesc_meta *meta, *hmeta;
+	int i;
+
+	BWN_ASSERT_LOCKED(dr->dr_mac->mac_sc);
+
+	for (i = 0; i < dr->dr_numslots; i++) {
+		dr->getdesc(dr, i, &desc, &meta);
+		if (meta->mt_txtype != BWN_DMADESC_METATYPE_BODY ||
+		    meta->mt_m == NULL)
+			continue;
+		/* Each frame is a header slot followed by its body slot. */
+		dr->getdesc(dr, (i + dr->dr_numslots - 1) % dr->dr_numslots,
+		    &desc, &hmeta);
+		if (hmeta->mt_txtype == BWN_DMADESC_METATYPE_HEADER)
+			bus_dmamap_unload(dr->dr_txring_dtag, hmeta->mt_dmap);
+		bus_dmamap_unload(dma->txbuf_dtag, meta->mt_dmap);
+		ieee80211_tx_complete(meta->mt_ni, meta->mt_m, 1);
+		meta->mt_m = NULL;
+		meta->mt_ni = NULL;
+	}
+	dr->dr_usedslot = 0;
+	dr->dr_curslot = -1;
+	dr->dr_stop = 0;
+}
+
 static void
 bwn_dma_cleanup(struct bwn_dma_ring *dr)
 {
+	int error;
 
 	if (dr->dr_tx) {
-		bwn_dma_tx_reset(dr->dr_mac, dr->dr_base, dr->dr_type);
+		error = bwn_dma_tx_reset(dr->dr_mac, dr->dr_base, dr->dr_type);
 		if (dr->dr_type == BHND_DMA_ADDR_64BIT) {
 			BWN_DMA_WRITE(dr, BWN_DMA64_TXRINGLO, 0);
 			BWN_DMA_WRITE(dr, BWN_DMA64_TXRINGHI, 0);
 		} else
 			BWN_DMA_WRITE(dr, BWN_DMA32_TXRING, 0);
+		/*
+		 * If the engine did not stop it may still read the queued
+		 * frames: leave them in the ring rather than free them.
+		 */
+		if (error == 0)
+			bwn_dma_tx_drop(dr);
 	} else {
 		bwn_dma_rx_reset(dr->dr_mac, dr->dr_base, dr->dr_type);
 		if (dr->dr_type == BHND_DMA_ADDR_64BIT) {
@@ -5032,7 +5104,8 @@ bwn_intr(void *arg)
 {
 	struct bwn_mac *mac = arg;
 	struct bwn_softc *sc = mac->mac_sc;
-	uint32_t reason;
+	uint32_t reason, dmar[5];
+	int i;
 
 	if (mac->mac_status < BWN_MAC_STATUS_STARTED ||
 	    (sc->sc_flags & BWN_FLAG_INVALID))
@@ -5048,22 +5121,30 @@ bwn_intr(void *arg)
 		return (FILTER_HANDLED);
 	DPRINTF(sc, BWN_DEBUG_INTR, "%s: reason=0x%08x\n", __func__, reason);
 
-	mac->mac_reason[0] = BWN_READ_4(mac, BWN_DMA0_REASON) & 0x0001dc00;
-	mac->mac_reason[1] = BWN_READ_4(mac, BWN_DMA1_REASON) & 0x0000dc00;
-	mac->mac_reason[2] = BWN_READ_4(mac, BWN_DMA2_REASON) & 0x0000dc00;
-	mac->mac_reason[3] = BWN_READ_4(mac, BWN_DMA3_REASON) & 0x0001dc00;
-	mac->mac_reason[4] = BWN_READ_4(mac, BWN_DMA4_REASON) & 0x0000dc00;
+	dmar[0] = BWN_READ_4(mac, BWN_DMA0_REASON) & 0x0001dc00;
+	dmar[1] = BWN_READ_4(mac, BWN_DMA1_REASON) & 0x0000dc00;
+	dmar[2] = BWN_READ_4(mac, BWN_DMA2_REASON) & 0x0000dc00;
+	dmar[3] = BWN_READ_4(mac, BWN_DMA3_REASON) & 0x0001dc00;
+	dmar[4] = BWN_READ_4(mac, BWN_DMA4_REASON) & 0x0000dc00;
 	BWN_WRITE_4(mac, BWN_INTR_REASON, reason);
-	BWN_WRITE_4(mac, BWN_DMA0_REASON, mac->mac_reason[0]);
-	BWN_WRITE_4(mac, BWN_DMA1_REASON, mac->mac_reason[1]);
-	BWN_WRITE_4(mac, BWN_DMA2_REASON, mac->mac_reason[2]);
-	BWN_WRITE_4(mac, BWN_DMA3_REASON, mac->mac_reason[3]);
-	BWN_WRITE_4(mac, BWN_DMA4_REASON, mac->mac_reason[4]);
+	BWN_WRITE_4(mac, BWN_DMA0_REASON, dmar[0]);
+	BWN_WRITE_4(mac, BWN_DMA1_REASON, dmar[1]);
+	BWN_WRITE_4(mac, BWN_DMA2_REASON, dmar[2]);
+	BWN_WRITE_4(mac, BWN_DMA3_REASON, dmar[3]);
+	BWN_WRITE_4(mac, BWN_DMA4_REASON, dmar[4]);
 
 	/* Disable interrupts. */
 	BWN_WRITE_4(mac, BWN_INTR_MASK, 0);
 
-	mac->mac_reason_intr = reason;
+	/*
+	 * The filter can run again before bwn_intrtask() has run (the
+	 * reason registers latch even while the mask is 0).  Accumulate the
+	 * reasons; overwriting them would lose events that were already
+	 * acknowledged in the hardware.
+	 */
+	for (i = 0; i < 5; i++)
+		atomic_set_32(&mac->mac_reason_pend[i], dmar[i]);
+	atomic_set_32(&mac->mac_reason_intr_pend, reason);
 
 	BWN_BARRIER(mac, 0, 0, BUS_SPACE_BARRIER_READ|BUS_SPACE_BARRIER_WRITE);
 
@@ -5086,8 +5167,13 @@ bwn_intrtask(void *arg, int npending)
 		return;
 	}
 
-	for (i = 0; i < N(mac->mac_reason); i++)
+	mac->mac_reason_intr =
+	    atomic_readandclear_32(&mac->mac_reason_intr_pend);
+	for (i = 0; i < N(mac->mac_reason); i++) {
+		mac->mac_reason[i] =
+		    atomic_readandclear_32(&mac->mac_reason_pend[i]);
 		merged |= mac->mac_reason[i];
+	}
 
 	if (mac->mac_reason_intr & BWN_INTR_MAC_TXERR)
 		device_printf(sc->sc_dev, "MAC trans error\n");
@@ -5148,10 +5234,15 @@ bwn_intrtask(void *arg, int npending)
 	KASSERT(!(mac->mac_reason[4] & BWN_DMAINTR_RX_DONE), ("%s", __func__));
 	KASSERT(!(mac->mac_reason[5] & BWN_DMAINTR_RX_DONE), ("%s", __func__));
 
-	if (mac->mac_reason_intr & BWN_INTR_TX_OK) {
-		bwn_intr_txeof(mac);
+	if (mac->mac_reason_intr & BWN_INTR_TX_OK)
 		tx = 1;
-	}
+	/*
+	 * Always look at the TX status FIFO (a single register read when it
+	 * is empty).  A TX status was seen waiting there with no TX_OK left
+	 * in the reason register; it then stayed unprocessed until the next
+	 * transmission raised another interrupt.
+	 */
+	bwn_intr_txeof(mac);
 
 	BWN_WRITE_4(mac, BWN_INTR_MASK, mac->mac_intr_mask);
 
@@ -5585,13 +5676,13 @@ bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot)
 	len = le16toh(rxhdr->frame_len);
 	if (len <= 0) {
 		counter_u64_add(sc->sc_ic.ic_ierrors, 1);
+		m_freem(m);
 		return;
 	}
 	if (bwn_dma_check_redzone(dr, m)) {
 		device_printf(sc->sc_dev, "redzone error.\n");
-		bwn_dma_set_redzone(dr, m);
-		bus_dmamap_sync(dma->rxbuf_dtag, meta->mt_dmap,
-		    BUS_DMASYNC_PREWRITE);
+		counter_u64_add(sc->sc_ic.ic_ierrors, 1);
+		m_freem(m);
 		return;
 	}
 	if (len > dr->dr_rx_bufsize) {
@@ -5610,6 +5701,7 @@ bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot)
 		device_printf(sc->sc_dev, "too small buffer "
 		       "(len %u buffer %u dropped %d)\n",
 		       len, dr->dr_rx_bufsize, cnt);
+		m_freem(m);
 		return;
 	}
 
@@ -5626,6 +5718,7 @@ bwn_dma_rxeof(struct bwn_dma_ring *dr, int *slot)
 	if (macstat & BWN_RX_MAC_FCSERR) {
 		if (!(mac->mac_sc->sc_filters & BWN_MACCTL_PASS_BADFCS)) {
 			device_printf(sc->sc_dev, "RX drop\n");
+			m_freem(m);
 			return;
 		}
 	}
@@ -6104,6 +6197,7 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 	return;
 drop:
 	device_printf(sc->sc_dev, "%s: dropped\n", __func__);
+	m_freem(m);
 }
 
 static void
@@ -6372,7 +6466,7 @@ bwn_set_txhdr_phyctl1(struct bwn_mac *mac, uint8_t bitrate)
 			control |= BWN_TXH_PHY1_MODUL_QAM16;
 			break;
 		case BWN_OFDM_RATE_48MB:
-			control |= BWN_TXH_PHY1_CRATE_1_2;
+			control |= BWN_TXH_PHY1_CRATE_2_3;
 			control |= BWN_TXH_PHY1_MODUL_QAM64;
 			break;
 		case BWN_OFDM_RATE_54MB:
@@ -6841,15 +6935,30 @@ static void
 bwn_set_slot_time(struct bwn_mac *mac, uint16_t time)
 {
 
-	/* XXX should exit if 5GHz band .. */
-	if (mac->mac_phy.type != BWN_PHYTYPE_G)
-		return;
+	/* OFDM on 5 GHz always uses the short slot. */
+	if (IEEE80211_IS_CHAN_5GHZ(mac->mac_sc->sc_ic.ic_curchan))
+		time = IEEE80211_DUR_OFDM_SLOT;
 
-	BWN_WRITE_2(mac, 0x684, 510 + time);
-	/* Disabled in Linux b43, can adversely effect performance */
+	switch (mac->mac_phy.type) {
+	case BWN_PHYTYPE_G:
+		BWN_WRITE_2(mac, 0x684, 510 + time);
+		/* Disabled in Linux b43, can adversely effect performance */
 #if 0
-	bwn_shm_write_2(mac, BWN_SHARED, 0x0010, time);
+		bwn_shm_write_2(mac, BWN_SHARED, 0x0010, time);
 #endif
+		break;
+	case BWN_PHYTYPE_N:
+		/*
+		 * The N-PHY initvals leave the slot at 20 us on both bands.
+		 * Program it like brcmsmac brcms_b_update_slot_timing().
+		 */
+		BWN_WRITE_2(mac, 0x684, 510 + time);
+		bwn_shm_write_2(mac, BWN_SHARED, 0x0010, time);
+		break;
+	default:
+		/* Not verified for the other PHYs; keep the initvals. */
+		break;
+	}
 }
 
 static struct bwn_dma_ring *
@@ -6858,6 +6967,18 @@ bwn_dma_select(struct bwn_mac *mac, uint8_t prio)
 
 	if ((mac->mac_flags & BWN_MAC_FLAG_WME) == 0)
 		return (mac->mac_method.dma.wme[WME_AC_BE]);
+
+	if (prio >= WME_NUM_AC) {
+		static struct timeval lasterr;
+		static int curpps;
+
+		/* Never return NULL here; callers dereference the queue. */
+		if (ppsratecheck(&lasterr, &curpps, 1))
+			device_printf(mac->mac_sc->sc_dev,
+			    "%s: invalid WME AC %u, using BE\n", __func__,
+			    prio);
+		prio = WME_AC_BE;
+	}
 
 	switch (prio) {
 	case 3:
@@ -7704,7 +7825,7 @@ bwn_sysctl_node(struct bwn_softc *sc)
 
 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "linknoise", CTLFLAG_RW, &stats->rts, 0, "Noise level");
+	    "linknoise", CTLFLAG_RD, &stats->link_noise, 0, "Noise level");
 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "rts", CTLFLAG_RW, &stats->rts, 0, "RTS");
