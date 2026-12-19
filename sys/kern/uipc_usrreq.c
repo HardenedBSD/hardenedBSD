@@ -1466,6 +1466,7 @@ restart:
 	SOCK_RECVBUF_LOCK(so);
 	UIPC_STREAM_SBCHECK(sb);
 	while (sb->sb_acc < sb->sb_lowat &&
+	    (sb->sb_acc < uio->uio_resid || sb->sb_acc == 0) &&
 	    (sb->sb_ctl == 0 || controlp == NULL)) {
 		if (so->so_error) {
 			error = so->so_error;
@@ -1476,6 +1477,8 @@ restart:
 			return (error);
 		}
 		if (sb->sb_state & SBS_CANTRCVMORE) {
+			if (sb->sb_acc > 0)
+				break;
 			SOCK_RECVBUF_UNLOCK(so);
 			SOCK_IO_RECV_UNLOCK(so);
 			return (0);

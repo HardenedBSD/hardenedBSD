@@ -2834,6 +2834,8 @@ soreceive_generic_locked(struct socket *so, struct sockaddr **psa,
 		report_real_len = *flagsp & MSG_TRUNC;
 		*flagsp &= ~MSG_TRUNC;
 		flags = *flagsp &~ MSG_EOR;
+		if ((flags & MSG_PEEK) != 0)
+			flags &= ~MSG_WAITALL;
 	} else
 		flags = 0;
 
@@ -3497,10 +3499,11 @@ deliver:
 	}
 
 	/*
-	 * For MSG_WAITALL we may have to loop again and wait for
-	 * more data to come in.
+	 * For MSG_WAITALL (and not peek) we may have to loop again
+	 * and wait for more data to come in.
 	 */
-	if ((flags & MSG_WAITALL) && uio->uio_resid > 0)
+	if ((flags & (MSG_WAITALL | MSG_PEEK)) == MSG_WAITALL &&
+	    uio->uio_resid > 0)
 		goto restart;
 out:
 	SBLASTRECORDCHK(sb);
