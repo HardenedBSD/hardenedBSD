@@ -1710,7 +1710,7 @@ kern_sigsuspend(struct thread *td, sigset_t mask)
 		while (msleep(&p->p_sigacts, &p->p_mtx, PPAUSE | PCATCH,
 		    "sigsusp", 0) == 0)
 			/* void */;
-		thread_suspend_check(0);
+		thread_suspend_check(TSC_BOUNDARY);
 		mtx_lock(&p->p_sigacts->ps_mtx);
 		while ((sig = cursig(td)) != 0) {
 			KASSERT(sig >= 0, ("sig %d", sig));
@@ -3646,7 +3646,7 @@ postsig(int sig)
 }
 
 int
-sig_ast_checksusp(struct thread *td)
+sig_ast_checksusp(struct thread *td, int how)
 {
 	struct proc *p __diagused;
 	int ret;
@@ -3657,7 +3657,7 @@ sig_ast_checksusp(struct thread *td)
 	if (!td_ast_pending(td, TDA_SUSPEND))
 		return (0);
 
-	ret = thread_suspend_check(1);
+	ret = thread_suspend_check(how);
 	MPASS(ret == 0 || ret == EINTR || ret == ERESTART);
 	return (ret);
 }
@@ -3724,7 +3724,7 @@ sig_intr(void)
 	p = td->td_proc;
 
 	PROC_LOCK(p);
-	ret = sig_ast_checksusp(td);
+	ret = sig_ast_checksusp(td, TSC_NOSUSPEND);
 	if (ret == 0)
 		ret = sig_ast_needsigchk(td);
 	PROC_UNLOCK(p);
