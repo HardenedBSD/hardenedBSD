@@ -5,6 +5,7 @@
 */
 
 #include <machine/asm.h>
+#include <sys/elf_common.h>
 
 	.weak	memccpy
 	.set	memccpy, __memccpy
@@ -247,9 +248,9 @@ ENTRY(__memccpy)
 	cmp	x8, #3
 	b.lo	.L0103
 	ldr	w16, [x1]
-	ldr	w18, [x5, #-3]
+	ldr	w17, [x5, #-3]
 	str	w16, [x9]
-	str	w18, [x4, #-3]
+	str	w17, [x4, #-3]
 	ret
 
 	/* Copy 1-3 bytes */
@@ -258,9 +259,9 @@ ENTRY(__memccpy)
 	lsr	x14, x8, #1
 	ldrb	w16, [x1]
 	ldrb	w15, [x5]
-	ldrb	w18, [x1, x14]
+	ldrb	w17, [x1, x14]
 	strb	w16, [x9]
-	strb	w18, [x9, x14]
+	strb	w17, [x9, x14]
 	strb	w15, [x4]
 	ret
 
@@ -269,3 +270,5 @@ ENTRY(__memccpy)
 	ret
 
 END(__memccpy)
+
+GNU_PROPERTY_AARCH64_FEATURE_1_NOTE(GNU_PROPERTY_AARCH64_FEATURE_1_VAL)
