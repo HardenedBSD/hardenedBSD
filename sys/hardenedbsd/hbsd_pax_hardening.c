@@ -1,5 +1,5 @@
 /*-
- * Copyright (c) 2014-2025, by Shawn Webb <shawn.webb@hardenedbsd.org>
+ * Copyright (c) 2014-2026, by Shawn Webb <shawn.webb@hardenedbsd.org>
  * Copyright (c) 2014-2017, by Oliver Pinter <oliver.pinter@hardenedbsd.org>
  * All rights reserved.
  *
