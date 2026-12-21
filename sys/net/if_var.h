@@ -399,7 +399,6 @@ EVENTHANDLER_DECLARE(ifnet_event, ifnet_event_fn);
  */
 struct ifg_group {
 	char				 ifg_group[IFNAMSIZ];
-	u_int				 ifg_refcnt;
 	void				*ifg_pf_kif;
 	CK_STAILQ_HEAD(, ifg_member)	 ifg_members;
 	CK_STAILQ_ENTRY(ifg_group)	 ifg_next;
@@ -413,6 +412,9 @@ struct ifg_member {
 struct ifg_list {
 	struct ifg_group	*ifgl_group;
 	CK_STAILQ_ENTRY(ifg_list)	 ifgl_next;
+	struct ifg_member		 ifgl_member;
+	struct epoch_context		 ifgl_epoch_ctx;
+	bool				 ifgl_last; /* Last member at unlink. */
 };
 
 #ifdef _SYS_EVENTHANDLER_H_
