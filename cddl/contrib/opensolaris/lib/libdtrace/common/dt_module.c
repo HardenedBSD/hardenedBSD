@@ -113,7 +113,7 @@ dt_module_syminit32(dt_module_t *dmp)
 			asrsv++; /* reserve space in the address map */
 
 #if defined(__FreeBSD__)
-			sym->st_value += (Elf_Addr) dmp->dm_reloc_offset;
+			sym->st_value += dmp->dm_reloc_offset;
 			if (is_elf_obj && sym->st_shndx != SHN_UNDEF &&
 			    sym->st_shndx < ehdr.e_shnum)
 				sym->st_value +=
@@ -161,7 +161,7 @@ dt_module_syminit64(dt_module_t *dmp)
 		if (ELF64_ST_BIND(sym->st_info) != STB_LOCAL || sym->st_size) {
 			asrsv++; /* reserve space in the address map */
 #if defined(__FreeBSD__)
-			sym->st_value += (Elf_Addr) dmp->dm_reloc_offset;
+			sym->st_value += dmp->dm_reloc_offset;
 			if (is_elf_obj && sym->st_shndx != SHN_UNDEF &&
 			    sym->st_shndx < ehdr.e_shnum)
 				sym->st_value +=
@@ -1143,7 +1143,7 @@ dt_module_update(dtrace_hdl_t *dtp, struct kld_file_stat *k_stat)
 	GElf_Ehdr ehdr;
 	GElf_Phdr ph;
 	char name[MAXPATHLEN];
-	uintptr_t mapbase, alignmask;
+	Elf_Addr mapbase, alignmask;
 	int i = 0;
 	int is_elf_obj;
 
@@ -1192,7 +1192,7 @@ dt_module_update(dtrace_hdl_t *dtp, struct kld_file_stat *k_stat)
 		dt_module_destroy(dtp, dmp);
 		return;
 	}
-	mapbase = (uintptr_t)k_stat->address;
+	mapbase = (Elf_Addr)k_stat->address;
 	gelf_getehdr(dmp->dm_elf, &ehdr);
 	is_elf_obj = (ehdr.e_type == ET_REL);
 	if (is_elf_obj) {
@@ -1202,6 +1202,19 @@ dt_module_update(dtrace_hdl_t *dtp, struct kld_file_stat *k_stat)
 			dt_dprintf("failed to allocate memory\n");
 			dt_module_destroy(dtp, dmp);
 			return;
+		}
+	} else {
+		/*
+		 * Find the first load segment and figure out the relocation
+		 * offset for the sections and symbols. The kernel module will
+		 * not need relocation, but the kernel linker modules will.
+		 */
+		for (i = 0; gelf_getphdr(dmp->dm_elf, i, &ph) != NULL; i++) {
+			if (ph.p_type == PT_LOAD) {
+				dmp->dm_reloc_offset =
+				    (Elf_Addr)k_stat->address - ph.p_vaddr;
+				break;
+			}
 		}
 	}
 	/*
@@ -1215,9 +1228,13 @@ dt_module_update(dtrace_hdl_t *dtp, struct kld_file_stat *k_stat)
 		if (sh.sh_size == 0)
 			continue;
 		if (sh.sh_flags & SHF_ALLOC) {
-			alignmask = sh.sh_addralign - 1;
-			mapbase += alignmask;
-			mapbase &= ~alignmask;
+			if (is_elf_obj) {
+				alignmask = sh.sh_addralign - 1;
+				mapbase += alignmask;
+				mapbase &= ~alignmask;
+			} else {
+				mapbase = dmp->dm_reloc_offset + sh.sh_addr;
+			}
 			sh.sh_addr = mapbase;
 			if (is_elf_obj)
 				dmp->dm_sec_offsets[elf_ndxscn(sp)] = sh.sh_addr;
@@ -1247,21 +1264,6 @@ dt_module_update(dtrace_hdl_t *dtp, struct kld_file_stat *k_stat)
 	 * [Text][R/O data][R/W data][Dynamic][BSS][Non loadable]
 	 */
 	dmp->dm_text_size = dmp->dm_data_va - dmp->dm_text_va;
-
-	if (!is_elf_obj) {
-		/*
-		 * Find the first load section and figure out the relocation
-		 * offset for the symbols. The kernel module will not need
-		 * relocation, but the kernel linker modules will.
-		 */
-		for (i = 0; gelf_getphdr(dmp->dm_elf, i, &ph) != NULL; i++) {
-			if (ph.p_type == PT_LOAD) {
-				dmp->dm_reloc_offset =
-				    k_stat->address - ph.p_vaddr;
-				break;
-			}
-		}
-	}
 
 	if (dmp->dm_info.objfs_info_primary)
 		dmp->dm_flags |= DT_DM_PRIMARY;
