@@ -194,10 +194,10 @@ vop_enoent(struct vop_generic_args *ap)
 }
 
 int
-vop_eagain(struct vop_generic_args *ap)
+vop_efailedinsmr(struct vop_generic_args *ap)
 {
 
-	return (EAGAIN);
+	return (EFAILEDINSMR);
 }
 
 int
