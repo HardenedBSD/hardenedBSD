@@ -562,7 +562,7 @@ mtw_attach(device_t self)
 		    "could not allocate USB transfers, "
 		    "err=%s\n",
 		    usbd_errstr(error));
-		goto detach;
+		goto fail;
 	}
 	for (i = 0; i < 4; i++) {
 		sc->txd_fw[i] = (struct mtw_txd_fw *)
@@ -576,7 +576,7 @@ mtw_attach(device_t self)
 	/*enable WLAN core */
 	if ((error = mtw_wlan_enable(sc, 1)) != 0) {
 		device_printf(sc->sc_dev, "could not enable WLAN core\n");
-		return (ENXIO);
+		goto detach;
 	}
 
 	/* wait for the chip to settle */
@@ -706,6 +706,7 @@ mtw_attach(device_t self)
 
 detach:
 	MTW_UNLOCK(sc);
+fail:
 	mtw_detach(self);
 	return (ENXIO);
 }
@@ -3538,6 +3539,7 @@ mtw_parent(struct ieee80211com *ic)
 {
 
 	struct mtw_softc *sc = ic->ic_softc;
+	int startall = 0;
 
 	MTW_LOCK(sc);
 	if (sc->sc_detached) {
@@ -3545,24 +3547,18 @@ mtw_parent(struct ieee80211com *ic)
 		return;
 	}
 
-	if (!(sc->sc_flags & MTW_RUNNING) && ic->ic_nrunning > 0) {
-		mtw_init_locked(sc);
-		MTW_UNLOCK(sc);
-		ieee80211_start_all(ic);
-		return;
-	}
-	if (!(sc->sc_flags & MTW_RUNNING) && ic->ic_nrunning > 0) {
-		mtw_update_promisc_locked(sc);
-		MTW_UNLOCK(sc);
-		return;
-	}
-	if ((sc->sc_flags & MTW_RUNNING) && sc->rvp_cnt <= 1 &&
-	    ic->ic_nrunning == 0) {
+	if (ic->ic_nrunning > 0) {
+		if (!(sc->sc_flags & MTW_RUNNING)) {
+			startall = 1;
+			mtw_init_locked(sc);
+		} else
+			mtw_update_promisc_locked(sc);
+	} else if ((sc->sc_flags & MTW_RUNNING) && sc->rvp_cnt <= 1)
 		mtw_stop(sc);
-		MTW_UNLOCK(sc);
-		return;
-	}
-	return;
+	MTW_UNLOCK(sc);
+
+	if (startall)
+		ieee80211_start_all(ic);
 }
 
 static void
@@ -3962,7 +3958,9 @@ mtw_usb_timeout_cb(void *arg)
 		MTW_DPRINTF(sc, MTW_DEBUG_USB | MTW_DEBUG_STATE,
 		    "timeout caused by scan\n");
 		/* cancel bgscan */
+		MTW_UNLOCK(sc);
 		ieee80211_cancel_scan(vap);
+		MTW_LOCK(sc);
 	} else {
 		MTW_DPRINTF(sc, MTW_DEBUG_USB | MTW_DEBUG_STATE,
 		    "timeout by unknown cause\n");
