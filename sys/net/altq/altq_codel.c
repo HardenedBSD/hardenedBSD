@@ -123,8 +123,9 @@ codel_add_altq(struct ifnet *ifp, struct pf_altq *a)
 		opts->target = 5;
 	if (opts->interval == 0)
 		opts->interval = 100;
-	cif->codel.params.target = machclk_freq * opts->target / 1000;
-	cif->codel.params.interval = machclk_freq * opts->interval / 1000;
+	cif->codel.params.target = (uint64_t)machclk_freq * opts->target / 1000;
+	cif->codel.params.interval = (uint64_t)machclk_freq * opts->interval /
+	    1000;
 	cif->codel.params.ecn = opts->ecn;
 	cif->codel.stats.maxpacket = 256;
 
@@ -209,6 +210,7 @@ codel_enqueue(struct ifaltq *ifq, struct mbuf *m, struct altq_pktattr *pktattr)
 {
 
 	struct codel_if *cif = (struct codel_if *) ifq->altq_disc;
+	int len;
 
 	IFQ_LOCK_ASSERT(ifq);
 
@@ -218,12 +220,13 @@ codel_enqueue(struct ifaltq *ifq, struct mbuf *m, struct altq_pktattr *pktattr)
 		printf("altq: packet for %s does not have pkthdr\n",
 		   ifq->altq_ifp->if_xname);
 		m_freem(m);
-		PKTCNTR_ADD(&cif->cl_stats.cl_dropcnt, m_pktlen(m));
 		return (ENOBUFS);
 	}
 
+	len = m_pktlen(m);
 	if (codel_addq(&cif->codel, cif->cl_q, m)) {
-		PKTCNTR_ADD(&cif->cl_stats.cl_dropcnt, m_pktlen(m));
+		/* codel_addq() freed m */
+		PKTCNTR_ADD(&cif->cl_stats.cl_dropcnt, len);
 		return (ENOBUFS);
 	}
 	IFQ_INC_LEN(ifq);
@@ -236,6 +239,7 @@ codel_dequeue(struct ifaltq *ifq, int op)
 {
 	struct codel_if *cif = (struct codel_if *)ifq->altq_disc;
 	struct mbuf *m;
+	int cnt;
 
 	IFQ_LOCK_ASSERT(ifq);
 
@@ -245,9 +249,11 @@ codel_dequeue(struct ifaltq *ifq, int op)
 	if (op == ALTDQ_POLL)
 		return (qhead(cif->cl_q));
 
+	cnt = qlen(cif->cl_q);
 	m = codel_getq(&cif->codel, cif->cl_q);
+	/* m, and the packets CoDel dropped */
+	ifq->ifq_len -= cnt - qlen(cif->cl_q);
 	if (m != NULL) {
-		IFQ_DEC_LEN(ifq);
 		PKTCNTR_ADD(&cif->cl_stats.cl_xmitcnt, m_pktlen(m));
 		return (m);
 	}
@@ -262,8 +268,8 @@ codel_alloc(int target, int interval, int ecn)
 
 	c = malloc(sizeof(*c), M_DEVBUF, M_NOWAIT | M_ZERO);
 	if (c != NULL) {
-		c->params.target = machclk_freq * target / 1000;
-		c->params.interval = machclk_freq * interval / 1000;
+		c->params.target = (uint64_t)machclk_freq * target / 1000;
+		c->params.interval = (uint64_t)machclk_freq * interval / 1000;
 		c->params.ecn = ecn;
 		c->stats.maxpacket = 256;
 	}
@@ -386,6 +392,10 @@ codel_control_law(u_int64_t t, u_int64_t interval, u_int32_t rec_inv_sqrt)
 	    (rec_inv_sqrt << REC_INV_SQRT_SHIFT)) >> 32));
 }
 
+/*
+ * This can drop packets before the one it returns.  The caller has to compare
+ * qlen(q) before and after to keep its own packet counts right.
+ */
 struct mbuf *
 codel_getq(struct codel *c, class_queue_t *q)
 {

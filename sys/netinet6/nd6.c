@@ -2033,6 +2033,7 @@ nd6_cache_lladdr(struct ifnet *ifp, struct in6_addr *from, char *lladdr,
 			linkhdrsize = sizeof(linkhdr);
 			if (lltable_calc_llheader(ifp, AF_INET6, lladdr,
 			    linkhdr, &linkhdrsize, &lladdr_off) != 0) {
+				LLE_WLOCK(ln);
 				lltable_free_entry(LLTABLE6(ifp), ln);
 				return;
 			}
@@ -2044,8 +2045,12 @@ nd6_cache_lladdr(struct ifnet *ifp, struct in6_addr *from, char *lladdr,
 		LLE_WLOCK(ln);
 		/* Prefer any existing lle over newly-created one */
 		ln_tmp = nd6_lookup(from, LLE_SF(AF_INET6, LLE_EXCLUSIVE), ifp);
-		if (ln_tmp == NULL)
-			lltable_link_entry(LLTABLE6(ifp), ln);
+		if (ln_tmp == NULL &&
+		    lltable_link_entry(LLTABLE6(ifp), ln) < 0) {
+			LLTABLE_UNLOCK(LLTABLE6(ifp));
+			lltable_free_entry(LLTABLE6(ifp), ln);
+			return;
+		}
 		LLTABLE_UNLOCK(LLTABLE6(ifp));
 		if (ln_tmp == NULL) {
 			/* No existing lle, mark as new entry (6,7) */
@@ -2349,6 +2354,7 @@ nd6_get_llentry(struct ifnet *ifp, const struct in6_addr *addr, int family)
 	if (lle != NULL && family != AF_INET6) {
 		child_lle = nd6_alloc(addr, 0, ifp);
 		if (child_lle == NULL) {
+			LLE_WLOCK(lle);
 			lltable_free_entry(LLTABLE6(ifp), lle);
 			return (NULL);
 		}
@@ -2370,11 +2376,17 @@ nd6_get_llentry(struct ifnet *ifp, const struct in6_addr *addr, int family)
 	LLE_WLOCK(lle);
 	/* Prefer any existing entry over newly-created one */
 	lle_tmp = nd6_lookup(addr, LLE_SF(AF_INET6, LLE_EXCLUSIVE), ifp);
-	if (lle_tmp == NULL)
-		lltable_link_entry(LLTABLE6(ifp), lle);
-	else {
+	if (lle_tmp != NULL) {
 		lltable_free_entry(LLTABLE6(ifp), lle);
 		lle = lle_tmp;
+	} else if (lltable_link_entry(LLTABLE6(ifp), lle) < 0) {
+		LLTABLE_UNLOCK(LLTABLE6(ifp));
+		lltable_free_entry(LLTABLE6(ifp), lle);
+		if (child_lle != NULL) {
+			LLE_WLOCK(child_lle);
+			lltable_free_entry(LLTABLE6(ifp), child_lle);
+		}
+		return (NULL);
 	}
 	if (child_lle != NULL) {
 		/* Check if child lle for the same family exists */
