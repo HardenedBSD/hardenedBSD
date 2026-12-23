@@ -595,18 +595,22 @@ pf_free_rule(struct pf_krule *rule)
 #endif
 	switch (rule->src.addr.type) {
 	case PF_ADDR_DYNIFTL:
-		pfi_dynaddr_remove(rule->src.addr.p.dyn);
+		if (rule->src.addr.p.dyn)
+			pfi_dynaddr_remove(rule->src.addr.p.dyn);
 		break;
 	case PF_ADDR_TABLE:
-		pfr_detach_table(rule->src.addr.p.tbl);
+		if (rule->src.addr.p.tbl)
+			pfr_detach_table(rule->src.addr.p.tbl);
 		break;
 	}
 	switch (rule->dst.addr.type) {
 	case PF_ADDR_DYNIFTL:
-		pfi_dynaddr_remove(rule->dst.addr.p.dyn);
+		if (rule->dst.addr.p.dyn)
+			pfi_dynaddr_remove(rule->dst.addr.p.dyn);
 		break;
 	case PF_ADDR_TABLE:
-		pfr_detach_table(rule->dst.addr.p.tbl);
+		if (rule->dst.addr.p.tbl)
+			pfr_detach_table(rule->dst.addr.p.tbl);
 		break;
 	}
 	if (rule->overload_tbl)
@@ -2257,6 +2261,9 @@ pf_ioctl_addrule(struct pf_krule *rule, uint32_t ticket,
 #define	ERROUT(x)		ERROUT_FUNCTION(errout, x)
 #define	ERROUT_UNLOCKED(x)	ERROUT_FUNCTION(errout_unlocked, x)
 
+	if (anchor == NULL || anchor_call == NULL)
+		ERROUT_UNLOCKED(EINVAL);
+
 	if ((rule->return_icmp >> 8) > ICMP_MAXTYPE)
 		ERROUT_UNLOCKED(EINVAL);
 
@@ -2431,6 +2438,14 @@ pf_ioctl_addrule(struct pf_krule *rule, uint32_t ticket,
 		ERROUT(EINVAL);
 	}
 
+	if ((rule->rule_flag & PFRULE_AFTO) && TAILQ_EMPTY(&rule->nat.list)) {
+		ERROUT(EINVAL);
+	}
+
+	if ((rule->rule_flag & PFRULE_AFTO) && rule->action == PF_MATCH) {
+		ERROUT(EINVAL);
+	}
+
 	MPASS(error == 0);
 
 	rule->nat.cur = TAILQ_FIRST(&rule->nat.list);
@@ -2456,6 +2471,8 @@ pf_ioctl_addrule(struct pf_krule *rule, uint32_t ticket,
 #undef ERROUT
 #undef ERROUT_UNLOCKED
 errout:
+	pf_free_rule(rule);
+	rule = NULL;
 	PF_RULES_WUNLOCK();
 	PF_CONFIG_UNLOCK();
 errout_unlocked:

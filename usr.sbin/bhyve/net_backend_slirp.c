@@ -69,6 +69,12 @@
 #include "net_backends_priv.h"
 
 #define	DEFAULT_MTU	2048
+/*
+ * This should stay in sync with IF_MTU_MIN and IF_MTU_MAX
+ * from libslirp src/if.h.
+ */
+#define	SLIRP_MTU_MIN	68
+#define	SLIRP_MTU_MAX	65521
 
 struct slirp_priv {
 	int s;
@@ -85,7 +91,7 @@ slirp_init(struct net_backend *be, const char *devname __unused,
     nvlist_t *nvl, net_be_rxeof_t cb, void *param)
 {
 	struct slirp_priv *priv = NET_BE_PRIV(be);
-	nvlist_t *config;
+	nvlist_t *config = NULL;
 	posix_spawn_file_actions_t fa;
 	pid_t child;
 	const char **argv;
@@ -97,6 +103,12 @@ slirp_init(struct net_backend *be, const char *devname __unused,
 	if (socketpair(PF_LOCAL, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, s) != 0) {
 		EPRINTLN("socketpair");
 		return (-1);
+	}
+	if (setsockopt(s[0], SOL_SOCKET, SO_NOSIGPIPE, &(int){1},
+	    sizeof(int)) == -1) {
+		EPRINTLN("Failed to disable SIGPIPE for slirp socket: %s",
+		    strerror(errno));
+		goto err;
 	}
 
 	/*
@@ -138,12 +150,14 @@ slirp_init(struct net_backend *be, const char *devname __unused,
 		    	EPRINTLN("Could not parse MTU");
 		    	goto err;
 		}
+
+		if (mtu < SLIRP_MTU_MIN || mtu > SLIRP_MTU_MAX) {
+			EPRINTLN("slirp MTU must be in range [%d, %d]",
+			    SLIRP_MTU_MIN, SLIRP_MTU_MAX);
+			goto err;
+		}
 	} else {
 		mtu = DEFAULT_MTU;
-	}
-	if (mtu > SIZE_MAX - ETHER_HDR_LEN) {
-		EPRINTLN("MTU too large");
-		goto err;
 	}
 	nvlist_add_number(config, "mtui", mtu);
 
@@ -157,6 +171,7 @@ slirp_init(struct net_backend *be, const char *devname __unused,
 	nvlist_add_string(config, "vmname", get_config_value("name"));
 	error = nvlist_send(s[0], config);
 	nvlist_destroy(config);
+	config = NULL;
 	if (error != 0) {
 		EPRINTLN("nvlist_send");
 		goto err;
@@ -176,6 +191,7 @@ slirp_init(struct net_backend *be, const char *devname __unused,
 	return (0);
 
 err:
+	nvlist_destroy(config);
 	free(priv->buf);
 	(void)close(s[0]);
 	(void)close(s[1]);
@@ -224,6 +240,11 @@ slirp_peek_recvlen(struct net_backend *be)
 	 * implement MSG_TRUNC for SEQPACKET sockets.
 	 */
 	n = recv(priv->s, priv->buf, priv->bufsize, MSG_PEEK | MSG_DONTWAIT);
+	if (n == 0) {
+		EPRINTLN("slirp helper exited, networking disabled");
+		mevent_disable(priv->mevp);
+		return (-1);
+	}
 	if (n < 0)
 		return (errno == EWOULDBLOCK ? 0 : -1);
 	return (n);
@@ -244,6 +265,11 @@ slirp_recv(struct net_backend *be, const struct iovec *iov, int iovcnt)
 	hdr.msg_controllen = 0;
 	hdr.msg_flags = 0;
 	n = recvmsg(priv->s, &hdr, MSG_DONTWAIT);
+	if (n == 0) {
+		EPRINTLN("slirp helper exited, networking disabled");
+		mevent_disable(priv->mevp);
+		return (-1);
+	}
 	if (n < 0) {
 		if (errno == EWOULDBLOCK)
 			return (0);
