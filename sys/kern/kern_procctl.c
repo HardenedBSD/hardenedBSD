@@ -30,9 +30,8 @@
 #include "opt_ktrace.h"
 #include "opt_pax.h"
 
-#include <sys/param.h>
-#include <sys/_unrhdr.h>
 #include <sys/systm.h>
+#include <sys/_unrhdr.h>
 #include <sys/capsicum.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -41,9 +40,11 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/procctl.h>
+#include <sys/procctlvar.h>
 #include <sys/ptrace.h>
 #include <sys/sx.h>
 #include <sys/syscallsubr.h>
+#include <sys/sysent.h>
 #include <sys/sysproto.h>
 #include <sys/wait.h>
 
@@ -52,6 +53,9 @@
 #include <vm/vm_map.h>
 #include <vm/vm_extern.h>
 #include <vm/uma.h>
+
+static int kern_procctl_ci(struct thread *td, idtype_t idtype, id_t id,
+    const struct procctl_cmd_info *cmd_info, void *data);
 
 static int
 protect_setchild(struct thread *td, struct proc *p, int flags)
@@ -570,10 +574,6 @@ reap_kill(struct thread *td, struct proc *p, void *data)
 
 	rk = data;
 	sx_assert(&proctree_lock, SX_LOCKED);
-	if (CAP_TRACING(td))
-		ktrcapfail(CAPFAIL_SIGNAL, &rk->rk_sig);
-	if (IN_CAPABILITY_MODE(td))
-		return (ECAPMODE);
 	if (rk->rk_sig <= 0 || rk->rk_sig > _SIG_MAXSIG ||
 	    (rk->rk_flags & ~(REAPER_KILL_CHILDREN |
 	    REAPER_KILL_SUBTREE)) != 0 || (rk->rk_flags &
@@ -1012,61 +1012,47 @@ logsigexit_status(struct thread *td, struct proc *p, void *data)
 	return (0);
 }
 
-enum {
-	PCTL_SLOCKED,
-	PCTL_XLOCKED,
-	PCTL_UNLOCKED,
-};
-
-struct procctl_cmd_info {
-	int lock_tree;
-	bool one_proc : 1;
-	bool esrch_is_einval : 1;
-	bool copyout_on_error : 1;
-	bool no_nonnull_data : 1;
-	bool need_candebug : 1;
-	int copyin_sz;
-	int copyout_sz;
-	int (*exec)(struct thread *, struct proc *, void *);
-	bool (*sapblk)(struct thread *, void *);
-};
 static const struct procctl_cmd_info procctl_cmds_info[] = {
 	[PROC_SPROTECT] =
 	    { .lock_tree = PCTL_SLOCKED, .one_proc = false,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = false,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = protect_set, .copyout_on_error = false, },
 	[PROC_REAP_ACQUIRE] =
 	    { .lock_tree = PCTL_XLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = true,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = false,
 	      .copyin_sz = 0, .copyout_sz = 0,
 	      .exec = reap_acquire, .copyout_on_error = false, },
 	[PROC_REAP_RELEASE] =
 	    { .lock_tree = PCTL_XLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = true,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = false,
 	      .copyin_sz = 0, .copyout_sz = 0,
 	      .exec = reap_release, .copyout_on_error = false, },
 	[PROC_REAP_STATUS] =
 	    { .lock_tree = PCTL_SLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = false,
 	      .copyin_sz = 0,
 	      .copyout_sz = sizeof(struct procctl_reaper_status),
 	      .exec = reap_status, .copyout_on_error = false, },
 	[PROC_REAP_GETPIDS] =
 	    { .lock_tree = PCTL_SLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = false,
 	      .copyin_sz = sizeof(struct procctl_reaper_pids),
 	      .copyout_sz = 0,
-	      .exec = reap_getpids, .copyout_on_error = false, },
+	      .exec = reap_getpids, .copyout_on_error = false,
+#ifdef COMPAT_FREEBSD32
+	      .copyin32 = freebsd32_procctl_copyin_reap_getpids,
+#endif
+	    },
 	[PROC_REAP_KILL] =
 	    { .lock_tree = PCTL_SLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = false,
 	      .copyin_sz = sizeof(struct procctl_reaper_kill),
 	      .copyout_sz = sizeof(struct procctl_reaper_kill),
 	      .exec = reap_kill, .copyout_on_error = true,
@@ -1074,154 +1060,222 @@ static const struct procctl_cmd_info procctl_cmds_info[] = {
 	[PROC_TRACE_CTL] =
 	    { .lock_tree = PCTL_SLOCKED, .one_proc = false,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = true,
+	      .need_candebug = true, .cap_enabled = true,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = trace_ctl, .copyout_on_error = false, },
 	[PROC_TRACE_STATUS] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = 0, .copyout_sz = sizeof(int),
 	      .exec = trace_status, .copyout_on_error = false, },
 	[PROC_TRAPCAP_CTL] =
 	    { .lock_tree = PCTL_SLOCKED, .one_proc = false,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = true,
+	      .need_candebug = true, .cap_enabled = true,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = trapcap_ctl, .copyout_on_error = false, },
 	[PROC_TRAPCAP_STATUS] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = 0, .copyout_sz = sizeof(int),
 	      .exec = trapcap_status, .copyout_on_error = false, },
 	[PROC_PDEATHSIG_CTL] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = true, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = pdeathsig_ctl, .copyout_on_error = false, },
 	[PROC_PDEATHSIG_STATUS] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = true, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = 0, .copyout_sz = sizeof(int),
 	      .exec = pdeathsig_status, .copyout_on_error = false, },
 	[PROC_ASLR_CTL] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = true,
+	      .need_candebug = true, .cap_enabled = true,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = aslr_ctl, .copyout_on_error = false, },
 	[PROC_ASLR_STATUS] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = 0, .copyout_sz = sizeof(int),
 	      .exec = aslr_status, .copyout_on_error = false, },
 	[PROC_PROTMAX_CTL] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = true,
+	      .need_candebug = true, .cap_enabled = true,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = protmax_ctl, .copyout_on_error = false, },
 	[PROC_PROTMAX_STATUS] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = 0, .copyout_sz = sizeof(int),
 	      .exec = protmax_status, .copyout_on_error = false, },
 	[PROC_STACKGAP_CTL] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = true,
+	      .need_candebug = true, .cap_enabled = true,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = stackgap_ctl, .copyout_on_error = false, },
 	[PROC_STACKGAP_STATUS] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = 0, .copyout_sz = sizeof(int),
 	      .exec = stackgap_status, .copyout_on_error = false, },
 	[PROC_NO_NEW_PRIVS_CTL] =
 	    { .lock_tree = PCTL_SLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = true,
+	      .need_candebug = true, .cap_enabled = true,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = no_new_privs_ctl, .copyout_on_error = false, },
 	[PROC_NO_NEW_PRIVS_STATUS] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = 0, .copyout_sz = sizeof(int),
 	      .exec = no_new_privs_status, .copyout_on_error = false, },
 	[PROC_WXMAP_CTL] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = true,
+	      .need_candebug = true, .cap_enabled = true,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = wxmap_ctl, .copyout_on_error = false, },
 	[PROC_WXMAP_STATUS] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = 0, .copyout_sz = sizeof(int),
 	      .exec = wxmap_status, .copyout_on_error = false, },
 	[PROC_LOGSIGEXIT_CTL] =
 	    { .lock_tree = PCTL_SLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = true,
+	      .need_candebug = true, .cap_enabled = true,
 	      .copyin_sz = sizeof(int), .copyout_sz = 0,
 	      .exec = logsigexit_ctl, .copyout_on_error = false, },
 	[PROC_LOGSIGEXIT_STATUS] =
 	    { .lock_tree = PCTL_UNLOCKED, .one_proc = true,
 	      .esrch_is_einval = false, .no_nonnull_data = false,
-	      .need_candebug = false,
+	      .need_candebug = false, .cap_enabled = true,
 	      .copyin_sz = 0, .copyout_sz = sizeof(int),
 	      .exec = logsigexit_status, .copyout_on_error = false, },
 };
 
-int
-sys_procctl(struct thread *td, struct procctl_args *uap)
+const struct procctl_cmd_info *
+procctl_get_cmd_info(int com)
 {
-	union {
-		struct procctl_reaper_status rs;
-		struct procctl_reaper_pids rp;
-		struct procctl_reaper_kill rk;
-		int flags;
-	} x;
+	const struct procctl_cmd_info *cmd_info;
+
+	if (com <= 0)
+		return (NULL);
+	if (com < nitems(procctl_cmds_info))
+		cmd_info = &procctl_cmds_info[com];
+	else if (com >= PROC_PROCCTL_MD_MIN && com < PROC_PROCCTL_MD_MIN +
+	    procctl_md_cmds_info_nitems)
+		cmd_info = &procctl_md_cmds_info[com - PROC_PROCCTL_MD_MIN];
+	else
+		return (NULL);
+	/* Skip holes in the tables. */
+	return (cmd_info->exec != NULL ? cmd_info : NULL);
+}
+
+static int
+kern_procctl_check_perm(struct thread *td, idtype_t idtype, id_t id, int com)
+{
+	const struct procctl_cmd_info *cmd_info;
+	int error;
+
+	error = 0;
+	if (idtype != P_PID || (id != 0 && id != td->td_proc->p_pid)) {
+		error = ECAPMODE;
+	} else {
+		cmd_info = procctl_get_cmd_info(com);
+		if (cmd_info != NULL && !cmd_info->cap_enabled)
+			error = ECAPMODE;
+	}
+
+	if (error != 0 && CAP_TRACING(td))
+		ktrcapfail(CAPFAIL_SYSCALL, &com);
+	if (!IN_CAPABILITY_MODE(td))
+		error = 0;
+	return (error);
+}
+
+int
+user_procctl(struct thread *td, idtype_t idtype, id_t id, int com, void *data)
+{
+	union procctl_x x;
 	const struct procctl_cmd_info *cmd_info;
 	int error, error1;
 
-	if (uap->com >= PROC_PROCCTL_MD_MIN)
-		return (cpu_procctl(td, uap->idtype, uap->id,
-		    uap->com, uap->data));
-	if (uap->com <= 0 || uap->com >= nitems(procctl_cmds_info))
+	if (idtype == P_PID && (id < 0 || id > PID_MAX))
+		return (ESRCH);
+	error = kern_procctl_check_perm(td, idtype, id, com);
+	if (error != 0)
+		return (error);
+
+	cmd_info = procctl_get_cmd_info(com);
+	if (cmd_info == NULL)
 		return (EINVAL);
-	cmd_info = &procctl_cmds_info[uap->com];
 	bzero(&x, sizeof(x));
 
-	if (cmd_info->copyin_sz > 0) {
-		error = copyin(uap->data, &x, cmd_info->copyin_sz);
+#ifdef COMPAT_FREEBSD32
+	if (SV_PROC_FLAG(td->td_proc, SV_ILP32) &&
+	    cmd_info->copyin32 != NULL) {
+		error = cmd_info->copyin32(td, &x, data);
 		if (error != 0)
 			return (error);
-	} else if (cmd_info->no_nonnull_data && uap->data != NULL) {
+	} else
+#endif
+	if (cmd_info->copyin_sz > 0) {
+		error = copyin(data, &x, cmd_info->copyin_sz);
+		if (error != 0)
+			return (error);
+	} else if (cmd_info->no_nonnull_data && data != NULL) {
 		return (EINVAL);
 	}
 
-	error = kern_procctl(td, uap->idtype, uap->id, uap->com, &x);
+	error = kern_procctl_ci(td, idtype, id, cmd_info, &x);
 
 	if (cmd_info->copyout_sz > 0 && (error == 0 ||
 	    cmd_info->copyout_on_error)) {
-		error1 = copyout(&x, uap->data, cmd_info->copyout_sz);
+		error1 = copyout(&x, data, cmd_info->copyout_sz);
 		if (error == 0)
 			error = error1;
 	}
 	return (error);
 }
 
+int
+kern_procctl(struct thread *td, idtype_t idtype, id_t id, int com, void *data)
+{
+	const struct procctl_cmd_info *cmd_info;
+	int error;
+
+	error = kern_procctl_check_perm(td, idtype, id, com);
+	if (error == 0) {
+		cmd_info = procctl_get_cmd_info(com);
+		error = cmd_info == NULL ? EINVAL : kern_procctl_ci(td, idtype,
+		    id, cmd_info, data);
+	}
+	return (error);
+}
+
+int
+sys_procctl(struct thread *td, struct procctl_args *uap)
+{
+	return (user_procctl(td, uap->idtype, uap->id, uap->com, uap->data));
+}
+
 static int
-kern_procctl_single(struct thread *td, struct proc *p, int com, void *data)
+kern_procctl_single(struct thread *td, struct proc *p,
+    const struct procctl_cmd_info *cmd_info, void *data)
 {
 	int error;
 
@@ -1229,22 +1283,20 @@ kern_procctl_single(struct thread *td, struct proc *p, int com, void *data)
 	if ((p->p_flag & P_WEXIT) != 0)
 		return (ESRCH);
 	_PHOLD(p);
-	error = procctl_cmds_info[com].exec(td, p, data);
+	error = cmd_info->exec(td, p, data);
 	_PRELE(p);
 	return (error);
 }
 
-int
-kern_procctl(struct thread *td, idtype_t idtype, id_t id, int com, void *data)
+static int
+kern_procctl_ci(struct thread *td, idtype_t idtype, id_t id,
+    const struct procctl_cmd_info *cmd_info, void *data)
 {
 	struct pgrp *pg;
 	struct proc *p;
-	const struct procctl_cmd_info *cmd_info;
 	int error, first_error, ok;
 	bool sapblk;
 
-	MPASS(com > 0 && com < nitems(procctl_cmds_info));
-	cmd_info = &procctl_cmds_info[com];
 	if (idtype != P_PID && cmd_info->one_proc)
 		return (EINVAL);
 
@@ -1284,7 +1336,7 @@ kern_procctl(struct thread *td, idtype_t idtype, id_t id, int com, void *data)
 				    p_candebug(td, p) : p_cansee(td, p);
 		}
 		if (error == 0)
-			error = kern_procctl_single(td, p, com, data);
+			error = kern_procctl_single(td, p, cmd_info, data);
 		PROC_UNLOCK(p);
 		break;
 	case P_PGID:
@@ -1311,7 +1363,7 @@ kern_procctl(struct thread *td, idtype_t idtype, id_t id, int com, void *data)
 				PROC_UNLOCK(p);
 				continue;
 			}
-			error = kern_procctl_single(td, p, com, data);
+			error = kern_procctl_single(td, p, cmd_info, data);
 			PROC_UNLOCK(p);
 			if (error == 0)
 				ok = 1;
