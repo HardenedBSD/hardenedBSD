@@ -780,14 +780,15 @@ gve_xmit_mbuf(struct gve_tx_ring *tx,
 	if (gve_is_gqi(tx->com.priv))
 		return (gve_xmit(tx, *mbuf));
 
-	if (gve_is_qpl(tx->com.priv))
-		return (gve_xmit_dqo_qpl(tx, *mbuf));
-
 	/*
-	 * gve_xmit_dqo might attempt to defrag the mbuf chain.
-	 * The reference is passed in so that in the case of
-	 * errors, the new mbuf chain is what's put back on the br.
+	 * Both DQO transmit paths may replace or free the mbuf chain
+	 * (via m_pullup in gve_prep_tso, or m_defrag in gve_map_mbuf_dqo).
+	 * Pass the mbuf pointer by reference so callers observe the new
+	 * head (or NULL if freed on error).
 	 */
+	if (gve_is_qpl(tx->com.priv))
+		return (gve_xmit_dqo_qpl(tx, mbuf));
+
 	return (gve_xmit_dqo(tx, mbuf));
 }
 
@@ -847,12 +848,15 @@ gve_xmit_br(struct gve_tx_ring *tx)
 		if (__predict_false(mbuf != NULL && err == ENOBUFS))
 			err = gve_xmit_retry_enobuf_mbuf(tx, &mbuf);
 
-		if (__predict_false(err != 0 && mbuf != NULL)) {
-			if (err == EINVAL) {
+		if (__predict_false(err != 0)) {
+			if (mbuf == NULL || err == EINVAL) {
 				drbr_advance(ifp, tx->br);
-				m_freem(mbuf);
-			} else
-				drbr_putback(ifp, tx->br, mbuf);
+				if (mbuf != NULL)
+					m_freem(mbuf);
+				counter_u64_add(tx->stats.tx_dropped_pkt, 1);
+				continue;
+			}
+			drbr_putback(ifp, tx->br, mbuf);
 			break;
 		}
 
@@ -893,13 +897,24 @@ int
 gve_xmit_ifp(if_t ifp, struct mbuf *mbuf)
 {
 	struct gve_priv *priv = if_getsoftc(ifp);
+	struct epoch_tracker et;
 	struct gve_tx_ring *tx;
 	bool is_br_empty;
-	int err;
+	int err = 0;
 	uint32_t i;
 
-	if (__predict_false((if_getdrvflags(priv->ifp) & IFF_DRV_RUNNING) == 0))
-		return (ENODEV);
+	NET_EPOCH_ENTER(et);
+	/*
+	 * Test IFF_DRV_RUNNING inside the epoch section: gve_down() clears
+	 * it and then calls NET_EPOCH_WAIT(), so a caller that sees it set
+	 * here finishes before the ring taskqueues are quiesced and freed.
+	 */
+	if (__predict_false(
+	    (if_getdrvflags(priv->ifp) & IFF_DRV_RUNNING) == 0)) {
+		m_freem(mbuf);
+		err = ENODEV;
+		goto out;
+	}
 
 	if (M_HASHTYPE_GET(mbuf) != M_HASHTYPE_NONE)
 		i = mbuf->m_pkthdr.flowid % priv->tx_cfg.num_queues;
@@ -913,7 +928,8 @@ gve_xmit_ifp(if_t ifp, struct mbuf *mbuf)
 		counter_u64_add_protected(tx->stats.tx_dropped_pkt, 1);
 		counter_exit();
 		m_freem(mbuf);
-		return (ENODEV);
+		err = ENODEV;
+		goto out;
 	}
 
 	is_br_empty = drbr_empty(ifp, tx->br);
@@ -922,10 +938,11 @@ gve_xmit_ifp(if_t ifp, struct mbuf *mbuf)
 		if (!atomic_load_bool(&tx->stopped))
 			taskqueue_enqueue(tx->xmit_tq, &tx->xmit_task);
 		counter_enter();
-		counter_u64_add_protected(tx->stats.tx_dropped_pkt_nospace_bufring, 1);
+		counter_u64_add_protected(
+		    tx->stats.tx_dropped_pkt_nospace_bufring, 1);
 		counter_u64_add_protected(tx->stats.tx_dropped_pkt, 1);
 		counter_exit();
-		return (err);
+		goto out;
 	}
 
 	/*
@@ -938,7 +955,9 @@ gve_xmit_ifp(if_t ifp, struct mbuf *mbuf)
 	} else if (!atomic_load_bool(&tx->stopped))
 		taskqueue_enqueue(tx->xmit_tq, &tx->xmit_task);
 
-	return (0);
+out:
+	NET_EPOCH_EXIT(et);
+	return (err);
 }
 
 void

@@ -1922,6 +1922,12 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 	KASSERT((sp->sw_flags & SW_CLOSING) != 0,
 	    ("%s: Device not blocking further allocations", __func__));
 
+	/*
+	 * Make sure that the object doesn't get freed while paging or
+	 * allocating memory.
+	 */
+	vm_object_pip_add(object, 1);
+
 	vm_page_iter_init(&pages, object);
 	swp_pager_init_freerange(&range);
 	sb = swblk_iter_init(&blks, object, 0);
@@ -1971,7 +1977,6 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 			}
 
 			/* Get the page from swap, and restart the scan. */
-			vm_object_pip_add(object, 1);
 			rahead = SWAP_META_PAGES;
 			rv = swap_pager_getpages_locked(&blks, object, &m, 1,
 			    NULL, &rahead, *bp);
@@ -1980,7 +1985,6 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 				    __func__, rv);
 			*bp = uma_zalloc(swrbuf_zone, M_WAITOK);
 			VM_OBJECT_WLOCK(object);
-			vm_object_pip_wakeupn(object, 1);
 			KASSERT(vm_page_all_valid(m),
 			    ("%s: Page %p not all valid", __func__, m));
 			vm_page_deactivate_noreuse(m);
@@ -1990,17 +1994,11 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 		if (i < SWAP_META_PAGES) {
 			/*
 			 * The object lock has been released and regained.
-			 * Perhaps the object is now dead.
+			 * Perhaps the object is now dead.  If so, the
+			 * terminating thread will free its swap blocks.
 			 */
-			if ((object->flags & OBJ_DEAD) != 0) {
-				/*
-				 * Make sure that pending writes finish before
-				 * returning.
-				 */
-				vm_object_pip_wait(object, "swpoff");
-				swp_pager_meta_free_all(object);
+			if ((object->flags & OBJ_DEAD) != 0)
 				break;
-			}
 
 			/*
 			 * The swapblk could have been freed, so reset the pages
@@ -2024,6 +2022,8 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 		sb = swblk_iter_next(&blks);
 	}
 	swp_pager_freeswapspace(&range);
+
+	vm_object_pip_wakeupn(object, 1);
 }
 
 /*
@@ -2050,7 +2050,8 @@ full_rescan:
 	bp = uma_zalloc(swrbuf_zone, M_WAITOK);
 	mtx_lock(&vm_object_list_mtx);
 	TAILQ_FOREACH(object, &vm_object_list, object_list) {
-		if ((object->flags & OBJ_SWAP) == 0)
+		if ((atomic_load_int(&object->flags) & (OBJ_DEAD | OBJ_SWAP)) !=
+		    OBJ_SWAP)
 			continue;
 		mtx_unlock(&vm_object_list_mtx);
 		/* Depends on type-stability. */
@@ -2058,22 +2059,13 @@ full_rescan:
 
 		/*
 		 * Dead objects are eventually terminated on their own.
+		 *
+		 * Synchronize with _vm_object_allocate().
 		 */
-		if ((object->flags & OBJ_DEAD) != 0)
-			goto next_obj;
+		if ((atomic_load_acq_int(&object->flags) &
+		    (OBJ_DEAD | OBJ_SWAP)) == OBJ_SWAP)
+			swap_pager_swapoff_object(sp, object, &bp);
 
-		/*
-		 * Sync with fences placed after pctrie
-		 * initialization.  We must not access pctrie below
-		 * unless we checked that our object is swap and not
-		 * dead.
-		 */
-		atomic_thread_fence_acq();
-		if ((object->flags & OBJ_SWAP) == 0)
-			goto next_obj;
-
-		swap_pager_swapoff_object(sp, object, &bp);
-next_obj:
 		VM_OBJECT_WUNLOCK(object);
 		mtx_lock(&vm_object_list_mtx);
 	}

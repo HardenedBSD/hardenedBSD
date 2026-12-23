@@ -103,8 +103,10 @@ gve_tx_free_ring_dqo(struct gve_priv *priv, int i)
 		tx->dqo.pending_pkts = NULL;
 	}
 
-	if (!gve_is_qpl(priv) && tx->dqo.buf_dmatag)
+	if (!gve_is_qpl(priv) && tx->dqo.buf_dmatag != NULL) {
 		bus_dma_tag_destroy(tx->dqo.buf_dmatag);
+		tx->dqo.buf_dmatag = NULL;
+	}
 
 	if (gve_is_qpl(priv) && tx->dqo.qpl_bufs != NULL) {
 		free(tx->dqo.qpl_bufs, M_GVE);
@@ -231,8 +233,11 @@ gve_tx_alloc_ring_dqo(struct gve_priv *priv, int i)
 		tx->dqo.qpl_bufs = malloc(
 		    sizeof(*tx->dqo.qpl_bufs) * qpl_buf_cnt,
 		    M_GVE, M_WAITOK | M_ZERO);
-	} else
-		gve_tx_alloc_rda_fields_dqo(tx);
+	} else {
+		err = gve_tx_alloc_rda_fields_dqo(tx);
+		if (err != 0)
+			goto abort;
+	}
 	return (0);
 
 abort:
@@ -330,25 +335,25 @@ gve_tx_fill_general_ctx_desc(struct gve_tx_general_context_desc_dqo *desc,
 	};
 }
 
-#define PULLUP_HDR(m, len)				\
+#define PULLUP_HDR(mp, len)				\
 do {							\
-	if (__predict_false((m)->m_len < (len))) {	\
-		(m) = m_pullup((m), (len));		\
-		if ((m) == NULL)			\
+	if (__predict_false((*(mp))->m_len < (len))) {	\
+		*(mp) = m_pullup(*(mp), (len));		\
+		if (*(mp) == NULL)			\
 			return (EINVAL);		\
 	}						\
 } while (0)
 
 static int
-gve_prep_tso(struct mbuf *mbuf, int *header_len)
+gve_prep_tso(struct mbuf **mbuf_ptr, int *header_len)
 {
 	uint8_t l3_off, l4_off = 0;
 	struct ether_header *eh;
 	struct tcphdr *th;
 	u_short csum;
 
-	PULLUP_HDR(mbuf, sizeof(*eh));
-	eh = mtod(mbuf, struct ether_header *);
+	PULLUP_HDR(mbuf_ptr, sizeof(*eh));
+	eh = mtod(*mbuf_ptr, struct ether_header *);
 	KASSERT(eh->ether_type != ETHERTYPE_VLAN,
 	    ("VLAN-tagged packets not supported"));
 	l3_off = ETHER_HDR_LEN;
@@ -357,8 +362,8 @@ gve_prep_tso(struct mbuf *mbuf, int *header_len)
 	if (ntohs(eh->ether_type) == ETHERTYPE_IPV6) {
 		struct ip6_hdr *ip6;
 
-		PULLUP_HDR(mbuf, l3_off + sizeof(*ip6));
-		ip6 = (struct ip6_hdr *)(mtodo(mbuf, l3_off));
+		PULLUP_HDR(mbuf_ptr, l3_off + sizeof(*ip6));
+		ip6 = (struct ip6_hdr *)(mtodo(*mbuf_ptr, l3_off));
 		l4_off = l3_off + sizeof(struct ip6_hdr);
 		csum = in6_cksum_pseudo(ip6, /*len=*/0, IPPROTO_TCP,
 		    /*csum=*/0);
@@ -367,16 +372,20 @@ gve_prep_tso(struct mbuf *mbuf, int *header_len)
 	if (ntohs(eh->ether_type) == ETHERTYPE_IP) {
 		struct ip *ip;
 
-		PULLUP_HDR(mbuf, l3_off + sizeof(*ip));
-		ip = (struct ip *)(mtodo(mbuf, l3_off));
+		PULLUP_HDR(mbuf_ptr, l3_off + sizeof(*ip));
+		ip = (struct ip *)(mtodo(*mbuf_ptr, l3_off));
 		l4_off = l3_off + (ip->ip_hl << 2);
 		csum = in_pseudo(ip->ip_src.s_addr, ip->ip_dst.s_addr,
 		    htons(IPPROTO_TCP));
+	} else {
+		return (EINVAL);
 	}
 
-	PULLUP_HDR(mbuf, l4_off + sizeof(struct tcphdr *));
-	th = (struct tcphdr *)(mtodo(mbuf, l4_off));
+	PULLUP_HDR(mbuf_ptr, l4_off + sizeof(*th));
+	th = (struct tcphdr *)(mtodo(*mbuf_ptr, l4_off));
 	*header_len = l4_off + (th->th_off << 2);
+	PULLUP_HDR(mbuf_ptr, *header_len);
+	th = (struct tcphdr *)(mtodo(*mbuf_ptr, l4_off));
 
 	/*
 	 * Hardware requires the th->th_sum to not include the TCP payload,
@@ -387,29 +396,18 @@ gve_prep_tso(struct mbuf *mbuf, int *header_len)
 	return (0);
 }
 
-static int
-gve_tx_fill_ctx_descs(struct gve_tx_ring *tx, struct mbuf *mbuf,
-    bool is_tso, uint32_t *desc_idx)
+static void
+gve_tx_fill_ctx_descs(struct gve_tx_ring *tx, const struct mbuf *mbuf,
+    bool is_tso, int header_len, uint32_t *desc_idx)
 {
 	struct gve_tx_general_context_desc_dqo *gen_desc;
 	struct gve_tx_tso_context_desc_dqo *tso_desc;
 	struct gve_tx_metadata_dqo metadata;
-	int header_len;
-	int err;
 
 	metadata = (struct gve_tx_metadata_dqo){0};
 	gve_extract_tx_metadata_dqo(mbuf, &metadata);
 
 	if (is_tso) {
-		err = gve_prep_tso(mbuf, &header_len);
-		if (__predict_false(err)) {
-			counter_enter();
-			counter_u64_add_protected(
-			    tx->stats.tx_delayed_pkt_tsoerr, 1);
-			counter_exit();
-			return (err);
-		}
-
 		tso_desc = &tx->dqo.desc_ring[*desc_idx].tso_ctx;
 		gve_tx_fill_tso_ctx_desc(tso_desc, mbuf, &metadata, header_len);
 
@@ -422,7 +420,6 @@ gve_tx_fill_ctx_descs(struct gve_tx_ring *tx, struct mbuf *mbuf,
 	gen_desc = &tx->dqo.desc_ring[*desc_idx].general_ctx;
 	gve_tx_fill_general_ctx_desc(gen_desc, &metadata);
 	*desc_idx = (*desc_idx + 1) & tx->dqo.desc_mask;
-	return (0);
 }
 
 static int
@@ -515,6 +512,13 @@ gve_alloc_pending_packet(struct gve_tx_ring *tx)
 	if (__predict_false(index == -1)) {
 		tx->dqo.free_pending_pkts_csm = atomic_swap_32(
 		    &tx->dqo.free_pending_pkts_prd, -1);
+		/*
+		 * Pairs with atomic_cmpset_rel_32() in
+		 * gve_free_pending_packet() so the completion thread's writes
+		 * to all slots in the stolen list are visible before this xmit
+		 * thread walks ->next and reuses them.
+		 */
+		atomic_thread_fence_acq();
 
 		index = tx->dqo.free_pending_pkts_csm;
 		if (__predict_false(index == -1))
@@ -525,9 +529,7 @@ gve_alloc_pending_packet(struct gve_tx_ring *tx)
 
 	/* Remove pending_pkt from the consumer list */
 	tx->dqo.free_pending_pkts_csm = pending_pkt->next;
-	pending_pkt->state = GVE_PACKET_STATE_PENDING_DATA_COMPL;
-
-	gve_set_timestamp(&pending_pkt->enqueue_time_sec);
+	pending_pkt->next = -1;
 
 	return (pending_pkt);
 }
@@ -545,10 +547,16 @@ gve_free_pending_packet(struct gve_tx_ring *tx,
 
 	/* Add pending_pkt to the producer list */
 	while (true) {
-		old_head = atomic_load_acq_32(&tx->dqo.free_pending_pkts_prd);
+		old_head = atomic_load_32(&tx->dqo.free_pending_pkts_prd);
 
 		pending_pkt->next = old_head;
-		if (atomic_cmpset_32(&tx->dqo.free_pending_pkts_prd,
+		/*
+		 * Pairs with atomic_thread_fence_acq() in
+		 * gve_alloc_pending_packet() so this completion thread's
+		 * updates to state and ->next are visible before the xmit
+		 * thread steals and reuses this slot.
+		 */
+		if (atomic_cmpset_rel_32(&tx->dqo.free_pending_pkts_prd,
 		    old_head, index))
 			break;
 	}
@@ -574,7 +582,7 @@ gve_tx_has_desc_room_dqo(struct gve_tx_ring *tx, int needed_descs)
 		return (false);
 	}
 
-	return (0);
+	return (true);
 }
 
 static void
@@ -621,6 +629,14 @@ gve_tx_alloc_qpl_buf(struct gve_tx_ring *tx)
 	if (__predict_false(buf == -1)) {
 		tx->dqo.free_qpl_bufs_csm = atomic_swap_32(
 		    &tx->dqo.free_qpl_bufs_prd, -1);
+		/*
+		 * Pairs with atomic_cmpset_rel_32() in
+		 * gve_reap_qpl_bufs_dqo() so the completion thread's
+		 * qpl_bufs[] entries for the entire stolen list are visible
+		 * before this xmit thread walks and allocates them.
+		 */
+		atomic_thread_fence_acq();
+
 		buf = tx->dqo.free_qpl_bufs_csm;
 		if (__predict_false(buf == -1))
 			return (-1);
@@ -706,12 +722,14 @@ gve_tx_copy_mbuf_and_write_pkt_descs(struct gve_tx_ring *tx,
 }
 
 int
-gve_xmit_dqo_qpl(struct gve_tx_ring *tx, struct mbuf *mbuf)
+gve_xmit_dqo_qpl(struct gve_tx_ring *tx, struct mbuf **mbuf_ptr)
 {
 	uint32_t desc_idx = tx->dqo.desc_tail;
 	struct gve_tx_pending_pkt_dqo *pkt;
+	struct mbuf *mbuf = *mbuf_ptr;
 	int total_descs_needed;
 	int16_t completion_tag;
+	int header_len = 0;
 	bool has_csum_flag;
 	int csum_flags;
 	bool is_tso;
@@ -739,6 +757,15 @@ gve_xmit_dqo_qpl(struct gve_tx_ring *tx, struct mbuf *mbuf)
 		return (ENOBUFS);
 	}
 
+	if (is_tso) {
+		err = gve_prep_tso(mbuf_ptr, &header_len);
+		if (__predict_false(err != 0)) {
+			counter_u64_add(tx->stats.tx_delayed_pkt_tsoerr, 1);
+			return (err);
+		}
+		mbuf = *mbuf_ptr;
+	}
+
 	pkt = gve_alloc_pending_packet(tx);
 	if (pkt == NULL) {
 		counter_enter();
@@ -748,11 +775,12 @@ gve_xmit_dqo_qpl(struct gve_tx_ring *tx, struct mbuf *mbuf)
 		return (ENOBUFS);
 	}
 	completion_tag = pkt - tx->dqo.pending_pkts;
-	pkt->mbuf = mbuf;
 
-	err = gve_tx_fill_ctx_descs(tx, mbuf, is_tso, &desc_idx);
-	if (err)
-		goto abort;
+	gve_tx_fill_ctx_descs(tx, mbuf, is_tso, header_len, &desc_idx);
+
+	pkt->mbuf = mbuf;
+	pkt->state = GVE_PACKET_STATE_PENDING_DATA_COMPL;
+	gve_set_timestamp(&pkt->enqueue_time_sec);
 
 	gve_tx_copy_mbuf_and_write_pkt_descs(tx, mbuf, pkt,
 	    has_csum_flag, completion_tag, &desc_idx);
@@ -768,11 +796,6 @@ gve_xmit_dqo_qpl(struct gve_tx_ring *tx, struct mbuf *mbuf)
 
 	tx->req += total_descs_needed; /* tx->req is just a sysctl counter */
 	return (0);
-
-abort:
-	pkt->mbuf = NULL;
-	gve_free_pending_packet(tx, pkt);
-	return (err);
 }
 
 int
@@ -784,6 +807,7 @@ gve_xmit_dqo(struct gve_tx_ring *tx, struct mbuf **mbuf_ptr)
 	struct mbuf *mbuf = *mbuf_ptr;
 	int total_descs_needed;
 	int16_t completion_tag;
+	int header_len = 0;
 	bool has_csum_flag;
 	int csum_flags;
 	bool is_tso;
@@ -808,6 +832,15 @@ gve_xmit_dqo(struct gve_tx_ring *tx, struct mbuf **mbuf_ptr)
 	if (__predict_false(!gve_tx_has_desc_room_dqo(tx, total_descs_needed)))
 		return (ENOBUFS);
 
+	if (is_tso) {
+		err = gve_prep_tso(mbuf_ptr, &header_len);
+		if (__predict_false(err != 0)) {
+			counter_u64_add(tx->stats.tx_delayed_pkt_tsoerr, 1);
+			return (err);
+		}
+		mbuf = *mbuf_ptr;
+	}
+
 	pkt = gve_alloc_pending_packet(tx);
 	if (pkt == NULL) {
 		counter_enter();
@@ -823,7 +856,6 @@ gve_xmit_dqo(struct gve_tx_ring *tx, struct mbuf **mbuf_ptr)
 	if (err)
 		goto abort;
 	mbuf = *mbuf_ptr;  /* gve_map_mbuf_dqo might replace the mbuf chain */
-	pkt->mbuf = mbuf;
 
 	total_descs_needed = 1 + /* general_ctx_desc */
 	    nsegs +              /* pkt_desc */
@@ -834,9 +866,11 @@ gve_xmit_dqo(struct gve_tx_ring *tx, struct mbuf **mbuf_ptr)
 		goto abort_with_dma;
 	}
 
-	err = gve_tx_fill_ctx_descs(tx, mbuf, is_tso, &desc_idx);
-	if (err)
-		goto abort_with_dma;
+	gve_tx_fill_ctx_descs(tx, mbuf, is_tso, header_len, &desc_idx);
+
+	pkt->mbuf = mbuf;
+	pkt->state = GVE_PACKET_STATE_PENDING_DATA_COMPL;
+	gve_set_timestamp(&pkt->enqueue_time_sec);
 
 	bus_dmamap_sync(tx->dqo.buf_dmatag, pkt->dmamap, BUS_DMASYNC_PREWRITE);
 	for (i = 0; i < nsegs; i++) {
@@ -861,7 +895,6 @@ gve_xmit_dqo(struct gve_tx_ring *tx, struct mbuf **mbuf_ptr)
 abort_with_dma:
 	gve_unmap_packet(tx, pkt);
 abort:
-	pkt->mbuf = NULL;
 	gve_free_pending_packet(tx, pkt);
 	return (err);
 }
