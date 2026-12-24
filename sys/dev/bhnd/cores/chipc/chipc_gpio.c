@@ -62,6 +62,16 @@ static int			chipc_gpio_pin_update(
 				    struct chipc_gpio_softc *sc,
 				    struct chipc_gpio_update *update,
 				    uint32_t pin_num, uint32_t flags);
+static int			chipc_gpio_read(
+				    struct chipc_gpio_softc *sc,
+				    bus_size_t offset, uint32_t *value);
+static int			chipc_gpio_check_output(
+				    struct chipc_gpio_softc *sc,
+				    uint32_t pin_num);
+static int			chipc_gpio_rmw(
+				    struct chipc_gpio_softc *sc,
+				    bus_size_t offset, uint32_t mask,
+				    uint32_t value);
 static int			chipc_gpio_commit_update(
 				    struct chipc_gpio_softc *sc,
 				    struct chipc_gpio_update *update);
@@ -263,16 +273,10 @@ chipc_gpio_pin_set(device_t dev, uint32_t pin_num, uint32_t pin_value)
 
 	CC_GPIO_LOCK(sc);
 
-	switch (chipc_gpio_pin_get_mode(sc, pin_num)) {
-	case CC_GPIO_PIN_INPUT:
-	case CC_GPIO_PIN_TRISTATE:
-		error = ENODEV;
-		break;
-
-	case CC_GPIO_PIN_OUTPUT:
-		CC_GPIO_WRFLAG(sc, pin_num, GPIOOUT, pin_high);
-		break;
-	}
+	error = chipc_gpio_check_output(sc, pin_num);
+	if (error == 0)
+		error = chipc_gpio_rmw(sc, CHIPC_GPIOOUT, 1u << pin_num,
+		    pin_high ? 1u << pin_num : 0);
 
 	CC_GPIO_UNLOCK(sc);
 
@@ -318,7 +322,7 @@ static int
 chipc_gpio_pin_toggle(device_t dev, uint32_t pin_num)
 {
 	struct chipc_gpio_softc	*sc;
-	bool			 pin_high;
+	uint32_t		 out;
 	int			 error;
 
 	if (!CC_GPIO_VALID_PIN(pin_num))
@@ -329,17 +333,11 @@ chipc_gpio_pin_toggle(device_t dev, uint32_t pin_num)
 
 	CC_GPIO_LOCK(sc);
 
-	switch (chipc_gpio_pin_get_mode(sc, pin_num)) {
-	case CC_GPIO_PIN_INPUT:
-	case CC_GPIO_PIN_TRISTATE:
-		error = ENODEV;
-		break;
-
-	case CC_GPIO_PIN_OUTPUT:
-		pin_high = CC_GPIO_RDFLAG(sc, pin_num, GPIOOUT);
-		CC_GPIO_WRFLAG(sc, pin_num, GPIOOUT, !pin_high);
-		break;
-	}
+	error = chipc_gpio_check_output(sc, pin_num);
+	if (error == 0)
+		error = chipc_gpio_read(sc, CHIPC_GPIOOUT, &out);
+	if (error == 0)
+		CC_GPIO_WR4(sc, CHIPC_GPIOOUT, out ^ (1u << pin_num));
 
 	CC_GPIO_UNLOCK(sc);
 
@@ -456,79 +454,50 @@ static int
 chipc_gpio_pin_access_32(device_t dev, uint32_t first_pin, uint32_t clear_pins,
     uint32_t change_pins, uint32_t *orig_pins)
 {
-	struct chipc_gpio_softc		*sc;
-	struct chipc_gpio_update	 upd;
-	uint32_t			 out, outen, ctrl;
-	uint32_t			 num_pins;
-	int				 error;
+	struct chipc_gpio_softc	*sc;
+	uint32_t		 ctrl, in, mask, num_pins, out, outen;
+	int			 error;
+
+	num_pins = fls(clear_pins | change_pins);
+	if (first_pin >= CC_GPIO_NPINS ||
+	    !CC_GPIO_VALID_PINS(first_pin, num_pins))
+		return (EINVAL);
+	if (num_pins == 0 && orig_pins == NULL)
+		return (0);
+
+	clear_pins <<= first_pin;
+	change_pins <<= first_pin;
+	mask = clear_pins | change_pins;
 
 	sc = device_get_softc(dev);
-
-	if (first_pin >= CC_GPIO_NPINS)
-		return (EINVAL);
-
-	/* Determine the actual number of referenced pins */
-	if (clear_pins == 0 && change_pins == 0) {
-		num_pins = CC_GPIO_NPINS - first_pin;
-	} else {
-		int num_clear_pins, num_change_pins;
-
-		num_clear_pins = flsl((u_long)clear_pins);
-		num_change_pins = flsl((u_long)change_pins);
-		num_pins = MAX(num_clear_pins, num_change_pins);
-	}
-
-	/* Validate the full pin range */
-	if (!CC_GPIO_VALID_PINS(first_pin, num_pins))
-		return (EINVAL);
-
-	/* Produce an update descriptor for all pins, relative to the current
-	 * pin state */
 	CC_GPIO_LOCK(sc);
-	memset(&upd, 0, sizeof(upd));
 
-	out = CC_GPIO_RD4(sc, CHIPC_GPIOOUT);
-	outen = CC_GPIO_RD4(sc, CHIPC_GPIOOUTEN);
-	ctrl = CC_GPIO_RD4(sc, CHIPC_GPIOCTRL);
-
-	for (uint32_t i = 0; i < num_pins; i++) {
-		uint32_t	pin;
-		bool		pin_high;
-
-		pin = first_pin + i;
-
-		/* The pin must be configured for output */
-		if ((outen & (1 << pin)) == 0) {
-			CC_GPIO_UNLOCK(sc);
-			return (EINVAL);
-		}
-
-		/* The pin must not tristated */
-		if ((ctrl & (1 << pin)) != 0) {
-			CC_GPIO_UNLOCK(sc);
-			return (EINVAL);
-		}
-
-		/* Fetch current state */
-		if (out & (1 << pin)) {
-			pin_high = true;
-		} else {
-			pin_high = false;
-		}
-
-		/* Apply clear/toggle request */
-		if (clear_pins & (1 << pin))
-			pin_high = false;
-
-		if (change_pins & (1 << pin))
-			pin_high = !pin_high;
-
-		/* Add to our update descriptor */
-		CC_GPIO_UPDATE(&upd, pin, out, pin_high);
+	error = chipc_gpio_read(sc, CHIPC_GPIOOUTEN, &outen);
+	if (error != 0)
+		goto done;
+	error = chipc_gpio_read(sc, CHIPC_GPIOCTRL, &ctrl);
+	if (error != 0)
+		goto done;
+	if ((mask & (~outen | ctrl)) != 0) {
+		error = EINVAL;
+		goto done;
 	}
 
-	/* Commit the update */
-	error = chipc_gpio_commit_update(sc, &upd);
+	error = chipc_gpio_read(sc, CHIPC_GPIOOUT, &out);
+	if (error != 0)
+		goto done;
+	if (orig_pins != NULL) {
+		error = chipc_gpio_read(sc, CHIPC_GPIOIN, &in);
+		if (error != 0)
+			goto done;
+		*orig_pins = (((out & outen) | (in & ~outen)) & ~ctrl) >>
+		    first_pin;
+	}
+	if (mask != 0)
+		CC_GPIO_WR4(sc, CHIPC_GPIOOUT,
+		    (out & ~clear_pins) ^ change_pins);
+
+done:
 	CC_GPIO_UNLOCK(sc);
 
 	return (error);
@@ -573,25 +542,60 @@ chipc_gpio_pin_config_32(device_t dev, uint32_t first_pin, uint32_t num_pins,
 	return (error);
 }
 
+static int
+chipc_gpio_read(struct chipc_gpio_softc *sc, bus_size_t offset,
+    uint32_t *value)
+{
+	CC_GPIO_LOCK_ASSERT(sc, MA_OWNED);
+
+	*value = CC_GPIO_RD4(sc, offset);
+	if (*value == UINT32_MAX && CC_GPIO_RD4(sc, CHIPC_ID) == UINT32_MAX)
+		return (EIO);
+	return (0);
+}
+
+static int
+chipc_gpio_check_output(struct chipc_gpio_softc *sc, uint32_t pin_num)
+{
+	uint32_t ctrl, outen;
+	int error;
+
+	error = chipc_gpio_read(sc, CHIPC_GPIOCTRL, &ctrl);
+	if (error != 0)
+		return (error);
+	error = chipc_gpio_read(sc, CHIPC_GPIOOUTEN, &outen);
+	if (error != 0)
+		return (error);
+	if ((outen & ~ctrl & (1u << pin_num)) == 0)
+		return (ENODEV);
+	return (0);
+}
+
+static int
+chipc_gpio_rmw(struct chipc_gpio_softc *sc, bus_size_t offset, uint32_t mask,
+    uint32_t value)
+{
+	uint32_t cur;
+	int error;
+
+	error = chipc_gpio_read(sc, offset, &cur);
+	if (error != 0)
+		return (error);
+	CC_GPIO_WR4(sc, offset, (cur & ~mask) | (value & mask));
+	return (0);
+}
+
 /**
  * Commit a single @p reg register update.
  */
-static void
+static int
 chipc_gpio_commit_reg(struct chipc_gpio_softc *sc, bus_size_t offset,
     struct chipc_gpio_reg *reg)
 {
-	uint32_t value;
-
-	CC_GPIO_LOCK_ASSERT(sc, MA_OWNED);
-
 	if (reg->mask == 0)
-		return;
+		return (0);
 
-	value = bhnd_bus_read_4(sc->mem_res, offset);
-	value &= ~reg->mask;
-	value |= reg->value;
-
-	bhnd_bus_write_4(sc->mem_res, offset, value);
+	return (chipc_gpio_rmw(sc, offset, reg->mask, reg->value));
 }
 
 /**
@@ -601,22 +605,32 @@ static int
 chipc_gpio_commit_update(struct chipc_gpio_softc *sc,
     struct chipc_gpio_update *update)
 {
+	int error;
+
 	CC_GPIO_LOCK_ASSERT(sc, MA_OWNED);
 
 	/* Commit pulldown/pullup before potentially disabling an output pin */
-	chipc_gpio_commit_reg(sc, CHIPC_GPIOPD, &update->pulldown);
-	chipc_gpio_commit_reg(sc, CHIPC_GPIOPU, &update->pullup);
+	error = chipc_gpio_commit_reg(sc, CHIPC_GPIOPD, &update->pulldown);
+	if (error == 0)
+		error = chipc_gpio_commit_reg(sc, CHIPC_GPIOPU,
+		    &update->pullup);
 
 	/* Commit output settings before potentially enabling an output pin */
-	chipc_gpio_commit_reg(sc, CHIPC_GPIOTIMEROUTMASK,
-	    &update->timeroutmask);
-	chipc_gpio_commit_reg(sc, CHIPC_GPIOOUT, &update->out);
+	if (error == 0)
+		error = chipc_gpio_commit_reg(sc, CHIPC_GPIOTIMEROUTMASK,
+		    &update->timeroutmask);
+	if (error == 0)
+		error = chipc_gpio_commit_reg(sc, CHIPC_GPIOOUT, &update->out);
 
 	/* Commit input/output/tristate modes */
-	chipc_gpio_commit_reg(sc, CHIPC_GPIOOUTEN, &update->outen);
-	chipc_gpio_commit_reg(sc, CHIPC_GPIOCTRL, &update->ctrl);
+	if (error == 0)
+		error = chipc_gpio_commit_reg(sc, CHIPC_GPIOOUTEN,
+		    &update->outen);
+	if (error == 0)
+		error = chipc_gpio_commit_reg(sc, CHIPC_GPIOCTRL,
+		    &update->ctrl);
 
-	return (0);
+	return (error);
 }
 
 /**
