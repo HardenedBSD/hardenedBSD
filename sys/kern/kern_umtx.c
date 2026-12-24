@@ -31,14 +31,13 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <sys/cdefs.h>
 #include "opt_umtx_profiling.h"
 
-#include <sys/param.h>
-#include <sys/kernel.h>
+#include <sys/systm.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
+#include <sys/kernel.h>
 #include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -52,17 +51,13 @@
 #include <sys/sbuf.h>
 #include <sys/sched.h>
 #include <sys/smp.h>
-#include <sys/sysctl.h>
-#include <sys/systm.h>
-#include <sys/sysproto.h>
 #include <sys/syscallsubr.h>
+#include <sys/sysctl.h>
+#include <sys/sysproto.h>
 #include <sys/taskqueue.h>
 #include <sys/time.h>
-#include <sys/eventhandler.h>
 #include <sys/umtx.h>
 #include <sys/umtxvar.h>
-
-#include <security/mac/mac_framework.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -1052,7 +1047,8 @@ do_lock_umtx(struct thread *td, struct umtx *umtx, u_long id,
 			if (owner == -1)
 				return (EFAULT);
 
-			error = thread_check_susp(td, false);
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
 			if (error != 0)
 				break;
 
@@ -1107,8 +1103,10 @@ do_lock_umtx(struct thread *td, struct umtx *umtx, u_long id,
 		umtxq_unlock(&uq->uq_key);
 		umtx_key_release(&uq->uq_key);
 
-		if (error == 0)
-			error = thread_check_susp(td, false);
+		if (error == 0) {
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
+		}
 	}
 
 	if (timeout == NULL) {
@@ -1237,7 +1235,8 @@ do_lock_umtx32(struct thread *td, uint32_t *m, uint32_t id,
 			if (owner == -1)
 				return (EFAULT);
 
-			error = thread_check_susp(td, false);
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
 			if (error != 0)
 				break;
 
@@ -1292,8 +1291,10 @@ do_lock_umtx32(struct thread *td, uint32_t *m, uint32_t id,
 		umtxq_unlock(&uq->uq_key);
 		umtx_key_release(&uq->uq_key);
 
-		if (error == 0)
-			error = thread_check_susp(td, false);
+		if (error == 0) {
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
+		}
 	}
 
 	if (timeout == NULL) {
@@ -1495,7 +1496,8 @@ do_lock_normal(struct thread *td, struct umutex *m, uint32_t flags,
 					return (EOWNERDEAD); /* success */
 				}
 				MPASS(rv == 1);
-				rv = thread_check_susp(td, false);
+				rv = thread_suspend_check_transient(td,
+				    TSC_NOSUSPEND);
 				if (rv != 0)
 					return (rv);
 				continue;
@@ -1540,7 +1542,8 @@ do_lock_normal(struct thread *td, struct umutex *m, uint32_t flags,
 					return (0);
 				}
 				if (rv == 1) {
-					rv = thread_check_susp(td, false);
+					rv = thread_suspend_check_transient(td,
+					    TSC_NOSUSPEND);
 					if (rv != 0)
 						return (rv);
 				}
@@ -1553,7 +1556,7 @@ do_lock_normal(struct thread *td, struct umutex *m, uint32_t flags,
 			}
 
 			/* rv == 1 with a real owner, fall through to sleep. */
-			rv = thread_check_susp(td, false);
+			rv = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 			if (rv != 0)
 				return (rv);
 		}
@@ -1596,7 +1599,8 @@ do_lock_normal(struct thread *td, struct umutex *m, uint32_t flags,
 			if (rv == -1)
 				return (EFAULT);
 			if (rv == 1) {
-				rv = thread_check_susp(td, false);
+				rv = thread_suspend_check_transient(td,
+				    TSC_NOSUSPEND);
 				if (rv != 0)
 					return (rv);
 			}
@@ -1617,8 +1621,10 @@ do_lock_normal(struct thread *td, struct umutex *m, uint32_t flags,
 		umtxq_unlock(&uq->uq_key);
 		umtx_key_release(&uq->uq_key);
 
-		if (error == 0)
-			error = thread_check_susp(td, false);
+		if (error == 0) {
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
+		}
 	}
 
 	return (0);
@@ -1653,7 +1659,8 @@ again:
 		if (error == -1)
 			return (EFAULT);
 		if (error == 1) {
-			error = thread_check_susp(td, false);
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
 			if (error != 0)
 				return (error);
 			goto again;
@@ -1690,7 +1697,7 @@ again:
 	if (error == 1) {
 		if (old != owner)
 			return (EINVAL);
-		error = thread_check_susp(td, false);
+		error = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 		if (error != 0)
 			return (error);
 		goto again;
@@ -1748,7 +1755,8 @@ again:
 			umtxq_unbusy(&key);
 			umtxq_unlock(&key);
 			umtx_key_release(&key);
-			error = thread_check_susp(td, false);
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
 			if (error != 0)
 				return (error);
 			goto again;
@@ -1832,7 +1840,7 @@ do_wake2_umutex(struct thread *td, struct umutex *m, uint32_t flags)
 			break;
 		}
 		owner = old;
-		error = thread_check_susp(td, false);
+		error = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 	}
 
 	umtxq_lock(&key);
@@ -2416,7 +2424,7 @@ do_lock_pi(struct thread *td, struct umutex *m, uint32_t flags,
 		 * with ll/sc atomics.
 		 */
 		if (owner == UMUTEX_UNOWNED) {
-			error = thread_check_susp(td, true);
+			error = thread_suspend_check_transient(td, TSC_SLEEPQ);
 			if (error != 0)
 				break;
 			continue;
@@ -2427,7 +2435,7 @@ do_lock_pi(struct thread *td, struct umutex *m, uint32_t flags,
 		 * to the pending signal with suspension check result.
 		 */
 		if (error == 0) {
-			error = thread_check_susp(td, true);
+			error = thread_suspend_check_transient(td, TSC_SLEEPQ);
 			if (error != 0)
 				break;
 		}
@@ -2444,7 +2452,8 @@ do_lock_pi(struct thread *td, struct umutex *m, uint32_t flags,
 			}
 			if (rv == 1) {
 				if (error == 0) {
-					error = thread_check_susp(td, true);
+					error = thread_suspend_check_transient(
+					    td, TSC_SLEEPQ);
 					if (error != 0)
 						break;
 				}
@@ -2514,7 +2523,7 @@ do_lock_pi(struct thread *td, struct umutex *m, uint32_t flags,
 		}
 		if (rv == 1) {
 			umtxq_unbusy_unlocked(&uq->uq_key);
-			error = thread_check_susp(td, true);
+			error = thread_suspend_check_transient(td, TSC_SLEEPQ);
 			if (error != 0)
 				break;
 
@@ -2537,7 +2546,7 @@ do_lock_pi(struct thread *td, struct umutex *m, uint32_t flags,
 		if (error != 0)
 			continue;
 
-		error = thread_check_susp(td, false);
+		error = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 		if (error != 0)
 			break;
 	}
@@ -2581,7 +2590,7 @@ usrloop:
 		if (error == -1)
 			return (EFAULT);
 		if (error == 1) {
-			error = thread_check_susp(td, true);
+			error = thread_suspend_check_transient(td, TSC_SLEEPQ);
 			if (error != 0)
 				return (error);
 			goto usrloop;
@@ -2620,7 +2629,7 @@ usrloop:
 again:
 	error = casueword32(&m->m_owner, owner, &old, new_owner);
 	if (error == 1) {
-		error = thread_check_susp(td, false);
+		error = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 		if (error == 0)
 			goto again;
 	}
@@ -2727,7 +2736,8 @@ do_lock_pp(struct thread *td, struct umutex *m, uint32_t flags,
 			 *  error to not skip the last loop iteration.
 			 */
 			if (error == 0) {
-				error = thread_check_susp(td, false);
+				error = thread_suspend_check_transient(td,
+				    TSC_NOSUSPEND);
 				if (error == 0 && try == 0) {
 					umtxq_unbusy_unlocked(&uq->uq_key);
 					continue;
@@ -3233,7 +3243,7 @@ do_rw_rdlock(struct thread *td, struct urwlock *rwlock, long fflag,
 				umtx_key_release(&uq->uq_key);
 				return (0);
 			}
-			error = thread_check_susp(td, true);
+			error = thread_suspend_check_transient(td, TSC_SLEEPQ);
 			if (error != 0)
 				break;
 			state = oldstate;
@@ -3267,7 +3277,8 @@ do_rw_rdlock(struct thread *td, struct urwlock *rwlock, long fflag,
 				goto sleep;
 			}
 			state = oldstate;
-			error = thread_check_susp(td, false);
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
 			if (error != 0)
 				break;
 		}
@@ -3279,7 +3290,7 @@ do_rw_rdlock(struct thread *td, struct urwlock *rwlock, long fflag,
 		/* state is changed while setting flags, restart */
 		if (!(state & wrflags)) {
 			umtxq_unbusy_unlocked(&uq->uq_key);
-			error = thread_check_susp(td, true);
+			error = thread_suspend_check_transient(td, TSC_SLEEPQ);
 			if (error != 0)
 				break;
 			continue;
@@ -3351,7 +3362,8 @@ sleep:
 					break;
 				}
 				state = oldstate;
-				error1 = thread_check_susp(td, false);
+				error1 = thread_suspend_check_transient(td,
+				    TSC_NOSUSPEND);
 				if (error1 != 0) {
 					if (error == 0)
 						error = error1;
@@ -3414,7 +3426,7 @@ do_rw_wrlock(struct thread *td, struct urwlock *rwlock, struct _umtx_time *timeo
 				return (0);
 			}
 			state = oldstate;
-			error = thread_check_susp(td, true);
+			error = thread_suspend_check_transient(td, TSC_SLEEPQ);
 			if (error != 0)
 				break;
 		}
@@ -3459,7 +3471,8 @@ do_rw_wrlock(struct thread *td, struct urwlock *rwlock, struct _umtx_time *timeo
 				goto sleep;
 			}
 			state = oldstate;
-			error = thread_check_susp(td, false);
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
 			if (error != 0)
 				break;
 		}
@@ -3471,7 +3484,8 @@ do_rw_wrlock(struct thread *td, struct urwlock *rwlock, struct _umtx_time *timeo
 		if ((state & URWLOCK_WRITE_OWNER) == 0 &&
 		    URWLOCK_READER_COUNT(state) == 0) {
 			umtxq_unbusy_unlocked(&uq->uq_key);
-			error = thread_check_susp(td, false);
+			error = thread_suspend_check_transient(td,
+			    TSC_NOSUSPEND);
 			if (error != 0)
 				break;
 			continue;
@@ -3538,7 +3552,8 @@ sleep:
 					break;
 				}
 				state = oldstate;
-				error1 = thread_check_susp(td, false);
+				error1 = thread_suspend_check_transient(td,
+				    TSC_NOSUSPEND);
 				/*
 				 * We are leaving the URWLOCK_WRITE_WAITERS
 				 * behind, but this should not harm the
@@ -3604,7 +3619,8 @@ do_rw_unlock(struct thread *td, struct urwlock *rwlock)
 					error = EPERM;
 					goto out;
 				}
-				error = thread_check_susp(td, true);
+				error = thread_suspend_check_transient(td,
+				    TSC_SLEEPQ);
 				if (error != 0)
 					goto out;
 			} else
@@ -3624,7 +3640,8 @@ do_rw_unlock(struct thread *td, struct urwlock *rwlock)
 					error = EPERM;
 					goto out;
 				}
-				error = thread_check_susp(td, true);
+				error = thread_suspend_check_transient(td,
+				    TSC_SLEEPQ);
 				if (error != 0)
 					goto out;
 			} else
@@ -3712,7 +3729,7 @@ again:
 			goto out;
 		}
 		MPASS(rv == 1 && count1 == 0);
-		rv = thread_check_susp(td, true);
+		rv = thread_suspend_check_transient(td, TSC_SLEEPQ);
 		if (rv == 0)
 			goto again;
 		error = rv;
@@ -3829,7 +3846,7 @@ again:
 		umtx_key_release(&uq->uq_key);
 		if (rv == -1)
 			return (EFAULT);
-		rv = thread_check_susp(td, true);
+		rv = thread_suspend_check_transient(td, TSC_SLEEPQ);
 		if (rv != 0)
 			return (rv);
 		goto again;
@@ -3890,7 +3907,8 @@ do_sem2_wake(struct thread *td, struct _usem2 *sem)
 				rv = casueword32(&sem->_count, count, &count,
 				    count & ~USEM_HAS_WAITERS);
 				if (rv == 1) {
-					rv = thread_check_susp(td, false);
+					rv = thread_suspend_check_transient(td,
+					    TSC_NOSUSPEND);
 					if (rv != 0)
 						break;
 				}
