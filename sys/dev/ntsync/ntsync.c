@@ -66,7 +66,7 @@ ntsync_wait_any(struct ntsync_wait_state *state)
 }
 
 static bool
-ntsync_wait_all_prepare(struct ntsync_wait_state *state, bool *stop)
+ntsync_wait_all_prepare(struct ntsync_wait_state *state)
 {
 	struct ntsync_obj *obj;
 	int alerti, i;
@@ -74,7 +74,6 @@ ntsync_wait_all_prepare(struct ntsync_wait_state *state, bool *stop)
 
 	MPASS(state->all);
 	MPASS(state->error == 0);
-	MPASS(!*stop);
 	NTSYNC_PRIV_ASSERT(state->owner);
 
 	alerti = state->alert_event == NULL ? 0 : 1;
@@ -82,12 +81,8 @@ ntsync_wait_all_prepare(struct ntsync_wait_state *state, bool *stop)
 
 	for (i = 0; i < state->obj_count - alerti; i++) {
 		obj = state->objs[i];
-		if (!obj->prepare(obj, state, i, stop))
+		if (!obj->prepare(obj, state, i))
 			return (false);
-		if (*stop) {
-			MPASS(state->error != 0);
-			return (false);
-		}
 		MPASS (state->error == 0);
 		if (first) {
 			first = false;
@@ -166,7 +161,6 @@ ntsync_wait_check_ready(struct ntsync_wait_state *state)
 {
 	struct ntsync_obj *ae;
 	int index;
-	bool stop;
 
 	NTSYNC_PRIV_ASSERT(state->owner);
 
@@ -174,14 +168,10 @@ ntsync_wait_check_ready(struct ntsync_wait_state *state)
 		return;
 
 	if (state->all) {
-		stop = false;
-		if (ntsync_wait_all_prepare(state, &stop)) {
-			MPASS(!stop);
+		if (ntsync_wait_all_prepare(state)) {
 			ntsync_wait_all_commit(state);
 			state->ready = true;
 			ntsync_wait_post_commit(state);
-		} else if (stop) {
-			/* skip */
 		} else if (state->alert_event != NULL) {
 			ae = &state->alert_event->obj;
 			index = state->obj_count - 1;
@@ -210,10 +200,15 @@ ntsync_wait_locked(struct ntsync_wait_state *state, struct thread *td)
 
 	NTSYNC_PRIV_ASSERT(state->owner);
 
+	error = 0;
 	for (;;) {
 		ntsync_wait_check_ready(state);
 		if (state->ready)
 			break;
+		if (state->expired) {
+			error = ETIMEDOUT;
+			break;
+		}
 		error = msleep_sbt(state, &state->owner->lock,
 		    PCATCH, "ntsync", state->sb, state->prec,
 		    C_ABSOLUTE /* | C_HARDCLOCK XXXKIB */);
@@ -353,7 +348,7 @@ ntsync_sem_consume(struct ntsync_obj *obj, struct ntsync_wait_state *state,
 
 static bool
 ntsync_sem_prepare(struct ntsync_obj *obj, struct ntsync_wait_state *state,
-    int index, bool *stop)
+    int index)
 {
 	struct ntsync_obj_sem *sem;
 
@@ -550,6 +545,7 @@ ntsync_create_sem(struct ntsync_sem_args *args, struct ntsync_priv *priv,
 static bool
 ntsync_mutex_can_lock(struct ntsync_obj_mutex *mutex, uint32_t nwa_owner)
 {
+	MPASS(nwa_owner != 0);
 	return (mutex->a.owner == 0 ||
 	    (mutex->a.owner == nwa_owner && mutex->a.count < UINT32_MAX) ||
 	    mutex->abandoned);
@@ -577,10 +573,6 @@ ntsync_mutex_consume(struct ntsync_obj *obj, struct ntsync_wait_state *state,
 	NTSYNC_PRIV_ASSERT(obj->owner);
 	mutex = OBJ_TO_MUTEX(obj);
 	MPASS(ntsync_mutex_can_lock(mutex, state->nwa->owner));
-	if (state->nwa->owner == 0) {
-		state->error = EINVAL;
-		return;
-	}
 	if (mutex->a.owner == 0 || mutex->abandoned)
 		mutex->a.count = 1;
 	else
@@ -593,7 +585,7 @@ ntsync_mutex_consume(struct ntsync_obj *obj, struct ntsync_wait_state *state,
 
 static bool
 ntsync_mutex_prepare(struct ntsync_obj *obj, struct ntsync_wait_state *state,
-    int index, bool *stop)
+    int index)
 {
 	struct ntsync_obj_mutex *mutex;
 
@@ -602,11 +594,6 @@ ntsync_mutex_prepare(struct ntsync_obj *obj, struct ntsync_wait_state *state,
 	mutex = OBJ_TO_MUTEX(obj);
 	if (!ntsync_mutex_can_lock(mutex, state->nwa->owner))
 		return (false);
-	if (state->nwa->owner == 0) {
-		state->error = EINVAL;
-		*stop = true;
-		return (false);
-	}
 	mutex->a1 = mutex->a;
 	if (mutex->a.owner == 0 || mutex->abandoned)
 		mutex->a1.count = 1;
@@ -886,7 +873,7 @@ ntsync_event_consume(struct ntsync_obj *obj, struct ntsync_wait_state *state,
 
 static bool
 ntsync_event_prepare(struct ntsync_obj *obj, struct ntsync_wait_state *state,
-    int index, bool *stop)
+    int index)
 {
 	struct ntsync_obj_event *event;
 
@@ -1193,11 +1180,17 @@ ntsync_wait_state_get(struct ntsync_wait_args *nwa, u_long cmd,
 {
 	struct ntsync_wait_state *state;
 	struct ntsync_obj *obj;
+	struct bintime bt;
+	int64_t left;
 	int error, i, j;
 
 	if (nwa->count > NTSYNC_MAX_WAIT_COUNT)
 		return (EINVAL);
 	if ((nwa->flags & ~NTSYNC_WAIT_REALTIME) != 0)
+		return (EINVAL);
+	if (nwa->owner == 0)
+		return (EINVAL);
+	if (nwa->pad != 0)
 		return (EINVAL);
 
 	state = malloc(sizeof(*state), M_NTSYNC, M_WAITOK | M_ZERO);
@@ -1273,19 +1266,20 @@ ntsync_wait_state_get(struct ntsync_wait_args *nwa, u_long cmd,
 	if (nwa->timeout == UINT64_MAX) {
 		state->sb = 0;
 	} else {
-		state->sb = nstosbt(nwa->timeout);
-		if ((nwa->flags & NTSYNC_WAIT_REALTIME) != 0) {
-			struct bintime btb;
-
-			bintime(&btb);
-			state->sb -= bttosbt(btb);
+		if ((nwa->flags & NTSYNC_WAIT_REALTIME) != 0)
+			bintime(&bt);
+		else
+			binuptime(&bt);
+		left = nwa->timeout - bintime2ns(&bt);
+		if (left <= 0) {
+			state->expired = true;
 		} else {
-			struct timespec ts;
-
-			nanouptime(&ts);
-			state->sb -= tstosbt(ts);
+			state->sb = sbinuptime();
+			if (left < sbttons(SBT_MAX - state->sb))
+				state->sb += nstosbt(left);
+			else
+				state->sb = 0;	/* too far, no timeout */
 		}
-		state->sb += sbinuptime();
 	}
 
 	*statep = state;
