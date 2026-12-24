@@ -1374,11 +1374,13 @@ thread_suspend_check_needed(void)
  *			userret(), or at another place where thread_exit()
  *			is safe.  The thread is suspended until the stop
  *			ends, or exits for P_SINGLE_EXIT.
- * TSC_SLEEPQ		The thread is about to sleep interruptibly.  It
- *			is suspended in place, without counting as being
- *			at the boundary.  EINTR is returned for
- *			P_SINGLE_EXIT and ERESTART for P_SINGLE_BOUNDARY,
- *			for the caller to back out to the boundary.
+ * TSC_SLEEPQ		The caller can back out to the boundary, e.g. it
+ *			is about to sleep interruptibly, or it retries a
+ *			casueword(9) operation.  The thread is suspended
+ *			in place, without counting as being at the
+ *			boundary.  EINTR is returned for P_SINGLE_EXIT and
+ *			ERESTART for P_SINGLE_BOUNDARY, also when set
+ *			while the thread is suspended.
  * TSC_NOSUSPEND	The thread is never suspended, EINTR or ERESTART
  *			is returned instead.
  *
@@ -1492,26 +1494,32 @@ thread_suspend_check(int how)
  * Check for possible stops and suspensions while executing a
  * casueword or similar transiently failing operation.
  *
- * The sleep argument controls whether the function can handle a stop
- * request itself or it should return ERESTART and the request is
- * proceed at the kernel/user boundary in ast.
+ * The 'how' argument controls whether the function handles a stop
+ * request itself (TSC_SLEEPQ), or returns ERESTART so that the request
+ * is processed at the kernel/user boundary in ast (TSC_NOSUSPEND).
+ * thread_suspend_check(TSC_NOSUSPEND) returns EINTR for a stop instead.
  *
  * Typically, when retrying due to casueword(9) failure (rv == 1), we
  * should handle the stop requests there, with exception of cases when
  * the thread owns a kernel resource, for instance busied the umtx
- * key, or when functions return immediately if thread_check_susp()
- * returned non-zero.  On the other hand, retrying the whole lock
- * operation, we better not stop there but delegate the handling to
- * ast.
+ * key, or when functions return immediately if
+ * thread_suspend_check_transient() returned non-zero.  On the other
+ * hand, retrying the whole lock operation, we better not stop there
+ * but delegate the handling to ast.
  *
- * If the request is for thread termination P_SINGLE_EXIT, we cannot
- * handle it at all, and simply return EINTR.
+ * If the request is for single-threading at the boundary
+ * P_SINGLE_BOUNDARY, ERESTART is returned regardless of 'how'.  If it
+ * is for thread termination P_SINGLE_EXIT, we cannot handle it at all,
+ * and simply return EINTR, also after the thread was suspended here.
  */
 int
-thread_check_susp(struct thread *td, bool sleep)
+thread_suspend_check_transient(struct thread *td, int how)
 {
 	struct proc *p;
 	int error;
+
+	KASSERT(how == TSC_SLEEPQ || how == TSC_NOSUSPEND,
+	    ("thread_suspend_check_transient: how %d", how));
 
 	/*
 	 * The check for TDA_SUSPEND is racy, but it is enough to
@@ -1522,11 +1530,13 @@ thread_check_susp(struct thread *td, bool sleep)
 	error = 0;
 	p = td->td_proc;
 	PROC_LOCK(p);
-	if (p->p_flag & P_SINGLE_EXIT)
+	if ((p->p_flag & P_SINGLE_EXIT) != 0)
 		error = EINTR;
-	else if (P_SHOULDSTOP(p) ||
-	    ((p->p_flag & P_TRACED) && (td->td_dbgflags & TDB_SUSPEND)))
-		error = sleep ? thread_suspend_check(TSC_BOUNDARY) : ERESTART;
+	else if (P_SHOULDSTOP(p) || ((p->p_flag & P_TRACED) != 0 &&
+	    (td->td_dbgflags & TDB_SUSPEND) != 0)) {
+		error = how == TSC_SLEEPQ ? thread_suspend_check(how) :
+		    ERESTART;
+	}
 	PROC_UNLOCK(p);
 	return (error);
 }
