@@ -38,6 +38,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/ckdint.h>
 #include <sys/dirent.h>
 #include <sys/extattr.h>
 #include <sys/fcntl.h>
@@ -1952,21 +1953,21 @@ tmpfs_extattr_free(struct tmpfs_extattr *ea)
 }
 
 static bool
-tmpfs_extattr_update_mem(struct tmpfs_mount *tmp, ssize_t size)
+tmpfs_extattr_update_mem(struct tmpfs_mount *tmp, ssize_t size, bool force)
 {
+	bool res;
+
 	TMPFS_LOCK(tmp);
-	if (size > 0 &&
-	    !tmpfs_pages_check_avail(tmp, howmany(size, PAGE_SIZE))) {
-		TMPFS_UNLOCK(tmp);
-		return (false);
+	if (size > 0 && !force &&
+	    (!tmpfs_pages_check_avail(tmp, howmany(size, PAGE_SIZE)) ||
+	    tmp->tm_ea_memory_inuse + size > tmp->tm_ea_memory_max)) {
+		res = false;
+	} else {
+		tmp->tm_ea_memory_inuse += size;
+		res = true;
 	}
-	if (tmp->tm_ea_memory_inuse + size > tmp->tm_ea_memory_max) {
-		TMPFS_UNLOCK(tmp);
-		return (false);
-	}
-	tmp->tm_ea_memory_inuse += size;
 	TMPFS_UNLOCK(tmp);
-	return (true);
+	return (res);
 }
 
 static int
@@ -1993,6 +1994,8 @@ tmpfs_deleteextattr(struct vop_deleteextattr_args *ap)
 	namelen = strlen(ap->a_name);
 	if (namelen > EXTATTR_MAXNAMELEN)
 		return (EINVAL);
+	if (tmp->tm_ronly)
+		return (EROFS);
 
 	LIST_FOREACH(ea, &node->tn_extattrs, ea_extattrs) {
 		if (ea->ea_namespace == ap->a_attrnamespace &&
@@ -2005,8 +2008,9 @@ tmpfs_deleteextattr(struct vop_deleteextattr_args *ap)
 		return (ENOATTR);
 	LIST_REMOVE(ea, ea_extattrs);
 	diff = -(sizeof(struct tmpfs_extattr) + namelen + ea->ea_size);
-	tmpfs_extattr_update_mem(tmp, diff);
+	tmpfs_extattr_update_mem(tmp, diff, true);
 	tmpfs_extattr_free(ea);
+	node->tn_status |= TMPFS_NODE_CHANGED;
 	return (0);
 }
 
@@ -2099,7 +2103,6 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 
 	node = VP_TO_TMPFS_NODE(vp);
 	tmp = VFS_TO_TMPFS(vp->v_mount);
-	attr_size = ap->a_uio->uio_resid;
 	diff = 0;
 	if (VN_ISDEV(ap->a_vp))
 		return (EOPNOTSUPP);
@@ -2112,6 +2115,13 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 	namelen = strlen(ap->a_name);
 	if (namelen > EXTATTR_MAXNAMELEN)
 		return (EINVAL);
+	if (ap->a_uio == NULL)
+		return (EOPNOTSUPP);
+	if (tmp->tm_ronly)
+		return (EROFS);
+	attr_size = ap->a_uio->uio_resid;
+	if (attr_size > INT_MAX)
+		return (EINVAL);
 
 	LIST_FOREACH(ea, &node->tn_extattrs, ea_extattrs) {
 		if (ea->ea_namespace == ap->a_attrnamespace &&
@@ -2123,8 +2133,9 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 		}
 	}
 
-	diff += sizeof(struct tmpfs_extattr) + namelen + attr_size;
-	if (!tmpfs_extattr_update_mem(tmp, diff))
+	if (ckd_add(&diff, diff,
+	    sizeof(struct tmpfs_extattr) + namelen + attr_size) ||
+	    !tmpfs_extattr_update_mem(tmp, diff, false))
 		return (ENOSPC);
 	new_ea = malloc(sizeof(struct tmpfs_extattr), M_TMPFSEA, M_WAITOK);
 	new_ea->ea_namespace = ap->a_attrnamespace;
@@ -2140,7 +2151,7 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 		new_ea->ea_size = 0;
 	}
 	if (error != 0) {
-		tmpfs_extattr_update_mem(tmp, -diff);
+		tmpfs_extattr_update_mem(tmp, -diff, true);
 		tmpfs_extattr_free(new_ea);
 		return (error);
 	}
@@ -2149,6 +2160,7 @@ tmpfs_setextattr(struct vop_setextattr_args *ap)
 		tmpfs_extattr_free(ea);
 	}
 	LIST_INSERT_HEAD(&node->tn_extattrs, new_ea, ea_extattrs);
+	node->tn_status |= TMPFS_NODE_CHANGED;
 	return (0);
 }
 
@@ -2236,6 +2248,23 @@ tmpfs_ioctl(struct vop_ioctl_args *ap)
 	return (error);
 }
 
+static int
+tmpfs_update_atime(struct vop_update_atime_args *ap)
+{
+	struct vnode *vp;
+	struct mount *mp;
+	struct tmpfs_node *node;
+
+	vp = ap->a_vp;
+	mp = vp->v_mount;
+	node = VP_TO_TMPFS_NODE(vp);
+	if ((mp->mnt_flag & (MNT_NOATIME | MNT_RDONLY)) == 0) {
+		tmpfs_set_accessed(VFS_TO_TMPFS(mp), node);
+		tmpfs_itimes(vp, ap->a_ts, NULL);
+	}
+	return (0);
+}
+
 /*
  * Vnode operations vector used for files stored in a tmpfs file system.
  */
@@ -2284,6 +2313,7 @@ struct vop_vector tmpfs_vnodeop_entries = {
 	.vop_setextattr =		tmpfs_setextattr,
 	.vop_add_writecount =		vop_stdadd_writecount_nomsync,
 	.vop_ioctl =			tmpfs_ioctl,
+	.vop_update_atime =		tmpfs_update_atime,
 };
 VFS_VOP_VECTOR_REGISTER(tmpfs_vnodeop_entries);
 

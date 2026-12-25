@@ -2363,6 +2363,16 @@ vfs_write_suspend(struct mount *mp, int flags)
 {
 	int error;
 
+	/*
+	 * As an optimization, first sync with MNT_NOWAIT to start
+	 * async writes.  Then write any remaining dirty data and
+	 * metadata and wait for it to finish with MNT_SUSPEND.
+	 */
+	if (vn_start_write(NULL, &mp, V_NOWAIT) == 0) {
+		(void)VFS_SYNC(mp, MNT_NOWAIT);
+		vn_finished_write(mp);
+	}
+
 	vfs_op_enter(mp);
 
 	MNT_ILOCK(mp);
@@ -2372,24 +2382,26 @@ vfs_write_suspend(struct mount *mp, int flags)
 		MNT_IUNLOCK(mp);
 		return (EALREADY);
 	}
-	while (mp->mnt_kern_flag & MNTK_SUSPEND)
+
+	for (;;) {
+		/*
+		 * Unmount holds a write reference on the mount point.
+		 * If we own busy reference and drain for writers, we
+		 * deadlock with the reference draining in the unmount
+		 * path.  Callers of vfs_write_suspend() must specify
+		 * VS_SKIP_UNMOUNT if vfs_busy() reference is owned
+		 * and caller is not in the unmount context.
+		 */
+		if ((flags & VS_SKIP_UNMOUNT) != 0 &&
+		    (mp->mnt_kern_flag & MNTK_UNMOUNT) != 0) {
+			vfs_op_exit_locked(mp);
+			MNT_IUNLOCK(mp);
+			return (EBUSY);
+		}
+		if ((mp->mnt_kern_flag & MNTK_SUSPEND) == 0)
+			break;
 		msleep(&mp->mnt_flag, MNT_MTX(mp), PRI_MAX_KERN, "wsuspfs", 0);
-
-	/*
-	 * Unmount holds a write reference on the mount point.  If we
-	 * own busy reference and drain for writers, we deadlock with
-	 * the reference draining in the unmount path.  Callers of
-	 * vfs_write_suspend() must specify VS_SKIP_UNMOUNT if
-	 * vfs_busy() reference is owned and caller is not in the
-	 * unmount context.
-	 */
-	if ((flags & VS_SKIP_UNMOUNT) != 0 &&
-	    (mp->mnt_kern_flag & MNTK_UNMOUNT) != 0) {
-		vfs_op_exit_locked(mp);
-		MNT_IUNLOCK(mp);
-		return (EBUSY);
 	}
-
 	mp->mnt_kern_flag |= MNTK_SUSPEND;
 	mp->mnt_susp_owner = curthread;
 	if (mp->mnt_writeopcount > 0)
@@ -2440,10 +2452,12 @@ vfs_write_resume(struct mount *mp, int flags)
 
 /*
  * Helper loop around vfs_write_suspend() for filesystem unmount VFS
- * methods.
+ * methods.  Entered with the write reference held, and an error
+ * return keeps the reference, to be released by callers.  The flags
+ * are passed to vfs_write_suspend().
  */
 int
-vfs_write_suspend_umnt(struct mount *mp)
+vfs_write_suspend_umnt(struct mount *mp, int flags)
 {
 	int error;
 
@@ -2453,7 +2467,7 @@ vfs_write_suspend_umnt(struct mount *mp)
 	/* dounmount() already called vn_start_write(). */
 	for (;;) {
 		vn_finished_write(mp);
-		error = vfs_write_suspend(mp, 0);
+		error = vfs_write_suspend(mp, flags);
 		if (error != 0) {
 			vn_start_write(NULL, &mp, V_WAIT);
 			return (error);

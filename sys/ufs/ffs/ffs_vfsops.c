@@ -352,7 +352,7 @@ ffs_mount(struct mount *mp)
 	struct thread *td;
 	struct ufsmount *ump = NULL;
 	struct fs *fs;
-	int error, flags;
+	int error, flags, old_fs_clean;
 	int error1 __diagused;
 	uint64_t mntorflags, saved_mnt_flag;
 	accmode_t accmode;
@@ -508,9 +508,11 @@ ffs_mount(struct mount *mp)
 			 */
 			if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0)
 				return (error);
-			error = vfs_write_suspend_umnt(mp);
-			if (error != 0)
+			error = vfs_write_suspend_umnt(mp, 0);
+			if (error != 0) {
+				vn_finished_write(mp);
 				return (error);
+			}
 
 			fs->fs_ronly = 1;
 			if (MOUNTEDSOFTDEP(mp)) {
@@ -634,11 +636,18 @@ ffs_mount(struct mount *mp)
 			g_topology_unlock();
 			if (error)
 				return (error);
-			if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0)
+			if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0) {
+on_err:
+				g_topology_lock();
+				g_access(ump->um_cp, 0, -1, -1);
+				g_topology_unlock();
 				return (error);
-			error = vfs_write_suspend_umnt(mp);
-			if (error != 0)
-				return (error);
+			}
+			error = vfs_write_suspend_umnt(mp, 0);
+			if (error != 0) {
+				vn_finished_write(mp);
+				goto on_err;
+			}
 			fs->fs_ronly = 0;
 			MNT_ILOCK(mp);
 			saved_mnt_flag = MNT_RDONLY;
@@ -656,18 +665,27 @@ ffs_mount(struct mount *mp)
 				mp->mnt_flag |= saved_mnt_flag;
 				MNT_IUNLOCK(mp);
 				vfs_write_resume(mp, 0);
-				return (error);
+				goto on_err;
 			}
+			old_fs_clean = fs->fs_clean;
 			fs->fs_clean = 0;
 			if ((error = ffs_sbupdate(ump, MNT_WAIT, 0)) != 0) {
 				fs->fs_ronly = 1;
-				if ((fs->fs_flags & FS_DOSOFTDEP) != 0)
+				if (MOUNTEDSOFTDEP(mp)) {
+					softdep_cancel_sbupdate(ump);
 					softdep_unmount(mp);
+				}
 				MNT_ILOCK(mp);
 				mp->mnt_flag |= saved_mnt_flag;
 				MNT_IUNLOCK(mp);
 				vfs_write_resume(mp, 0);
-				return (error);
+				devvp = ump->um_devvp;
+				vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
+				/* Invalidate dirty sb and summary blocks. */
+				vinvalbuf(devvp, V_ALLOWCLEAN, 0, 0);
+				VOP_UNLOCK(devvp);
+				fs->fs_clean = old_fs_clean;
+				goto on_err;
 			}
 			if (fs->fs_snapinum[0] != 0)
 				ffs_snapshot_mount(mp);
@@ -779,7 +797,7 @@ ffs_reload(struct mount *mp, int flags)
 	 */
 	devvp = VFSTOUFS(mp)->um_devvp;
 	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
-	if (vinvalbuf(devvp, 0, 0, 0) != 0)
+	if (vinvalbuf(devvp, V_ALLOWCLEAN, 0, 0) != 0)
 		panic("ffs_reload: dirty1");
 	VOP_UNLOCK(devvp);
 
@@ -1253,7 +1271,7 @@ ffs_unmount(struct mount *mp, int mntflags)
 	}
 #endif
 	if (susp) {
-		error = vfs_write_suspend_umnt(mp);
+		error = vfs_write_suspend_umnt(mp, 0);
 		if (error != 0)
 			goto fail1;
 	}
@@ -1595,6 +1613,9 @@ loop:
 		 * for a quick test.  Since there might be hundreds of
 		 * thousands of vnodes, we cannot afford even a subroutine
 		 * call unless there's a good chance that we have work to do.
+		 * With MNT_WAIT, writes in flight are work too:
+		 * ffs_syncvnode() waits for them, e.g. for the writes
+		 * started by the MNT_NOWAIT pass of vfs_write_suspend().
 		 */
 		if (vp->v_type == VNON) {
 			VI_UNLOCK(vp);
@@ -1603,7 +1624,8 @@ loop:
 		ip = VTOI(vp);
 		if ((ip->i_flag &
 		    (IN_ACCESS | IN_CHANGE | IN_MODIFIED | IN_UPDATE)) == 0 &&
-		    vp->v_bufobj.bo_dirty.bv_cnt == 0) {
+		    vp->v_bufobj.bo_dirty.bv_cnt == 0 &&
+		    (waitfor != MNT_WAIT || vp->v_bufobj.bo_numoutput == 0)) {
 			VI_UNLOCK(vp);
 			continue;
 		}

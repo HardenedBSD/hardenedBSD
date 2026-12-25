@@ -143,7 +143,7 @@ ext2_mount(struct mount *mp)
 
 	fspec = NULL;
 	error = vfs_getopt(opts, "from", (void **)&fspec, &len);
-	if (!error && fspec[len - 1] != '\0')
+	if (error == 0 && (len == 0 || fspec[len - 1] != '\0'))
 		return (EINVAL);
 
 	/*
@@ -749,7 +749,7 @@ ext2_reload(struct mount *mp, struct thread *td)
 	 */
 	devvp = VFSTOEXT2(mp)->um_devvp;
 	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
-	if (vinvalbuf(devvp, 0, 0, 0) != 0)
+	if (vinvalbuf(devvp, V_ALLOWCLEAN, 0, 0) != 0)
 		panic("ext2_reload: dirty1");
 	VOP_UNLOCK(devvp);
 

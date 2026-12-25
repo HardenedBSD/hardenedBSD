@@ -81,7 +81,18 @@ attrs_body() {
 	test_unmount
 }
 
+# Begin FreeBSD
+if true; then
+atf_test_case negative cleanup
+negative_cleanup() {
+	umount -f tmp 2>/dev/null || :
+}
+else
+# End FreeBSD
 atf_test_case negative
+# Begin FreeBSD
+fi
+# End FreeBSD
 negative_head() {
 	atf_set "descr" "Tests that negative values passed to to -s are" \
 	                "handled correctly"
@@ -89,8 +100,17 @@ negative_head() {
 }
 negative_body() {
 	mkdir tmp
+	# Begin FreeBSD
+	if true; then
+		atf_check -s eq:1 -o empty -e match:"Invalid argument" \
+		    mount -t tmpfs -o -s-10 tmpfs tmp
+	else
+	# End FreeBSD
 	test_mount -o -s-10
 	test_unmount
+	# Begin FreeBSD
+	fi
+	# End FreeBSD
 }
 
 # Begin FreeBSD
@@ -112,11 +132,19 @@ large_head() {
 	atf_set "require.user" "root"
 }
 large_body() {
+	# Begin FreeBSD
+	if true; then
+		# strtoq() returns QUAD_MAX on overflow, so it is rejected.
+		mkdir tmp
+		atf_check -s eq:1 -o empty -e match:"Invalid argument" \
+		    mount -t tmpfs -o -s9223372036854775807 tmpfs tmp
+		rmdir tmp
+	else
+	# End FreeBSD
 	test_mount -o -s9223372036854775807
 	test_unmount
-
 	# Begin FreeBSD
-	atf_expect_fail "-o -s<large-size> succeeds unexpectedly on FreeBSD - bug 212862"
+	fi
 	# End FreeBSD
 
 	mkdir tmp

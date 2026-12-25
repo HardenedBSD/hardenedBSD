@@ -874,12 +874,13 @@ tarfs_alloc_mount(struct mount *mp, struct vnode *vp,
 	/* Get source metadata */
 	error = VOP_GETATTR(vp, &va, td->td_ucred);
 	if (error != 0) {
+		VOP_UNLOCK(vp);
 		return (error);
 	}
-	VOP_UNLOCK(vp);
 	mtime = va.va_mtime.tv_sec;
 
 	mp->mnt_iosize_max = vp->v_mount->mnt_iosize_max;
+	VOP_UNLOCK(vp);
 
 	/* Allocate and initialize tarfs mount structure */
 	tmp = malloc(sizeof(*tmp), M_TARFSMNT, M_WAITOK | M_ZERO);
@@ -966,10 +967,10 @@ tarfs_mount(struct mount *mp)
 		root_mode = va.va_mode;
 
 	error = vfs_getopt(mp->mnt_optnew, "from", (void **)&from, &len);
-	if (error != 0 || from[len - 1] != '\0')
+	if (error != 0 || len == 0 || from[len - 1] != '\0')
 		return (EINVAL);
 	error = vfs_getopt(mp->mnt_optnew, "as", (void **)&as, &aslen);
-	if (error != 0 || as[aslen - 1] != '\0')
+	if (error != 0 || aslen == 0 || as[aslen - 1] != '\0')
 		as = from;
 
 	/* Find the source tarball */

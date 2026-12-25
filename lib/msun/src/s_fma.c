@@ -129,6 +129,8 @@ add_and_denormalize(double a, double b, int scale)
 			hibits += 1 - (((hibits ^ lobits) >> 62) & 2);
 			INSERT_WORD64(sum.hi, hibits);
 		}
+		if (bits_lost == 1)
+			feraiseexcept(FE_UNDERFLOW);
 	}
 	return (ldexp(sum.hi, scale));
 }
@@ -192,9 +194,9 @@ fma
 #endif
 (double x, double y, double z)
 {
-	double xs, ys, zs, adj;
-	struct dd xy, r;
-	int oround;
+	double xs, ys, zs, adj, ret;
+	struct dd xy, r, sum;
+	int inexact, oround;
 	int ex, ey, ez;
 	int spread;
 
@@ -221,9 +223,11 @@ fma
 	/*
 	 * If x * y and z are many orders of magnitude apart, the scaling
 	 * will overflow, so we handle these cases specially.  Rounding
-	 * modes other than FE_TONEAREST are painful.
+	 * modes other than FE_TONEAREST are painful.  Here |x * y| is
+	 * below ulp(z) / 4, which is half of the spacing below |z| when
+	 * |z| is a power of two.
 	 */
-	if (spread < -DBL_MANT_DIG) {
+	if (spread < -DBL_MANT_DIG - 1) {
 		feraiseexcept(FE_INEXACT);
 		if (!isnormal(z))
 			feraiseexcept(FE_UNDERFLOW);
@@ -252,6 +256,7 @@ fma
 	else
 		zs = copysign(DBL_MIN, zs);
 
+	inexact = fetestexcept(FE_INEXACT);
 	fesetround(FE_TONEAREST);
 	/* work around clang issue #8472 */
 	volatile double vxs = xs;
@@ -266,6 +271,14 @@ fma
 	 */
 	xy = dd_mul(vxs, ys);
 	r = dd_add(xy.hi, zs);
+
+	/*
+	 * dd_mul() and dd_add() are exact, but raise FE_INEXACT when x*y
+	 * or xy.hi + zs does not fit in a double.  The operations
+	 * below raise it when x*y + z is inexact.
+	 */
+	if (inexact == 0)
+		feclearexcept(FE_INEXACT);
 
 	spread = ex + ey;
 
@@ -282,17 +295,22 @@ fma
 	if (oround != FE_TONEAREST) {
 		/*
 		 * There is no need to worry about double rounding in directed
-		 * rounding modes.
+		 * rounding modes.  But if the sum is inexact and lands on a
+		 * subnormal, ldexp() is exact and does not raise FE_UNDERFLOW.
 		 */
+		sum = dd_add(r.hi, add_adjusted(r.lo, xy.lo));
 		fesetround(oround);
 		/* work around clang issue #8472 */
-		volatile double vrlo = r.lo;
-		adj = vrlo + xy.lo;
-		return (ldexp(r.hi + adj, spread));
+		volatile double vlo = sum.lo;
+		ret = ldexp(sum.hi + vlo, spread);
+		if (sum.lo != 0 && fabs(ret) < DBL_MIN)
+			feraiseexcept(FE_UNDERFLOW);
+		return (ret);
 	}
 
 	adj = add_adjusted(r.lo, xy.lo);
-	if (spread + ilogb(r.hi) > -1023)
+	/* After cancellation, r.hi can be normal while the sum is not. */
+	if (spread + ilogb(r.hi + adj) > -1023)
 		return (ldexp(r.hi + adj, spread));
 	else
 		return (add_and_denormalize(r.hi, adj, spread));
