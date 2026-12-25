@@ -5220,7 +5220,6 @@ pmap_update_strided(pmap_t pmap, pd_entry_t *ptep, pd_entry_t *ptep_end,
 	intr_restore(intr);
 }
 
-#if VM_NRESERVLEVEL > 0
 /*
  * After promotion from 512 4KB page mappings to a single 2MB page mapping,
  * replace the many pv entries for the 4KB page mappings by a single pv entry
@@ -5539,7 +5538,24 @@ set_l3:
 	    pmap);
 	return (true);
 }
-#endif /* VM_NRESERVLEVEL > 0 */
+
+/*
+ * Returns a reservation level if the given page belongs to a fully populated
+ * reservation and -1 otherwise.  An unmanaged fictitious page, which cannot
+ * have an underlying reservation, is treated as if it belongs to a fully
+ * populated level 1 reservation.
+ */
+static inline int
+pmap_level_iffullpop(vm_page_t m)
+{
+	if (__predict_true((m->flags & PG_FICTITIOUS) == 0)) {
+#if VM_NRESERVLEVEL > 0
+		return (vm_reserv_level_iffullpop(m));
+#endif
+	} else if ((m->oflags & VPO_UNMANAGED) != 0)
+		return (1);
+	return (-1);
+}
 
 static int
 pmap_enter_largepage(pmap_t pmap, vm_offset_t va, pt_entry_t pte, int flags,
@@ -5930,19 +5946,17 @@ pmap_enter(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
 		KASSERT(m->psind > 0, ("pmap_enter: m->psind < psind"));
 		rv = pmap_enter_l3c(pmap, va, new_l3 | ATTR_CONTIGUOUS, flags,
 		    m, &mpte, &lock);
-#if VM_NRESERVLEVEL > 0
+
 		/*
 		 * Attempt L2 promotion, if both the PTP and a level 1
 		 * reservation are fully populated.
 		 */
 		if (rv == KERN_SUCCESS &&
 		    (mpte == NULL || mpte->ref_count == NL3PG) &&
-		    (m->flags & PG_FICTITIOUS) == 0 &&
-		    vm_reserv_level_iffullpop(m) == 1) {
+		    pmap_level_iffullpop(m) == 1) {
 			pde = pmap_l2(pmap, va);
 			(void)pmap_promote_l2(pmap, pde, va, mpte, &lock);
 		}
-#endif
 		goto out;
 	}
 
@@ -6177,7 +6191,6 @@ validate:
 		dsb(ishst);
 	}
 
-#if VM_NRESERVLEVEL > 0
 	/*
 	 * First, attempt L3C promotion, if the virtual and physical addresses
 	 * are aligned with each other and an underlying reservation has the
@@ -6187,12 +6200,10 @@ validate:
 	 * the PTP are fully populated, attempt L2 promotion.
 	 */
 	if ((va & L3C_OFFSET) == (pa & L3C_OFFSET) &&
-	    (m->flags & PG_FICTITIOUS) == 0 &&
-	    (full_lvl = vm_reserv_level_iffullpop(m)) >= 0 &&
+	    (full_lvl = pmap_level_iffullpop(m)) >= 0 &&
 	    pmap_promote_l3c(pmap, l3, va) &&
 	    full_lvl == 1 && (mpte == NULL || mpte->ref_count == NL3PG))
 		(void)pmap_promote_l2(pmap, pde, va, mpte, &lock);
-#endif
 
 	rv = KERN_SUCCESS;
 
@@ -6727,6 +6738,7 @@ pmap_enter_object(pmap_t pmap, vm_offset_t start, vm_offset_t end,
 	struct rwlock *lock;
 	vm_offset_t va;
 	vm_page_t m, mpte;
+	vm_prot_t quick_prot;
 	int rv;
 
 	KASSERT((pmap == kernel_pmap) == ADDR_IS_KERNEL(start),
@@ -6759,10 +6771,14 @@ pmap_enter_object(pmap_t pmap, vm_offset_t start, vm_offset_t end,
 			 * promotion might be possible at the ends of [start,
 			 * end).  However, in practice, those promotion
 			 * attempts are so unlikely to succeed that they are
-			 * not worth trying.
+			 * not worth trying.  Fictitious pages are the
+			 * exception, because no pager sets their psind.
 			 */
-			mpte = pmap_enter_quick_locked(pmap, va, m, prot |
-			    VM_PROT_NO_PROMOTE, mpte, &lock);
+			quick_prot = prot;
+			if ((m->flags & PG_FICTITIOUS) == 0)
+				quick_prot |= VM_PROT_NO_PROMOTE;
+			mpte = pmap_enter_quick_locked(pmap, va, m, quick_prot,
+			    mpte, &lock);
 			m = vm_radix_iter_step(&pages);
 		}
 	}
@@ -6927,7 +6943,6 @@ pmap_enter_quick_locked(pmap_t pmap, vm_offset_t va, vm_page_t m,
 	pmap_store(l3, l3_val);
 	dsb(ishst);
 
-#if VM_NRESERVLEVEL > 0
 	/*
 	 * First, attempt L3C promotion, if the virtual and physical addresses
 	 * are aligned with each other and an underlying reservation has the
@@ -6938,8 +6953,7 @@ pmap_enter_quick_locked(pmap_t pmap, vm_offset_t va, vm_page_t m,
 	 */
 	if ((prot & VM_PROT_NO_PROMOTE) == 0 &&
 	    (va & L3C_OFFSET) == (pa & L3C_OFFSET) &&
-	    (m->flags & PG_FICTITIOUS) == 0 &&
-	    (full_lvl = vm_reserv_level_iffullpop(m)) >= 0 &&
+	    (full_lvl = pmap_level_iffullpop(m)) >= 0 &&
 	    pmap_promote_l3c(pmap, l3, va) &&
 	    full_lvl == 1 && (mpte == NULL || mpte->ref_count == NL3PG)) {
 		if (l2 == NULL)
@@ -6952,7 +6966,6 @@ pmap_enter_quick_locked(pmap_t pmap, vm_offset_t va, vm_page_t m,
 		if (pmap_promote_l2(pmap, l2, va, mpte, lockp))
 			mpte = NULL;
 	}
-#endif
 
 	return (mpte);
 }
