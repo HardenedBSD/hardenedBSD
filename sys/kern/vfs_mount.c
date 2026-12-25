@@ -36,12 +36,13 @@
  * SUCH DAMAGE.
  */
 
-#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/ckdint.h>
 #include <sys/conf.h>
-#include <sys/smp.h>
 #include <sys/devctl.h>
 #include <sys/eventhandler.h>
 #include <sys/fcntl.h>
+#include <sys/filedesc.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/ktr.h>
@@ -53,15 +54,14 @@
 #include <sys/namei.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
-#include <sys/filedesc.h>
 #include <sys/reboot.h>
 #include <sys/sbuf.h>
+#include <sys/smp.h>
 #include <sys/stdarg.h>
-#include <sys/syscallsubr.h>
-#include <sys/sysproto.h>
 #include <sys/sx.h>
+#include <sys/syscallsubr.h>
 #include <sys/sysctl.h>
-#include <sys/systm.h>
+#include <sys/sysproto.h>
 #include <sys/taskqueue.h>
 #include <sys/vnode.h>
 #include <vm/uma.h>
@@ -2314,8 +2314,17 @@ dounmount(struct mount *mp, uint64_t flags, struct thread *td)
 
 	vfs_op_enter(mp);
 
-	vn_start_write(NULL, &mp, V_WAIT);
+	/*
+	 * Do vn_start_write() inline, and set MNTK_UNMOUNT in the same
+	 * interlock hold.  Otherwise, a VS_SKIP_UNMOUNT suspender could
+	 * miss MNTK_UNMOUNT and wait for our write reference, while we
+	 * wait for its busy to drain.
+	 */
 	MNT_ILOCK(mp);
+	while ((mp->mnt_kern_flag & MNTK_SUSPEND) != 0)
+		msleep(&mp->mnt_flag, MNT_MTX(mp), PRI_MAX_KERN, "suspfs", 0);
+	MNT_REF(mp);
+	mp->mnt_writeopcount++;
 	if ((mp->mnt_kern_flag & MNTK_UNMOUNT) != 0 ||
 	    (mp->mnt_flag & MNT_UPDATE) != 0 ||
 	    !TAILQ_EMPTY(&mp->mnt_uppers)) {
@@ -2616,25 +2625,31 @@ vfs_getopt_size(struct vfsoptlist *opts, const char *name, off_t *value)
 	iv = strtoq(opt_value, &vtp, 0);
 	if (vtp == opt_value || (vtp[0] != '\0' && vtp[1] != '\0'))
 		return (EINVAL);
-	if (iv < 0)
+	if (iv < 0 || iv == QUAD_MAX)
 		return (EINVAL);
 	switch (vtp[0]) {
 	case 't': case 'T':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 		/* FALLTHROUGH */
 	case 'g': case 'G':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 		/* FALLTHROUGH */
 	case 'm': case 'M':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 		/* FALLTHROUGH */
 	case 'k': case 'K':
-		iv *= 1024;
+		if (ckd_mul(&iv, iv, 1024))
+			return (EINVAL);
 	case '\0':
 		break;
 	default:
 		return (EINVAL);
 	}
+	if (iv < 0 || iv > OFF_MAX)
+		return (EINVAL);
 	*value = iv;
 
 	return (0);
@@ -3149,6 +3164,7 @@ vfs_remount_ro(struct mount *mp)
 		if (mp->mnt_opt != NULL)
 			vfs_freeopts(mp->mnt_opt);
 		mp->mnt_opt = mp->mnt_optnew;
+		(void)VFS_STATFS(mp, &mp->mnt_stat);
 	} else {
 		MNT_ILOCK(mp);
 		mp->mnt_flag &= ~(MNT_UPDATE | MNT_FORCE | MNT_RDONLY);
@@ -3197,7 +3213,7 @@ suspend_all_fs(void)
 			vfs_unbusy(mp);
 			continue;
 		}
-		error = vfs_write_suspend(mp, 0);
+		error = vfs_write_suspend(mp, VS_SKIP_UNMOUNT);
 		if (error == 0) {
 			MNT_ILOCK(mp);
 			MPASS((mp->mnt_kern_flag & MNTK_SUSPEND_ALL) == 0);

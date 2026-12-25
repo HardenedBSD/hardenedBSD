@@ -134,14 +134,13 @@ update_mp(struct mount *mp, struct thread *td)
 
 	if (!vfs_getopt(mp->mnt_optnew, "kiconv", NULL, NULL)) {
 		if (msdosfs_iconv != NULL) {
-			error = vfs_getopt(mp->mnt_optnew,
-			    "cs_win", &win, NULL);
+			win = vfs_getopts(mp->mnt_optnew, "cs_win", &error);
 			if (!error)
-				error = vfs_getopt(mp->mnt_optnew,
-				    "cs_local", &local, NULL);
+				local = vfs_getopts(mp->mnt_optnew,
+				    "cs_local", &error);
 			if (!error)
-				error = vfs_getopt(mp->mnt_optnew,
-				    "cs_dos", &dos, NULL);
+				dos = vfs_getopts(mp->mnt_optnew,
+				    "cs_dos", &error);
 			if (!error) {
 				msdosfs_iconv->open(win, local, &pmp->pm_u2w);
 				msdosfs_iconv->open(local, win, &pmp->pm_w2u);
@@ -253,14 +252,23 @@ msdosfs_mount(struct mount *mp)
 		    vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0)) {
 			if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0)
 				return (error);
-			error = vfs_write_suspend_umnt(mp);
-			if (error != 0)
+			error = vfs_write_suspend_umnt(mp, 0);
+			if (error != 0) {
+				vn_finished_write(mp);
 				return (error);
+			}
 
 			flags = WRITECLOSE;
 			if (mp->mnt_flag & MNT_FORCE)
 				flags |= FORCECLOSE;
 			error = vflush(mp, 0, flags, td);
+			/*
+			 * vflush() fsyncs each vnode before reclaiming
+			 * it.  Flush what was left on devvp after the
+			 * last one, and FSInfo.
+			 */
+			if (error == 0)
+				error = VFS_SYNC(mp, MNT_WAIT);
 			if (error != 0) {
 				vfs_write_resume(mp, 0);
 				return (error);
@@ -352,7 +360,8 @@ msdosfs_mount(struct mount *mp)
 	 * Not an update, or updating the name: look up the name
 	 * and verify that it refers to a sensible disk device.
 	 */
-	if (vfs_getopt(mp->mnt_optnew, "from", (void **)&from, NULL))
+	from = vfs_getopts(mp->mnt_optnew, "from", &error);
+	if (from == NULL)
 		return (EINVAL);
 	NDINIT(&ndp, LOOKUP, FOLLOW | LOCKLEAF, UIO_SYSSPACE, from);
 	error = namei(&ndp);
@@ -897,7 +906,7 @@ msdosfs_unmount(struct mount *mp, int mntflags)
 	susp = (pmp->pm_flags & MSDOSFSMNT_RONLY) == 0;
 
 	if (susp) {
-		error = vfs_write_suspend_umnt(mp);
+		error = vfs_write_suspend_umnt(mp, 0);
 		if (error != 0)
 			return (error);
 	}
@@ -1103,9 +1112,22 @@ msdosfs_sync(struct mount *mp, int waitfor)
 	struct thread *td;
 	struct denode *dep;
 	struct msdosfsmount *pmp = VFSTOMSDOSFS(mp);
-	int error, allerror = 0;
+	int error, allerror = 0, lkflags;
+	bool suspend;
 
 	td = curthread;
+
+	/*
+	 * Suspension needs the same as MNT_WAIT: all writes done,
+	 * including those started by the MNT_NOWAIT pass of
+	 * vfs_write_suspend().
+	 */
+	suspend = waitfor == MNT_SUSPEND;
+	if (suspend)
+		waitfor = MNT_WAIT;
+	lkflags = LK_EXCLUSIVE | LK_INTERLOCK;
+	if (waitfor != MNT_WAIT)
+		lkflags |= LK_NOWAIT;
 
 	/*
 	 * If we ever switch to not updating all of the FATs all the time,
@@ -1131,11 +1153,12 @@ loop:
 		if ((dep->de_flag &
 		    (DE_ACCESS | DE_CREATE | DE_UPDATE | DE_MODIFIED)) == 0 &&
 		    (vp->v_bufobj.bo_dirty.bv_cnt == 0 ||
-		    waitfor == MNT_LAZY)) {
+		    waitfor == MNT_LAZY) &&
+		    (waitfor != MNT_WAIT || vp->v_bufobj.bo_numoutput == 0)) {
 			VI_UNLOCK(vp);
 			continue;
 		}
-		error = vget(vp, LK_EXCLUSIVE | LK_NOWAIT | LK_INTERLOCK);
+		error = vget(vp, lkflags);
 		if (error) {
 			if (error == ENOENT) {
 				MNT_VNODE_FOREACH_ALL_ABORT(mp, nvp);
@@ -1164,7 +1187,7 @@ loop:
 	if (error != 0)
 		allerror = error;
 
-	if (allerror == 0 && waitfor == MNT_SUSPEND) {
+	if (allerror == 0 && suspend) {
 		MNT_ILOCK(mp);
 		mp->mnt_kern_flag |= MNTK_SUSPEND2 | MNTK_SUSPENDED;
 		MNT_IUNLOCK(mp);

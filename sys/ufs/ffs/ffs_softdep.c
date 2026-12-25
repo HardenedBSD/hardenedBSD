@@ -141,6 +141,13 @@ softdep_setup_sbupdate(struct ufsmount *ump,
 }
 
 void
+softdep_cancel_sbupdate(struct ufsmount *ump)
+{
+
+	panic("softdep_cancel_sbupdate called");
+}
+
+void
 softdep_setup_inomapdep(struct buf *bp,
 	struct inode *ip,
 	ino_t newinum,
@@ -3107,9 +3114,9 @@ journal_suspend(struct ufsmount *ump)
 		stat_journal_min++;
 		mp->mnt_kern_flag |= MNTK_SUSPEND;
 		mp->mnt_susp_owner = ump->softdep_flushtd;
+		jblocks->jb_suspended = 1;
 		set = true;
 	}
-	jblocks->jb_suspended = 1;
 	MNT_IUNLOCK(mp);
 	if (!set)
 		vfs_op_exit(mp);
@@ -9733,6 +9740,38 @@ softdep_setup_sbupdate(
 	ACQUIRE_LOCK(ump);
 	WORKLIST_INSERT(&bp->b_dep, &sbdep->sb_list);
 	FREE_LOCK(ump);
+}
+
+/*
+ * Called when a failed superblock write is abandoned, just before
+ * softdep_unmount().  Drop the sbdep left on the superblock buf, and
+ * discard the buf.
+ */
+void
+softdep_cancel_sbupdate(struct ufsmount *ump)
+{
+	struct worklist *wk;
+	struct buf *bp;
+	struct fs *fs;
+
+	KASSERT(MOUNTEDSOFTDEP(UFSTOVFS(ump)) != 0,
+	    ("softdep_cancel_sbupdate called on non-softdep filesystem"));
+	fs = ump->um_fs;
+	bp = getblk(ump->um_devvp, btodb(fs->fs_sblockloc),
+	    (int)fs->fs_sbsize, 0, 0, GB_NOCREAT);
+	if (bp == NULL)
+		return;
+	ACQUIRE_LOCK(ump);
+	LIST_FOREACH(wk, &bp->b_dep, wk_list)
+		if (wk->wk_type == D_SBDEP)
+			break;
+	if (wk != NULL) {
+		WORKLIST_REMOVE(wk);
+		WORKITEM_FREE(wk, D_SBDEP);
+	}
+	FREE_LOCK(ump);
+	bp->b_flags |= B_INVAL | B_NOCACHE;
+	brelse(bp);
 }
 
 /*

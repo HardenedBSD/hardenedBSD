@@ -575,7 +575,7 @@ tmpfs_alloc_node(struct mount *mp, struct tmpfs_mount *tmp, __enum_uint8(vtype) 
 		 */
 		return (EBUSY);
 	}
-	if ((mp->mnt_kern_flag & MNT_RDONLY) != 0)
+	if (tmp->tm_ronly)
 		return (EROFS);
 
 	nnode = uma_zalloc_smr(tmpfs_node_pool, M_WAITOK);
@@ -764,6 +764,8 @@ tmpfs_free_node_locked(struct tmpfs_mount *tmp, struct tmpfs_node *node,
 
 	while ((ea = LIST_FIRST(&node->tn_extattrs)) != NULL) {
 		LIST_REMOVE(ea, ea_extattrs);
+		tmp->tm_ea_memory_inuse -= sizeof(struct tmpfs_extattr) +
+		    ea->ea_namelen + ea->ea_size;
 		tmpfs_extattr_free(ea);
 	}
 
@@ -2304,6 +2306,7 @@ tmpfs_chtimes(struct vnode *vp, struct vattr *vap,
 {
 	int error;
 	struct tmpfs_node *node;
+	const struct timespec *acc, *mod;
 
 	ASSERT_VOP_ELOCKED(vp, "chtimes");
 
@@ -2321,13 +2324,19 @@ tmpfs_chtimes(struct vnode *vp, struct vattr *vap,
 	if (error != 0)
 		return (error);
 
-	if (vap->va_atime.tv_sec != VNOVAL)
+	acc = mod = NULL;
+	if (vap->va_atime.tv_sec != VNOVAL) {
 		node->tn_accessed = true;
-	if (vap->va_mtime.tv_sec != VNOVAL)
-		node->tn_status |= TMPFS_NODE_MODIFIED;
+		node->tn_status |= TMPFS_NODE_CHANGED;
+		acc = &vap->va_atime;
+	}
+	if (vap->va_mtime.tv_sec != VNOVAL) {
+		node->tn_status |= TMPFS_NODE_MODIFIED | TMPFS_NODE_CHANGED;
+		mod = &vap->va_mtime;
+	}
 	if (vap->va_birthtime.tv_sec != VNOVAL)
-		node->tn_status |= TMPFS_NODE_MODIFIED;
-	tmpfs_itimes(vp, &vap->va_atime, &vap->va_mtime);
+		node->tn_status |= TMPFS_NODE_CHANGED;
+	tmpfs_itimes(vp, acc, mod);
 	if (vap->va_birthtime.tv_sec != VNOVAL)
 		node->tn_birthtime = vap->va_birthtime;
 	ASSERT_VOP_ELOCKED(vp, "chtimes2");

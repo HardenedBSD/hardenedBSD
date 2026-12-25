@@ -624,8 +624,12 @@ again:
 		}
 	}
 
-        if (error)
+	if (error != 0) {
+		UFS_LOCK(ump);
+		ump->um_qflags[type] |= QTF_CLOSING;
+		UFS_UNLOCK(ump);
 		quotaoff_inchange(td, mp, type);
+	}
 	UFS_LOCK(ump);
 	ump->um_qflags[type] &= ~QTF_OPENING;
 	KASSERT((ump->um_qflags[type] & QTF_CLOSING) == 0,
@@ -717,19 +721,22 @@ quotaoff_inchange1(struct thread *td, struct mount *mp, int type)
 	 * failing due to SU structures still keeping references on
 	 * dquots, but vnode's references are already clean.  This
 	 * would cause quota accounting leak and asserts otherwise.
-	 * Note that the thread has already called vn_start_write().
+	 * The caller owns the busy reference, so pass VS_SKIP_UNMOUNT.
 	 */
 	if (mp->mnt_susp_owner == td) {
 		need_resume = false;
 	} else {
-		error = vfs_write_suspend_umnt(mp);
-		if (error != 0)
+		vn_start_write(NULL, &mp, V_WAIT);
+		error = vfs_write_suspend_umnt(mp, VS_SKIP_UNMOUNT);
+		if (error != 0) {
+			vn_finished_write(mp);
 			return (error);
+		}
 		need_resume = true;
 	}
 	error = quotaoff1(td, mp, type);
 	if (need_resume)
-		vfs_write_resume(mp, VR_START_WRITE);
+		vfs_write_resume(mp, 0);
 	return (error);
 }
 
