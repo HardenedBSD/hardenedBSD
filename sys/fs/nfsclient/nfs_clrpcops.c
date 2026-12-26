@@ -49,6 +49,7 @@
 #include <sys/extattr.h>
 #include <sys/sysctl.h>
 #include <sys/taskqueue.h>
+#include <rpc/clntrdma.h>
 
 SYSCTL_DECL(_vfs_nfs);
 
@@ -128,9 +129,9 @@ struct nfsclwritedsdorpc {
 
 static int nfsrpc_setattrrpc(vnode_t , struct vattr *, nfsv4stateid_t *,
     struct ucred *, NFSPROC_T *, struct nfsvattr *, int *);
-static int nfsrpc_readrpc(vnode_t , struct uio *, struct ucred *,
+static int nfsrpc_readrpc(vnode_t , struct uio *, vm_page_t *, struct ucred *,
     nfsv4stateid_t *, NFSPROC_T *, struct nfsvattr *, int *);
-static int nfsrpc_writerpc(vnode_t , struct uio *, int *, int *,
+static int nfsrpc_writerpc(vnode_t , struct uio *, vm_page_t *, int *, int *,
     struct ucred *, nfsv4stateid_t *, NFSPROC_T *, struct nfsvattr *, int *,
     int);
 static int nfsrpc_deallocaterpc(vnode_t, off_t, off_t, nfsv4stateid_t *,
@@ -232,6 +233,8 @@ static int nfsrpc_seekrpc(vnode_t, off_t *, nfsv4stateid_t *, bool *,
     int, struct nfsvattr *, int *, struct ucred *);
 static struct mbuf *nfsm_split(struct mbuf *, uint64_t);
 static void nfscl_statfs(struct vnode *, struct ucred *, NFSPROC_T *);
+static struct mbuf *nfsm_build_rdma_reduction(vm_page_t *pgp,
+    struct nfsrv_descript *nd, int len, int pos, bool to_mem);
 
 int nfs_pnfsio(task_fn_t *, void *);
 
@@ -1688,11 +1691,16 @@ nfsrpc_readlink(vnode_t vp, struct uio *uiop, struct ucred *cred,
 	u_int32_t *tl;
 	struct nfsrv_descript nfsd, *nd = &nfsd;
 	struct nfsnode *np = VTONFS(vp);
+	struct nfsmount *nmp;
 	nfsattrbit_t attrbits;
 	int error, len, cangetattr = 1;
 
 	*attrflagp = 0;
+	nmp = VFSTONFS(vp->v_mount);
 	NFSCL_REQSTART(nd, NFSPROC_READLINK, vp, cred);
+	/* For RDMA, mark that a one page rdma_reply is required. */
+	if (NFSHASRDMA(nmp))
+		nd->nd_mreq->m_flags |= M_PROTO7;
 	if (nd->nd_flag & ND_NFSV4) {
 		/*
 		 * And do a Getattr op.
@@ -1738,7 +1746,7 @@ nfsmout:
  * Read operation.
  */
 int
-nfsrpc_read(vnode_t vp, struct uio *uiop, struct ucred *cred,
+nfsrpc_read(vnode_t vp, struct uio *uiop, vm_page_t *pgp, struct ucred *cred,
     NFSPROC_T *p, struct nfsvattr *nap, int *attrflagp)
 {
 	int error, expireret = 0, retrycnt;
@@ -1764,7 +1772,9 @@ nfsrpc_read(vnode_t vp, struct uio *uiop, struct ucred *cred,
 			(void)nfscl_getstateid(vp, nfhp->nfh_fh, nfhp->nfh_len,
 			    NFSV4OPEN_ACCESSREAD, 0, newcred, p, &stateid,
 			    &lckp);
-		error = nfsrpc_readrpc(vp, uiop, newcred, &stateid, p, nap,
+		if (retrycnt > 0)
+			pgp = NULL;
+		error = nfsrpc_readrpc(vp, uiop, pgp, newcred, &stateid, p, nap,
 		    attrflagp);
 		if (error == NFSERR_OPENMODE) {
 			NFSLOCKMNT(nmp);
@@ -1806,17 +1816,19 @@ nfsrpc_read(vnode_t vp, struct uio *uiop, struct ucred *cred,
  * The actual read RPC.
  */
 static int
-nfsrpc_readrpc(vnode_t vp, struct uio *uiop, struct ucred *cred,
+nfsrpc_readrpc(vnode_t vp, struct uio *uiop, vm_page_t *pgp, struct ucred *cred,
     nfsv4stateid_t *stateidp, NFSPROC_T *p, struct nfsvattr *nap,
     int *attrflagp)
 {
-	u_int32_t *tl;
+	uint32_t *tl, mbflag;
 	int error = 0, len, retlen, tsiz, eof = 0;
 	struct nfsrv_descript nfsd;
+	struct mbuf *mr;
 	struct nfsmount *nmp = VFSTONFS(vp->v_mount);
 	struct nfsrv_descript *nd = &nfsd;
 	int rsize;
-	off_t tmp_off;
+	off_t tmp_off, start_off;
+	bool did_rdma, reduced;
 
 	*attrflagp = 0;
 	tsiz = uiop->uio_resid;
@@ -1829,10 +1841,34 @@ nfsrpc_readrpc(vnode_t vp, struct uio *uiop, struct ucred *cred,
 	rsize = nmp->nm_rsize;
 	NFSUNLOCKMNT(nmp);
 	nd->nd_mrep = NULL;
+	start_off = uiop->uio_offset;
 	while (tsiz > 0) {
+		mr = NULL;
 		*attrflagp = 0;
 		len = (tsiz > rsize) ? rsize : tsiz;
+		did_rdma = false;
+		mbflag = 0;
+		if (NFSHASRDMA(nmp) && len > 0) {
+			/*
+			 * Until nfsm_build_rdma_reduction() handles an offset
+			 * within the pages, this can only be done for the first
+			 * iteration.
+			 */
+			tmp_off = uiop->uio_offset - start_off;
+			if (pgp != NULL && (tmp_off & PAGE_MASK) == 0 &&
+			    (start_off & PAGE_MASK) == 0 &&
+			    uiop->uio_segflg == UIO_SYSSPACE &&
+			    !NFSHASNOREADREDUCE(nmp))
+				did_rdma = true;
+			else if (len <= PAGE_SIZE - 1024)
+				mbflag = M_PROTO7;
+			else if (len <= NFS_DIRBLKSIZ + PAGE_SIZE - 1024)
+				mbflag = M_PROTO8;
+			else
+				mbflag = M_PROTO9;
+		}
 		NFSCL_REQSTART(nd, NFSPROC_READ, vp, cred);
+		nd->nd_mreq->m_flags |= mbflag;
 		if (nd->nd_flag & ND_NFSV4)
 			nfsm_stateidtom(nd, stateidp, NFSSTATEID_PUTSTATEID);
 		NFSM_BUILD(tl, u_int32_t *, NFSX_UNSIGNED * 3);
@@ -1844,6 +1880,10 @@ nfsrpc_readrpc(vnode_t vp, struct uio *uiop, struct ucred *cred,
 			txdr_hyper(uiop->uio_offset, tl);
 			*(tl + 2) = txdr_unsigned(len);
 		}
+		/* For RDMA, make the data a separate chunk. */
+		if (did_rdma)
+			mr = nfsm_build_rdma_reduction(&pgp[tmp_off/PAGE_SIZE],
+			    nd, len, 0, true);
 		/*
 		 * Since I can't do a Getattr for NFSv4 for Write, there
 		 * doesn't seem any point in doing one here, either.
@@ -1852,6 +1892,9 @@ nfsrpc_readrpc(vnode_t vp, struct uio *uiop, struct ucred *cred,
 		error = nfscl_request(nd, vp, p, cred);
 		if (error)
 			return (error);
+		reduced = false;
+		if ((nd->nd_mrep->m_flags & M_PROTO6) != 0)
+			reduced = true;
 		if (nd->nd_flag & ND_NFSV3) {
 			error = nfscl_postop_attr(nd, nap, attrflagp);
 		} else if (!nd->nd_repstat && (nd->nd_flag & ND_NFSV2)) {
@@ -1872,7 +1915,21 @@ nfsrpc_readrpc(vnode_t vp, struct uio *uiop, struct ucred *cred,
 			eof = fxdr_unsigned(int, *tl);
 		}
 		NFSM_STRSIZ(retlen, len);
-		error = nfsm_mbufuio(nd, uiop, retlen);
+		if (retlen > 0) {
+			/*
+			 * Since nfsm_build_rdma_reduction() didn't allocate
+			 * pages, the call to rpc_copy_uio_pages() only
+			 * updates the uiop fields.  It does not copy data.
+			 */
+			if (!did_rdma || !reduced)
+				error = nfsm_mbufuio(nd, uiop, retlen);
+			else
+				error = rpc_copy_uio_pages(mr, uiop, retlen,
+				    true);
+		}
+		if (mr != NULL)
+			m_free(mr);
+		mr = NULL;
 		if (error)
 			goto nfsmout;
 		m_freem(nd->nd_mrep);
@@ -1886,6 +1943,8 @@ nfsrpc_readrpc(vnode_t vp, struct uio *uiop, struct ucred *cred,
 	}
 	return (0);
 nfsmout:
+	if (mr != NULL)
+		m_free(mr);
 	if (nd->nd_mrep != NULL)
 		m_freem(nd->nd_mrep);
 	return (error);
@@ -1900,9 +1959,9 @@ nfsmout:
  * will then deadlock.
  */
 int
-nfsrpc_write(vnode_t vp, struct uio *uiop, int *iomode, int *must_commit,
-    struct ucred *cred, NFSPROC_T *p, struct nfsvattr *nap, int *attrflagp,
-    int called_from_strategy, int ioflag)
+nfsrpc_write(vnode_t vp, struct uio *uiop, vm_page_t *pgp, int *iomode,
+    int *must_commit, struct ucred *cred, NFSPROC_T *p, struct nfsvattr *nap,
+    int *attrflagp, int called_from_strategy, int ioflag)
 {
 	int error, expireret = 0, retrycnt, nostateid;
 	u_int32_t clidrev = 0;
@@ -1937,6 +1996,8 @@ nfsrpc_write(vnode_t vp, struct uio *uiop, int *iomode, int *must_commit,
 			}
 		}
 
+		if (retrycnt > 0)
+			pgp = NULL;
 		/*
 		 * If there is no stateid for NFSv4, it means this is an
 		 * extraneous write after close. Basically a poorly
@@ -1945,8 +2006,9 @@ nfsrpc_write(vnode_t vp, struct uio *uiop, int *iomode, int *must_commit,
 		if (nostateid)
 			error = 0;
 		else
-			error = nfsrpc_writerpc(vp, uiop, iomode, must_commit,
-			    newcred, &stateid, p, nap, attrflagp, ioflag);
+			error = nfsrpc_writerpc(vp, uiop, pgp, iomode,
+			    must_commit, newcred, &stateid, p, nap, attrflagp,
+			    ioflag);
 		if (error == NFSERR_STALESTATEID)
 			nfscl_initiate_recovery(nmp->nm_clp);
 		if (lckp != NULL)
@@ -1983,7 +2045,7 @@ nfsrpc_write(vnode_t vp, struct uio *uiop, int *iomode, int *must_commit,
  * The actual write RPC.
  */
 static int
-nfsrpc_writerpc(vnode_t vp, struct uio *uiop, int *iomode,
+nfsrpc_writerpc(vnode_t vp, struct uio *uiop, vm_page_t *pgp, int *iomode,
     int *must_commit, struct ucred *cred, nfsv4stateid_t *stateidp,
     NFSPROC_T *p, struct nfsvattr *nap, int *attrflagp, int ioflag)
 {
@@ -1994,14 +2056,20 @@ nfsrpc_writerpc(vnode_t vp, struct uio *uiop, int *iomode,
 	int wccflag = 0;
 	int32_t backup;
 	struct nfsrv_descript *nd;
+	struct mbuf *mr;
 	nfsattrbit_t attrbits;
 	uint64_t tmp_off;
 	ssize_t tsiz, wsize;
-	bool do_append;
+	bool do_append, did_rdma, first_loop;
 
 	KASSERT(uiop->uio_iovcnt == 1, ("nfs: writerpc iovcnt > 1"));
 	*attrflagp = 0;
 	tsiz = uiop->uio_resid;
+	did_rdma = false;
+	if (NFSHASRDMA(nmp) && !NFSHASNOWRITEREDUCE(nmp) && pgp != NULL &&
+	    (uiop->uio_offset & PAGE_MASK) == 0 &&
+	    uiop->uio_segflg == UIO_SYSSPACE)
+		did_rdma = true;
 	tmp_off = uiop->uio_offset + tsiz;
 	NFSLOCKMNT(nmp);
 	if (tmp_off > nmp->nm_maxfilesize || tmp_off < uiop->uio_offset) {
@@ -2016,7 +2084,9 @@ nfsrpc_writerpc(vnode_t vp, struct uio *uiop, int *iomode,
 	nd = malloc(sizeof(*nd), M_TEMP, M_WAITOK);
 	nd->nd_mrep = NULL;	/* NFSv2 sometimes does a write with */
 	nd->nd_repstat = 0;	/* uio_resid == 0, so the while is not done */
+	first_loop = true;
 	while (tsiz > 0) {
+		mr = NULL;
 		*attrflagp = 0;
 		len = (tsiz > wsize) ? wsize : tsiz;
 		if (do_append)
@@ -2065,7 +2135,21 @@ nfsrpc_writerpc(vnode_t vp, struct uio *uiop, int *iomode,
 			*tl++ = x;      /* total to this offset */
 			*tl = x;        /* size of this write */
 		}
-		error = nfsm_uiombuf(nd, uiop, len);
+		/* For RDMA, make the data a separate chunk. */
+		if (did_rdma && first_loop) {
+			rlen = m_length(nd->nd_mreq, NULL);
+			mr = nfsm_build_rdma_reduction(pgp, nd, len, rlen,
+			    false);
+			/*
+			 * Since nfsm_build_rdma_reduction() didn't allocate
+			 * pages, the call to rpc_copy_uio_pages() only
+			 * updates the uiop fields.  It does not copy data.
+			 */
+			error = rpc_copy_uio_pages(mr, uiop, len, false);
+		} else {
+			error = nfsm_uiombuf(nd, uiop, len);
+		}
+		first_loop = false;
 		if (error != 0) {
 			nfsv4_freeunsentslot(nmp, NULL, nd);
 			m_freem(nd->nd_mreq);
@@ -2102,6 +2186,10 @@ nfsrpc_writerpc(vnode_t vp, struct uio *uiop, int *iomode,
 		if (error) {
 			free(nd, M_TEMP);
 			return (error);
+		}
+		if (mr != NULL) {
+			m_free(mr);
+			mr = NULL;
 		}
 		if (nd->nd_repstat) {
 			/*
@@ -3628,6 +3716,9 @@ nfsrpc_readdir(vnode_t vp, struct uio *uiop, nfsuint64 *cookiep,
 	while (more_dirs && bigenough) {
 		*attrflagp = 0;
 		NFSCL_REQSTART(nd, NFSPROC_READDIR, vp, cred);
+		/* For RDMA, mark that a rdma_reply is needed. */
+		if (NFSHASRDMA(nmp))
+			nd->nd_mreq->m_flags |= M_PROTO8;
 		if (nd->nd_flag & ND_NFSV2) {
 			NFSM_BUILD(tl, u_int32_t *, 2 * NFSX_UNSIGNED);
 			*tl++ = cookie.lval[1];
@@ -4119,6 +4210,9 @@ nfsrpc_readdirplus(vnode_t vp, struct uio *uiop, nfsuint64 *cookiep,
 	while (more_dirs && bigenough) {
 		*attrflagp = 0;
 		NFSCL_REQSTART(nd, NFSPROC_READDIRPLUS, vp, cred);
+		/* For RDMA, mark that a small rdma_reply is needed. */
+		if (NFSHASRDMA(nmp))
+			nd->nd_mreq->m_flags |= M_PROTO9;
  		NFSM_BUILD(tl, u_int32_t *, 6 * NFSX_UNSIGNED);
 		*tl++ = cookie.lval[0];
 		*tl++ = cookie.lval[1];
@@ -5369,6 +5463,9 @@ nfsrpc_getacl(struct vnode *vp, acl_type_t acltype, struct ucred *cred,
 	    (acltype == ACL_TYPE_ACCESS || acltype == ACL_TYPE_DEFAULT))
 		return (EOPNOTSUPP);
 	NFSCL_REQSTART(nd, NFSPROC_GETACL, vp, cred);
+	/* For RDMA, mark that a large rdma_reply is required. */
+	if (NFSHASRDMA(nmp))
+		nd->nd_mreq->m_flags |= M_PROTO9;
 	NFSZERO_ATTRBIT(&attrbits);
 	if (acltype == ACL_TYPE_NFS4)
 		NFSSETBIT_ATTRBIT(&attrbits, NFSATTRBIT_ACL);
@@ -9486,6 +9583,9 @@ nfsrpc_getextattr(vnode_t vp, const char *name, struct uio *uiop, ssize_t *lenp,
 
 	*attrflagp = 0;
 	NFSCL_REQSTART(nd, NFSPROC_GETEXTATTR, vp, cred);
+	/* For RDMA, mark that a large rdma_reply is required. */
+	if (NFSHASRDMA(VFSTONFS(vp->v_mount)))
+		nd->nd_mreq->m_flags |= M_PROTO9;
 	nfsm_strtom(nd, name, strlen(name));
 	NFSM_BUILD(tl, uint32_t *, NFSX_UNSIGNED);
 	*tl = txdr_unsigned(NFSV4OP_GETATTR);
@@ -9953,4 +10053,25 @@ nfscl_statfs(struct vnode *vp, struct ucred *cred, NFSPROC_T *td)
 		mp->mnt_stat.f_iosize = newnfs_iosize(nmp);
 		mtx_unlock(&nmp->nm_mtx);
 	}
+}
+
+/*
+ * Set up the RDMA reduction mbuf in the build list.
+ */
+static struct mbuf *
+nfsm_build_rdma_reduction(vm_page_t *pgp, struct nfsrv_descript *nd, int len,
+    int pos, bool to_mem)
+{
+	struct mbuf *m, *mr;
+
+	mr = rpc_reduce_pg(pgp, len, pos, to_mem);
+	nd->nd_mb->m_next = mr;
+	nd->nd_mb = mr;
+	NFSMCLGET(m, M_NOWAIT);
+	m->m_len = 0;
+	nd->nd_bpos = mtod(m, char *);
+	nd->nd_mb->m_next = m;
+	nd->nd_mb = m;
+	nd->nd_mreq->m_flags |= M_PROTO11;
+	return (mr);
 }
