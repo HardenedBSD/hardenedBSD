@@ -381,14 +381,7 @@ inotify_unlink_watch_locked(struct inotify_softc *sc, struct inotify_watch *watc
 static void
 inotify_free_watch(struct inotify_watch *watch)
 {
-	/*
-	 * Formally, we don't need to lock the vnode here.  However, if we
-	 * don't, and vrele() releases the last reference, it's possible the
-	 * vnode will be recycled while a different thread holds the vnode lock.
-	 * Work around this bug by acquiring the lock here.
-	 */
-	(void)vn_lock(watch->vp, LK_EXCLUSIVE | LK_RETRY);
-	vput(watch->vp);
+	vdrop(watch->vp);
 	free(watch, M_INOTIFY);
 }
 
@@ -775,8 +768,7 @@ vn_inotify_add_watch(struct vnode *vp, struct inotify_softc *sc, uint32_t mask,
 	/*
 	 * If this is a directory, make sure all of its entries are present in
 	 * the name cache so that we're able to look them up if an event occurs.
-	 * The persistent reference on the directory prevents the outgoing name
-	 * cache entries from being reclaimed.
+	 * The vnlru daemon won't reclaim watched vnodes.
 	 */
 	if (vp->v_type == VDIR) {
 		struct dirent *dp;
@@ -821,12 +813,18 @@ vn_inotify_add_watch(struct vnode *vp, struct inotify_softc *sc, uint32_t mask,
 			NDINIT_ATVP(&nd, LOOKUP, NOFOLLOW, UIO_SYSSPACE,
 			    dp->d_name, vp);
 			error = namei(&nd);
-			vn_lock(vp, LK_SHARED | LK_RETRY);
-			if (error != 0)
+			if (error != 0) {
+				vn_lock(vp, LK_SHARED | LK_RETRY);
 				break;
+			}
 			NDFREE_PNBUF(&nd);
 			vn_irflag_set_cond(nd.ni_vp, VIRF_INOTIFY_PARENT);
 			vrele(nd.ni_vp);
+			vn_lock(vp, LK_SHARED | LK_RETRY);
+			if (VN_IS_DOOMED(vp)) {
+				error = ENOENT;
+				break;
+			}
 		}
 		free(buf, M_TEMP);
 		VOP_CLOSE(vp, FREAD, td->td_ucred, td);
@@ -834,11 +832,7 @@ vn_inotify_add_watch(struct vnode *vp, struct inotify_softc *sc, uint32_t mask,
 			return (error);
 	}
 
-	/*
-	 * The vnode referenced in kern_inotify_add_watch() might be different
-	 * than this one if nullfs is in the picture.
-	 */
-	vrefact(vp);
+	vhold(vp);
 	watch = malloc(sizeof(*watch), M_INOTIFY, M_WAITOK | M_ZERO);
 	watch->sc = sc;
 	watch->vp = vp;
@@ -863,8 +857,7 @@ vn_inotify_add_watch(struct vnode *vp, struct inotify_softc *sc, uint32_t mask,
 		 */
 		if ((mask & IN_MASK_CREATE) != 0) {
 			mtx_unlock(&sc->lock);
-			vrele(vp);
-			free(watch, M_INOTIFY);
+			inotify_free_watch(watch);
 			return (EEXIST);
 		}
 		if ((mask & IN_MASK_ADD) != 0)
@@ -873,8 +866,7 @@ vn_inotify_add_watch(struct vnode *vp, struct inotify_softc *sc, uint32_t mask,
 			watch1->mask = mask;
 		*wdp = watch1->wd;
 		mtx_unlock(&sc->lock);
-		vrele(vp);
-		free(watch, M_INOTIFY);
+		inotify_free_watch(watch);
 		return (EJUSTRETURN);
 	}
 
@@ -897,8 +889,8 @@ vn_inotify_add_watch(struct vnode *vp, struct inotify_softc *sc, uint32_t mask,
 	RB_INSERT(inotify_watch_tree, &sc->watches, watch);
 	TAILQ_INSERT_TAIL(&vp->v_pollinfo->vpi_inotify, watch, vlink);
 	mtx_unlock(&sc->lock);
-	mtx_unlock(&vp->v_pollinfo->vpi_lock);
 	vn_irflag_set_cond(vp, VIRF_INOTIFY);
+	mtx_unlock(&vp->v_pollinfo->vpi_lock);
 
 	*wdp = wd;
 
