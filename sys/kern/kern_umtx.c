@@ -1555,10 +1555,20 @@ do_lock_normal(struct thread *td, struct umutex *m, uint32_t flags,
 				continue;
 			}
 
-			/* rv == 1 with a real owner, fall through to sleep. */
 			rv = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 			if (rv != 0)
 				return (rv);
+
+			/*
+			 * The mutex was terminated after the owner was
+			 * read above.  Restart, there is no owner to
+			 * wake us up.
+			 */
+			if (owner == UMUTEX_RB_OWNERDEAD ||
+			    owner == UMUTEX_RB_NOTRECOV)
+				continue;
+
+			/* A real owner, fall through to sleep. */
 		}
 
 		if (mode == _UMUTEX_TRY)
@@ -1659,6 +1669,15 @@ again:
 		if (error == -1)
 			return (EFAULT);
 		if (error == 1) {
+			/*
+			 * If rb == true, the thread is exiting
+			 * anyway.  There is no point in handling
+			 * stops, and we must not abort rb list
+			 * handling.
+			 */
+			if (rb)
+				goto again;
+
 			error = thread_suspend_check_transient(td,
 			    TSC_NOSUSPEND);
 			if (error != 0)
@@ -1697,6 +1716,8 @@ again:
 	if (error == 1) {
 		if (old != owner)
 			return (EINVAL);
+		if (rb)
+			goto again;
 		error = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 		if (error != 0)
 			return (error);
@@ -2590,6 +2611,8 @@ usrloop:
 		if (error == -1)
 			return (EFAULT);
 		if (error == 1) {
+			if (rb)
+				goto usrloop;
 			error = thread_suspend_check_transient(td, TSC_SLEEPQ);
 			if (error != 0)
 				return (error);
@@ -2629,6 +2652,8 @@ usrloop:
 again:
 	error = casueword32(&m->m_owner, owner, &old, new_owner);
 	if (error == 1) {
+		if (rb)
+			goto again;
 		error = thread_suspend_check_transient(td, TSC_NOSUSPEND);
 		if (error == 0)
 			goto again;

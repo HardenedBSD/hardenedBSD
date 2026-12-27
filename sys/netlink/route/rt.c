@@ -186,20 +186,35 @@ dump_rc_nhop_prefsrc(struct nl_writer *nw, const struct nhop_object *nh)
 	}
 }
 
-static void
-dump_rc_nhop_mtu(struct nl_writer *nw, const struct nhop_object *nh)
+/*
+ * Omit a non-fixed MTU only if it matches the interface MTU and
+ * reported base MTU for multipath routes.  Return zero if omitted.
+ */
+static uint32_t
+dump_rc_nhop_mtu(struct nl_writer *nw, const struct nhop_object *nh,
+    uint32_t rtflags, uint32_t base_mtu)
 {
-	int nla_len = sizeof(struct nlattr) * 2 + sizeof(uint32_t);
-	struct nlattr *nla = nlmsg_reserve_data(nw, nla_len, struct nlattr);
+	struct nlattr *nla;
+	uint32_t mtu;
+	int nla_len;
 
+	mtu = nh->nh_mtu;
+	if ((rtflags & RTF_FIXEDMTU) == 0 &&
+	    (base_mtu == 0 || mtu == base_mtu) &&
+	    mtu == if_getmtu(nh->nh_ifp))
+		return (0);
+
+	nla_len = sizeof(struct nlattr) * 2 + sizeof(uint32_t);
+	nla = nlmsg_reserve_data(nw, nla_len, struct nlattr);
 	if (nla == NULL)
-		return;
+		return (0);
 	nla->nla_type = NL_RTA_METRICS;
 	nla->nla_len = nla_len;
 	nla++;
 	nla->nla_type = NL_RTAX_MTU;
 	nla->nla_len = sizeof(struct nlattr) + sizeof(uint32_t);
-	*((uint32_t *)(nla + 1)) = nh->nh_mtu;
+	*((uint32_t *)(nla + 1)) = mtu;
+	return (mtu);
 }
 
 static void
@@ -209,7 +224,7 @@ dump_rc_nhg(struct nl_writer *nw, const struct route_nhop_data *rnd, struct rtms
 	const struct weightened_nhop *wn;
 	struct nhop_object *nh;
 	uint32_t uidx, num_nhops, nh_expire;
-	uint32_t base_rtflags, rtflags, nhop_weight, nhop_metric;
+	uint32_t base_mtu, base_rtflags, rtflags, nhop_weight, nhop_metric;
 
 	MPASS((NH_IS_NHGRP(rnd->rnd_nhop)));
 
@@ -230,8 +245,7 @@ dump_rc_nhg(struct nl_writer *nw, const struct route_nhop_data *rnd, struct rtms
 	nlattr_add_u32(nw, NL_RTA_KNH_ID, nhgrp_get_idx(nhg));
 	nlattr_add_u32(nw, NL_RTA_RTFLAGS, base_rtflags);
 
-	if (rtflags & RTF_FIXEDMTU)
-		dump_rc_nhop_mtu(nw, nh);
+	base_mtu = dump_rc_nhop_mtu(nw, nh, rtflags, 0);
 	/* In any case, fill outgoing interface */
 	nlattr_add_u32(nw, NL_RTA_OIF, if_getindex(nh->nh_ifp));
 
@@ -248,11 +262,10 @@ dump_rc_nhg(struct nl_writer *nw, const struct route_nhop_data *rnd, struct rtms
 		rtnh->rtnh_ifindex = if_getindex(wn[i].nh->nh_ifp);
 		rtnh->rtnh_hops = MIN(wn[i].weight, UINT8_MAX);
 		dump_rc_nhop_gw(nw, wn[i].nh);
-		uint32_t rtflags = nhop_get_rtflags(wn[i].nh);
+		rtflags = nhop_get_rtflags(wn[i].nh);
 		if (rtflags != base_rtflags)
 			nlattr_add_u32(nw, NL_RTA_RTFLAGS, rtflags);
-		if (rtflags & RTF_FIXEDMTU)
-			dump_rc_nhop_mtu(nw, wn[i].nh);
+		dump_rc_nhop_mtu(nw, wn[i].nh, rtflags, base_mtu);
 		nlattr_add_u32(nw, NL_RTA_PRIORITY, nhop_get_metric(wn[i].nh));
 		nh_expire = nhop_get_expire(wn[i].nh);
 		if (nh_expire > 0)
@@ -305,8 +318,7 @@ dump_rc_nhop(struct nl_writer *nw, const struct route_nhop_data *rnd, struct rtm
 	nlattr_add_u32(nw, NL_RTA_KNH_ID, nhop_get_idx(nh));
 	nlattr_add_u32(nw, NL_RTA_RTFLAGS, rtflags);
 
-	if (rtflags & RTF_FIXEDMTU)
-		dump_rc_nhop_mtu(nw, nh);
+	dump_rc_nhop_mtu(nw, nh, rtflags, 0);
 	nh_expire = nhop_get_expire(nh);
 	if (nh_expire > 0)
 		nlattr_add_u32(nw, NL_RTA_EXPIRES, nh_expire - time_uptime);
