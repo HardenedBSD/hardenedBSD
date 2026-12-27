@@ -1486,6 +1486,8 @@ nfsv4_loadattr(struct nfsrv_descript *nd, vnode_t vp,
 				    NFSATTRBIT_HIDDEN);
 				 NFSCLRBIT_ATTRBIT(&checkattrbits,
 				    NFSATTRBIT_SYSTEM);
+				 NFSCLRBIT_ATTRBIT(&checkattrbits,
+				    NFSATTRBIT_ARCHIVE);
 			   }
 			   /* Some filesystems do not support block cloning */
 			   if (vp == NULL || VOP_PATHCONF(vp,
@@ -2895,6 +2897,13 @@ nfsv4_fillattr(struct nfsrv_descript *nd, struct mount *mp, vnode_t vp,
 		if (error != 0) {
 			if (reterr) {
 				nd->nd_repstat = NFSERR_ACCES;
+				/* Free the ACLs allocated above. */
+				if (naclp != NULL)
+					acl_free(naclp);
+				if (npaclp != NULL)
+					acl_free(npaclp);
+				if (ndaclp != NULL)
+					acl_free(ndaclp);
 				free(fs, M_STATFS);
 				return (0);
 			}
@@ -2937,6 +2946,13 @@ nfsv4_fillattr(struct nfsrv_descript *nd, struct mount *mp, vnode_t vp,
 			if (error != 0) {
 				if (reterr) {
 					nd->nd_repstat = NFSERR_ACCES;
+					/* Free the ACLs allocated above. */
+					if (naclp != NULL)
+						acl_free(naclp);
+					if (npaclp != NULL)
+						acl_free(npaclp);
+					if (ndaclp != NULL)
+						acl_free(ndaclp);
 					free(fs, M_STATFS);
 					return (0);
 				}
@@ -2962,6 +2978,13 @@ nfsv4_fillattr(struct nfsrv_descript *nd, struct mount *mp, vnode_t vp,
 			if (error != 0) {
 				if (reterr) {
 					nd->nd_repstat = NFSERR_INVAL;
+					/* Free the ACLs allocated above. */
+					if (naclp != NULL)
+						acl_free(naclp);
+					if (npaclp != NULL)
+						acl_free(npaclp);
+					if (ndaclp != NULL)
+						acl_free(ndaclp);
 					free(fs, M_STATFS);
 					return (0);
 				}
