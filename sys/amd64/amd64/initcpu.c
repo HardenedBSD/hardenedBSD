@@ -349,7 +349,7 @@ initializecpu(void)
 	if (IS_BSP()) {
 		if (cpu_stdext_feature & CPUID_STDEXT_SMEP &&
 		    !TUNABLE_INT_FETCH(
-		    "machdep.mitigations.cpu_flush_rsb_ctxsw",
+		    "machdep.mitigations.flush_rsb_ctxsw",
 		    &cpu_flush_rsb_ctxsw) &&
 		    hw_ibrs_disable)
 			cpu_flush_rsb_ctxsw = 1;
