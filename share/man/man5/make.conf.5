@@ -22,7 +22,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd November 15, 2022
+.Dd December 16, 2026
 .Dt MAKE.CONF 5
 .Os
 .Sh NAME
@@ -141,11 +141,9 @@ upgrades from older versions of
 .It Va CFLAGS
 .Pq Vt str
 Controls the compiler setting when compiling C code.
-Optimization levels other than
-.Fl O
-and
-.Fl O2
-are not supported.
+The default optimization level is
+.Fl O2 .
+Higher optimization levels may work, but are not supported.
 .It Va CPUTYPE
 .Pq Vt str
 Controls which processor should be targeted for generated
@@ -253,9 +251,9 @@ set to 0.
 .Pq Vt str
 Controls the compiler settings when building the
 kernel.
-Optimization levels above
-.Oo Fl O ( O2 , No ...\& ) Oc
-are not guaranteed to work.
+The default is
+.Fl O2 .
+Higher optimization levels may work, but are not supported.
 .It Va KERNCONF
 .Pq Vt str
 Controls which kernel configurations will be
@@ -602,15 +600,6 @@ The table size should be a prime number
 approximately twice as large as the number of lines in
 .Pa /etc/passwd .
 The default number is 20011.
-.It Va WANT_FORCE_OPTIMIZATION_DOWNGRADE
-.Pq Vt int
-Causes the system compiler to be built such that it forces high optimization
-levels to a lower one.
-.Xr cc 1
-.Fl O2
-and above is known to trigger known optimizer bugs at various
-times.
-The value assigned is the highest optimization value used.
 .El
 .Ss "BUILDING DOCUMENTATION"
 The following list provides a name and short description for variables
