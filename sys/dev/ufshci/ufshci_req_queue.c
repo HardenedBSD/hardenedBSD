@@ -43,6 +43,7 @@ static const struct ufshci_qops sdb_utr_qops = {
 	.ring_doorbell = ufshci_req_sdb_utr_ring_doorbell,
 	.is_completed = ufshci_req_sdb_utr_is_completed,
 	.clear_cpl_ntf = ufshci_req_sdb_utr_clear_cpl_ntf,
+	.clear_slot = ufshci_req_sdb_utr_clear_slot,
 	.process_cpl = ufshci_req_sdb_process_cpl,
 	.get_inflight_io = ufshci_req_sdb_get_inflight_io,
 };
@@ -142,37 +143,191 @@ ufshci_utr_req_queue_enable(struct ufshci_controller *ctrlr)
 void
 ufshci_req_queue_resume(struct ufshci_req_queue *req_queue)
 {
-	struct ufshci_hw_queue *hwq = req_queue->qops.get_hw_queue(req_queue);
+	struct ufshci_hw_queue *hwq;
+	uint32_t qid;
 
-	mtx_lock(&hwq->qlock);
-	ufshci_req_queue_submit_queued(hwq);
-	mtx_unlock(&hwq->qlock);
+	for (qid = 0; qid < req_queue->num_q; qid++) {
+		hwq = req_queue->qops.get_hw_queue(req_queue, qid);
+		mtx_lock(&hwq->qlock);
+		ufshci_req_queue_submit_queued(hwq);
+		mtx_unlock(&hwq->qlock);
+	}
 }
 
 /*
- * Stop the watchdog of the hardware queue. The trackers stay in
+ * Stop the watchdog of every hardware queue. The trackers stay in
  * place, so a reset that is still running can finish with them.
  */
 void
 ufshci_req_queue_stop_watchdog(struct ufshci_req_queue *req_queue)
 {
 	struct ufshci_hw_queue *hwq;
+	uint32_t qid;
 
 	/* Attach may fail before the queue is set up. */
 	if (req_queue->hwq == NULL)
 		return;
 
-	hwq = req_queue->qops.get_hw_queue(req_queue);
+	for (qid = 0; qid < req_queue->num_q; qid++) {
+		hwq = req_queue->qops.get_hw_queue(req_queue, qid);
 
-	/* Submits arm the timer under qlock. None can after this. */
-	mtx_lock(&hwq->qlock);
-	hwq->watchdog_stopped = true;
-	mtx_unlock(&hwq->qlock);
+		/* Submits arm the timer under qlock. None can after this. */
+		mtx_lock(&hwq->qlock);
+		hwq->watchdog_stopped = true;
+		mtx_unlock(&hwq->qlock);
 
-	mtx_lock(&hwq->recovery_lock);
-	hwq->timer_armed = false;
-	mtx_unlock(&hwq->recovery_lock);
-	callout_drain(&hwq->timer);
+		mtx_lock(&hwq->recovery_lock);
+		hwq->timer_armed = false;
+		mtx_unlock(&hwq->recovery_lock);
+		callout_drain(&hwq->timer);
+	}
+}
+
+static void
+ufshci_ucd_map(void *arg, bus_dma_segment_t *seg, int nseg, int error)
+{
+	struct ufshci_hw_queue *hwq = arg;
+	int i;
+
+	if (error != 0) {
+		printf("ufshci: Failed to map UCD, error = %d\n", error);
+		return;
+	}
+
+	if (hwq->num_trackers != nseg) {
+		printf(
+		    "ufshci: Failed to map UCD, num_trackers = %d, nseg = %d\n",
+		    hwq->num_trackers, nseg);
+		return;
+	}
+
+	for (i = 0; i < nseg; i++) {
+		hwq->ucd_bus_addr[i] = seg[i].ds_addr;
+	}
+}
+
+int
+ufshci_req_queue_cmd_desc_construct(struct ufshci_hw_queue *hwq)
+{
+	struct ufshci_controller *ctrlr = hwq->ctrlr;
+	size_t ucd_allocsz, payload_allocsz;
+	uint8_t *ucdmem;
+	uint32_t i;
+	int error;
+
+	hwq->ucd_bus_addr = malloc(sizeof(bus_addr_t) * hwq->num_trackers,
+	    M_UFSHCI, M_ZERO | M_NOWAIT);
+	if (hwq->ucd_bus_addr == NULL)
+		return (ENOMEM);
+
+	/*
+	 * ufshci_ucd_map() needs one segment per tracker, so do not round
+	 * the descriptor area up to a page.
+	 */
+	ucd_allocsz = hwq->num_trackers * sizeof(struct ufshci_utp_cmd_desc);
+
+	/*
+	 * Each component must be page aligned, and individual PRP lists
+	 * cannot cross a page boundary.
+	 */
+	payload_allocsz = hwq->num_trackers * ctrlr->max_xfer_size;
+
+	/*
+	 * Allocate physical memory for UTP Command Descriptor (UCD)
+	 * Note: UFSHCI UCD format is restricted to 128-byte alignment.
+	 */
+	error = bus_dma_tag_create(bus_get_dma_tag(ctrlr->dev), 128, 0,
+	    BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL, NULL, ucd_allocsz,
+	    howmany(ucd_allocsz, sizeof(struct ufshci_utp_cmd_desc)),
+	    sizeof(struct ufshci_utp_cmd_desc), 0, NULL, NULL,
+	    &hwq->dma_tag_ucd);
+	if (error != 0) {
+		ufshci_printf(ctrlr, "request cmd desc tag create failed %d\n",
+		    error);
+		return (error);
+	}
+
+	error = bus_dmamem_alloc(hwq->dma_tag_ucd, (void **)&ucdmem,
+	    BUS_DMA_COHERENT | BUS_DMA_NOWAIT, &hwq->ucdmem_map);
+	if (error != 0) {
+		ufshci_printf(ctrlr, "failed to allocate cmd desc memory\n");
+		return (error);
+	}
+
+	error = bus_dmamap_load(hwq->dma_tag_ucd, hwq->ucdmem_map, ucdmem,
+	    ucd_allocsz, ufshci_ucd_map, hwq, 0);
+	if (error != 0) {
+		ufshci_printf(ctrlr, "failed to load cmd desc memory\n");
+		bus_dmamem_free(hwq->dma_tag_ucd, ucdmem, hwq->ucdmem_map);
+		return (error);
+	}
+
+	hwq->ucd = (struct ufshci_utp_cmd_desc *)ucdmem;
+
+	/*
+	 * Allocate physical memory for PRDT
+	 * Note: UFSHCI PRDT format is restricted to 8-byte alignment.
+	 */
+	error = bus_dma_tag_create(bus_get_dma_tag(ctrlr->dev), 8,
+	    ctrlr->page_size, BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL,
+	    NULL, payload_allocsz,
+	    howmany(payload_allocsz, ctrlr->page_size) + 1, ctrlr->page_size,
+	    0, NULL, NULL, &hwq->dma_tag_payload);
+	if (error != 0) {
+		ufshci_printf(ctrlr, "request prdt tag create failed %d\n",
+		    error);
+		return (error);
+	}
+
+	for (i = 0; i < hwq->num_trackers; i++) {
+		error = bus_dmamap_create(hwq->dma_tag_payload, 0,
+		    &hwq->act_tr[i]->payload_dma_map);
+		if (error != 0) {
+			ufshci_printf(ctrlr,
+			    "request payload map create failed %d\n", error);
+			return (error);
+		}
+
+		hwq->act_tr[i]->ucd = (struct ufshci_utp_cmd_desc *)ucdmem;
+		hwq->act_tr[i]->ucd_bus_addr = hwq->ucd_bus_addr[i];
+
+		ucdmem += sizeof(struct ufshci_utp_cmd_desc);
+	}
+
+	return (0);
+}
+
+void
+ufshci_req_queue_cmd_desc_destroy(struct ufshci_hw_queue *hwq)
+{
+	struct ufshci_tracker *tr;
+	uint32_t i;
+
+	if (hwq->dma_tag_payload != NULL) {
+		for (i = 0; i < hwq->num_trackers; i++) {
+			tr = hwq->act_tr[i];
+			if (tr->payload_dma_map != NULL)
+				bus_dmamap_destroy(hwq->dma_tag_payload,
+				    tr->payload_dma_map);
+		}
+
+		bus_dma_tag_destroy(hwq->dma_tag_payload);
+		hwq->dma_tag_payload = NULL;
+	}
+
+	if (hwq->ucd) {
+		bus_dmamap_unload(hwq->dma_tag_ucd, hwq->ucdmem_map);
+		bus_dmamem_free(hwq->dma_tag_ucd, hwq->ucd, hwq->ucdmem_map);
+		hwq->ucd = NULL;
+	}
+
+	if (hwq->dma_tag_ucd) {
+		bus_dma_tag_destroy(hwq->dma_tag_ucd);
+		hwq->dma_tag_ucd = NULL;
+	}
+
+	free(hwq->ucd_bus_addr, M_UFSHCI);
+	hwq->ucd_bus_addr = NULL;
 }
 
 static bool
@@ -222,12 +377,11 @@ ufshci_req_queue_manual_complete_tracker(struct ufshci_tracker *tr, uint8_t ocs,
 	if (req_queue->is_task_mgmt) {
 		resp_header = (struct ufshci_upiu_header *)
 		    hwq->utmrd[tr->slot_num].response_upiu;
-		hwq->utmrd[tr->slot_num].overall_command_status = ocs;
 	} else {
 		resp_header = (struct ufshci_upiu_header *)
 		    tr->ucd->response_upiu;
-		hwq->utrd[tr->slot_num].overall_command_status = ocs;
 	}
+	tr->ocs = ocs;
 	resp_header->response = rc;
 	/*
 	 * The hardware never wrote a response. Copy the task tag from
@@ -269,6 +423,7 @@ ufshci_req_queue_complete_aborted_hwq(struct ufshci_hw_queue *hwq)
 {
 	struct ufshci_tracker *tr;
 	uint32_t i;
+	uint8_t ocs;
 
 	mtx_lock(&hwq->qlock);
 
@@ -279,14 +434,17 @@ ufshci_req_queue_complete_aborted_hwq(struct ufshci_hw_queue *hwq)
 			continue;
 
 		tr->slot_state = UFSHCI_SLOT_STATE_COMPLETING;
-		mtx_unlock(&hwq->qlock);
 		/*
-		 * TODO: The request that timed out and caused the reset is
-		 * requeued here as well, without using a retry, so a command
-		 * the device never answers repeats timeout and reset forever.
+		 * A request whose abort failed or never went out takes a
+		 * retry, so a command the device never answers ends in an
+		 * error. TODO: With aborts off, a request that timed out is
+		 * requeued without a retry, so it repeats timeout and reset
+		 * forever.
 		 */
-		ufshci_req_queue_manual_complete_tracker(tr,
-		    UFSHCI_DESC_ABORTED,
+		ocs = tr->abort_failed ? UFSHCI_DESC_INVALID :
+		    UFSHCI_DESC_ABORTED;
+		mtx_unlock(&hwq->qlock);
+		ufshci_req_queue_manual_complete_tracker(tr, ocs,
 		    UFSHCI_RESPONSE_CODE_GENERAL_FAILURE);
 		mtx_lock(&hwq->qlock);
 	}
@@ -294,14 +452,12 @@ ufshci_req_queue_complete_aborted_hwq(struct ufshci_hw_queue *hwq)
 	mtx_unlock(&hwq->qlock);
 }
 
-void
-ufshci_req_queue_fail(struct ufshci_controller *ctrlr,
-    struct ufshci_req_queue *req_queue)
+static void
+ufshci_req_queue_fail_hwq(struct ufshci_hw_queue *hwq)
 {
-	struct ufshci_hw_queue *hwq = req_queue->qops.get_hw_queue(req_queue);
 	struct ufshci_tracker *tr;
 	struct ufshci_request *req;
-	int i;
+	uint32_t i;
 
 	if (!mtx_initialized(&hwq->qlock))
 		return;
@@ -349,6 +505,38 @@ ufshci_req_queue_fail(struct ufshci_controller *ctrlr,
 	mtx_unlock(&hwq->qlock);
 }
 
+/*
+ * Put a tracker back on the free list and send the held I/O that waits
+ * for one. The caller holds the queue lock.
+ */
+static void
+ufshci_req_queue_free_tracker(struct ufshci_hw_queue *hwq,
+    struct ufshci_tracker *tr)
+{
+	struct ufshci_controller *ctrlr = hwq->ctrlr;
+
+	mtx_assert(&hwq->qlock, MA_OWNED);
+
+	tr->slot_state = UFSHCI_SLOT_STATE_FREE;
+	TAILQ_INSERT_HEAD(&hwq->free_tr, tr, tailq);
+
+	if (ctrlr->io_ready && !ctrlr->is_failed)
+		ufshci_req_queue_submit_queued(hwq);
+}
+
+void
+ufshci_req_queue_fail(struct ufshci_controller *ctrlr __unused,
+    struct ufshci_req_queue *req_queue)
+{
+	struct ufshci_hw_queue *hwq;
+	uint32_t qid;
+
+	for (qid = 0; qid < req_queue->num_q; qid++) {
+		hwq = req_queue->qops.get_hw_queue(req_queue, qid);
+		ufshci_req_queue_fail_hwq(hwq);
+	}
+}
+
 void
 ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 {
@@ -367,17 +555,14 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	if (req_queue->is_task_mgmt) {
 		memcpy(&cpl.response_upiu,
 		    (void *)hwq->utmrd[tr->slot_num].response_upiu, cpl.size);
-
-		ocs = hwq->utmrd[tr->slot_num].overall_command_status;
 	} else {
-		bus_dmamap_sync(req_queue->dma_tag_ucd, req_queue->ucdmem_map,
+		bus_dmamap_sync(hwq->dma_tag_ucd, hwq->ucdmem_map,
 		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 
 		memcpy(&cpl.response_upiu, (void *)tr->ucd->response_upiu,
 		    cpl.size);
-
-		ocs = hwq->utrd[tr->slot_num].overall_command_status;
 	}
+	ocs = tr->ocs;
 
 	cpl.ocs = ocs;
 
@@ -394,12 +579,17 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 		hwq->num_failures++;
 
 	KASSERT(tr->req, ("there is no request assigned to the tracker\n"));
-	KASSERT(cpl.response_upiu.header.task_tag ==
+	/*
+	 * A request that the controller failed by itself carries no
+	 * response, so its task tag is only checked on success.
+	 */
+	KASSERT(ocs != UFSHCI_DESC_SUCCESS ||
+		cpl.response_upiu.header.task_tag ==
 		req->request_upiu.header.task_tag,
 	    ("response task_tag does not match request task_tag\n"));
 
 	if (!retry && req->payload_valid) {
-		bus_dmamap_sync(req_queue->dma_tag_payload,
+		bus_dmamap_sync(hwq->dma_tag_payload,
 		    tr->payload_dma_map,
 		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 	}
@@ -418,7 +608,7 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	}
 
 	if (req->payload_valid) {
-		bus_dmamap_unload(req_queue->dma_tag_payload,
+		bus_dmamap_unload(hwq->dma_tag_payload,
 		    tr->payload_dma_map);
 	}
 
@@ -428,14 +618,16 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	 * request needs this one.
 	 */
 	tr->req = NULL;
-	tr->slot_state = UFSHCI_SLOT_STATE_FREE;
-
 	TAILQ_REMOVE(&hwq->outstanding_tr, tr, tailq);
-	TAILQ_INSERT_HEAD(&hwq->free_tr, tr, tailq);
 
-	/* A slot came free, so the next held I/O can go out. */
-	if (req_queue->ctrlr->io_ready && !req_queue->ctrlr->is_failed)
-		ufshci_req_queue_submit_queued(hwq);
+	/*
+	 * An abort that is still out names this slot by its task tag, and
+	 * its callback holds this tracker. Keep the slot until then.
+	 */
+	if (tr->abort_pending)
+		tr->slot_state = UFSHCI_SLOT_STATE_ABORT_WAIT;
+	else
+		ufshci_req_queue_free_tracker(hwq, tr);
 
 	mtx_unlock(&hwq->qlock);
 
@@ -448,13 +640,16 @@ bool
 ufshci_req_queue_process_completions(struct ufshci_req_queue *req_queue)
 {
 	struct ufshci_hw_queue *hwq;
-	bool done;
+	uint32_t qid;
+	bool done = false;
 
-	hwq = req_queue->qops.get_hw_queue(req_queue);
+	for (qid = 0; qid < req_queue->num_q; qid++) {
+		hwq = req_queue->qops.get_hw_queue(req_queue, qid);
 
-	mtx_lock(&hwq->recovery_lock);
-	done = req_queue->qops.process_cpl(req_queue);
-	mtx_unlock(&hwq->recovery_lock);
+		mtx_lock(&hwq->recovery_lock);
+		done |= req_queue->qops.process_cpl(hwq);
+		mtx_unlock(&hwq->recovery_lock);
+	}
 
 	return (done);
 }
@@ -491,7 +686,7 @@ ufshci_payload_map(void *arg, bus_dma_segment_t *seg, int nseg, int error)
 		++prdt_entry;
 	}
 
-	bus_dmamap_sync(tr->req_queue->dma_tag_payload, tr->payload_dma_map,
+	bus_dmamap_sync(tr->hwq->dma_tag_payload, tr->payload_dma_map,
 	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
 }
 
@@ -507,7 +702,7 @@ ufshci_req_queue_prepare_prdt(struct ufshci_tracker *tr)
 	memset(cmd_desc->prd_table, 0, sizeof(cmd_desc->prd_table));
 
 	/* Filling PRDT enrties with payload */
-	error = bus_dmamap_load_mem(tr->req_queue->dma_tag_payload,
+	error = bus_dmamap_load_mem(tr->hwq->dma_tag_payload,
 	    tr->payload_dma_map, &req->payload, ufshci_payload_map, tr,
 	    BUS_DMA_NOWAIT);
 	if (error != 0) {
@@ -604,6 +799,8 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 {
 	struct ufshci_tracker *tr = arg;
 	uint32_t output_param1;
+	uint8_t task_tag;
+	bool busy = false;
 
 	/*
 	 * We still need to check the active tracker array, to cover race where
@@ -615,47 +812,96 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 	 * complete the command manually.
 	 */
 	mtx_lock(&tr->hwq->qlock);
+	tr->abort_pending = false;
+
+	/* The request completed while its abort was out. */
+	if (tr->slot_state == UFSHCI_SLOT_STATE_ABORT_WAIT) {
+		ufshci_req_queue_free_tracker(tr->hwq, tr);
+		mtx_unlock(&tr->hwq->qlock);
+		return;
+	}
+
 	/*
-	 * Only a scheduled slot still waits on the controller. Claim it
-	 * before the unlock, so no other path completes it as well.
+	 * A reset took the request while its abort was out, so the abort
+	 * did not take it off the device either.
 	 */
-	if (tr->slot_state == UFSHCI_SLOT_STATE_SCHEDULED) {
+	if (error && tr->slot_state == UFSHCI_SLOT_STATE_NEED_ERROR_HANDLING)
+		tr->abort_failed = true;
+
+	/* Only a scheduled slot still waits on the controller. */
+	if (tr->slot_state != UFSHCI_SLOT_STATE_SCHEDULED) {
+		mtx_unlock(&tr->hwq->qlock);
+		return;
+	}
+
+	/*
+	 * The controller may have completed the request just before the
+	 * abort reached the device. Complete it with its own status.
+	 */
+	if (tr->req_queue->qops.is_completed(tr->hwq->ctrlr, tr->slot_num)) {
 		tr->slot_state = UFSHCI_SLOT_STATE_COMPLETING;
 		mtx_unlock(&tr->hwq->qlock);
-		/*
-		 * An I/O has timed out, and the controller was unable to abort
-		 * it for some reason.  And we've not processed a completion for
-		 * it yet. Construct a fake completion status, and then complete
-		 * the I/O's tracker manually.
-		 */
-		ufshci_printf(tr->hwq->ctrlr,
-		    "abort task request failed, aborting task manually\n");
-		/* Not ABORTED: the SIM requeues those without a retry. */
-		ufshci_req_queue_manual_complete_tracker(tr,
-		    UFSHCI_DESC_INVALID, UFSHCI_RESPONSE_CODE_GENERAL_FAILURE);
+		bus_dmamap_sync(tr->hwq->dma_tag_queue, tr->hwq->queuemem_map,
+		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+		ufshci_req_queue_complete_tracker(tr);
+		return;
+	}
 
-		output_param1 = be32toh(
-		    status->response_upiu.task_mgmt_response_upiu.output_param1);
-		if (output_param1 ==
-			UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_COMPLETE ||
-		    output_param1 ==
-			UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_SUCCEEDED) {
-			ufshci_printf(tr->hwq->ctrlr,
-			    "Warning: the abort task request completed \
-			    successfully, but the original task is still incomplete.");
+	/* The service response means nothing if the abort itself failed. */
+	output_param1 = be32toh(
+	    status->response_upiu.task_mgmt_response_upiu.output_param1);
+	if (!error &&
+	    (output_param1 ==
+		UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_COMPLETE ||
+	    output_param1 ==
+		UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_SUCCEEDED)) {
+		/*
+		 * The device dropped the request, so the controller will
+		 * never complete it and keeps its doorbell bit set. Clear
+		 * the slot, as the UFSHCI specification asks after a
+		 * Function Complete. The queue lock keeps a reset from
+		 * stopping the list meanwhile.
+		 */
+		if (tr->req_queue->qops.clear_slot != NULL &&
+		    tr->req_queue->qops.clear_slot(tr->hwq->ctrlr, tr)) {
+			/* Claim it, so no other path completes it as well. */
+			tr->slot_state = UFSHCI_SLOT_STATE_COMPLETING;
+			mtx_unlock(&tr->hwq->qlock);
+			ufshci_printf(tr->hwq->ctrlr, "aborted task %u\n",
+			    tr->req->request_upiu.header.task_tag);
+			/* Not ABORTED, which the SIM requeues for free. */
+			ufshci_req_queue_manual_complete_tracker(tr,
+			    UFSHCI_DESC_INVALID,
+			    UFSHCI_RESPONSE_CODE_GENERAL_FAILURE);
 			return;
 		}
-
-		/*
-		 * Abort Task failed. Perform recovery steps 2-5 under the
-		 * recovery lock, as the watchdog does.
-		 */
-		mtx_lock(&tr->hwq->recovery_lock);
-		ufshci_req_queue_timeout_recovery(tr->hwq->ctrlr, tr->hwq);
-		mtx_unlock(&tr->hwq->recovery_lock);
-	} else {
-		mtx_unlock(&tr->hwq->qlock);
+		busy = true;
 	}
+
+	/*
+	 * The controller may still work on the request, so leave it
+	 * scheduled. The reset stops the controller before it completes
+	 * the request.
+	 */
+	tr->abort_failed = true;
+	/* The reset may complete the request once the lock is dropped. */
+	task_tag = tr->req->request_upiu.header.task_tag;
+	mtx_unlock(&tr->hwq->qlock);
+
+	if (busy)
+		ufshci_printf(tr->hwq->ctrlr, "could not clear task %u after "
+		    "its abort, resetting the controller\n", task_tag);
+	else
+		ufshci_printf(tr->hwq->ctrlr,
+		    "abort task request failed, resetting the controller\n");
+
+	/*
+	 * Perform recovery steps 2-5 under the recovery lock, as the
+	 * watchdog does.
+	 */
+	mtx_lock(&tr->hwq->recovery_lock);
+	ufshci_req_queue_timeout_recovery(tr->hwq->ctrlr, tr->hwq);
+	mtx_unlock(&tr->hwq->recovery_lock);
 }
 
 static void
@@ -722,7 +968,7 @@ ufshci_req_queue_timeout(void *arg)
 		 * deadline has passed. Poll the competions as a last-ditch
 		 * effort in case an interrupt has been missed.
 		 */
-		hwq->req_queue->qops.process_cpl(hwq->req_queue);
+		hwq->req_queue->qops.process_cpl(hwq);
 
 		/*
 		 * Now that we've run the ISR, re-rheck to see if there's any
@@ -741,6 +987,15 @@ ufshci_req_queue_timeout(void *arg)
 			idle = false;
 			if (now <= tr->deadline)
 				break;
+
+			/*
+			 * The abort sent on an earlier pass is still out, it
+			 * failed and the reset takes the request, or another
+			 * path has claimed the slot to complete it.
+			 */
+			if (tr->abort_pending || tr->abort_failed ||
+			    tr->slot_state != UFSHCI_SLOT_STATE_SCHEDULED)
+				continue;
 
 			/*
 			 * Timeout recovery is performed in five steps. If
@@ -770,12 +1025,15 @@ ufshci_req_queue_timeout(void *arg)
 				ufshci_printf(ctrlr,
 				    "Recovery step 1: Timeout occurred. aborting the task(%d).\n",
 				    tr->req->request_upiu.header.task_tag);
+				tr->abort_pending = true;
 				if (ufshci_ctrlr_cmd_send_task_mgmt_request(ctrlr,
 					ufshci_abort_complete, tr,
 					UFSHCI_TASK_MGMT_FUNCTION_ABORT_TASK,
 					tr->req->request_upiu.header.lun,
 					tr->req->request_upiu.header.task_tag,
 					0) != 0) {
+					tr->abort_pending = false;
+					tr->abort_failed = true;
 					ufshci_req_queue_timeout_recovery(ctrlr,
 					    hwq);
 					idle = false;
@@ -844,7 +1102,7 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 	uint8_t slot_num = tr->slot_num;
 	int timeout;
 
-	hwq = req_queue->qops.get_hw_queue(req_queue);
+	hwq = tr->hwq;
 
 	mtx_assert(&hwq->qlock, MA_OWNED);
 
@@ -853,6 +1111,7 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 	else
 		timeout = ctrlr->timeout_period;
 	tr->deadline = getsbinuptime() + timeout * SBT_1S;
+	tr->abort_failed = false;
 	if (!hwq->timer_armed && !hwq->watchdog_stopped) {
 		hwq->timer_armed = true;
 		/*
@@ -896,7 +1155,7 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 		    tr->prdt_off, tr->prdt_entry_cnt,
 		    req->request_upiu.header.ehs_length);
 
-		bus_dmamap_sync(req_queue->dma_tag_ucd, req_queue->ucdmem_map,
+		bus_dmamap_sync(hwq->dma_tag_ucd, hwq->ucdmem_map,
 		    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
 	}
 
@@ -924,9 +1183,8 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 
 static int
 _ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,
-    struct ufshci_request *req)
+    struct ufshci_request *req, struct ufshci_hw_queue *hwq)
 {
-	struct ufshci_hw_queue *hwq = req_queue->qops.get_hw_queue(req_queue);
 	struct ufshci_tracker *tr = NULL;
 	int error;
 
@@ -952,8 +1210,7 @@ _ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,
 	 * so do not log it. A full task management queue means that aborts
 	 * piled up.
 	 */
-	error = req_queue->qops.reserve_slot(req_queue, &tr,
-	    req->is_admin);
+	error = req_queue->qops.reserve_slot(hwq, &tr, req->is_admin);
 	if (error != 0) {
 		if (req_queue->is_task_mgmt)
 			ufshci_printf(req_queue->ctrlr,
@@ -965,6 +1222,8 @@ _ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,
 	if (tr->slot_state == UFSHCI_SLOT_STATE_RESERVED ||
 	    tr->slot_state == UFSHCI_SLOT_STATE_SCHEDULED)
 		return (EBUSY);
+	KASSERT(!tr->abort_pending, ("slot %u still has an abort out",
+	    tr->slot_num));
 
 	/* Set the task_tag value to slot_num for traceability. */
 	req->request_upiu.header.task_tag = tr->slot_num;
@@ -1003,15 +1262,27 @@ ufshci_req_queue_submit_queued(struct ufshci_hw_queue *hwq)
 		if (!req_queue->ctrlr->io_ready || req_queue->ctrlr->is_failed)
 			break;
 		/* Probe for an I/O slot first, so a full queue stays quiet. */
-		if (req_queue->qops.reserve_slot(req_queue, &tr, false) != 0)
+		if (req_queue->qops.reserve_slot(hwq, &tr, false) != 0)
 			break;
 		STAILQ_REMOVE_HEAD(&hwq->queued_req, stailq);
-		if (_ufshci_req_queue_submit_request(req_queue, req) != 0) {
+		if (_ufshci_req_queue_submit_request(req_queue, req,
+		    hwq) != 0) {
 			/* The failure path completes what is left here. */
 			STAILQ_INSERT_HEAD(&hwq->queued_req, req, stailq);
 			break;
 		}
 	}
+}
+
+/*
+ * Pick the hardware queue that carries this request.
+ * TODO: MCQs should use a separate Admin queue.
+ */
+static struct ufshci_hw_queue *
+ufshci_req_queue_select_hwq(struct ufshci_req_queue *req_queue,
+    struct ufshci_request *req __unused)
+{
+	return (req_queue->qops.get_hw_queue(req_queue, UFSHCI_SDB_Q));
 }
 
 int
@@ -1021,13 +1292,11 @@ ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,
 	struct ufshci_hw_queue *hwq;
 	uint32_t error;
 
-	/* TODO: MCQs should use a separate Admin queue. */
-
-	hwq = req_queue->qops.get_hw_queue(req_queue);
+	hwq = ufshci_req_queue_select_hwq(req_queue, req);
 	KASSERT(hwq, ("There is no HW queue allocated."));
 
 	mtx_lock(&hwq->qlock);
-	error = _ufshci_req_queue_submit_request(req_queue, req);
+	error = _ufshci_req_queue_submit_request(req_queue, req, hwq);
 	mtx_unlock(&hwq->qlock);
 
 	return (error);

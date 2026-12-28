@@ -86,6 +86,7 @@ enum ufshci_slot_state {
 	UFSHCI_SLOT_STATE_TIMEOUT = 0x3,
 	UFSHCI_SLOT_STATE_NEED_ERROR_HANDLING = 0x4,
 	UFSHCI_SLOT_STATE_COMPLETING = 0x5,
+	UFSHCI_SLOT_STATE_ABORT_WAIT = 0x6, /* Done, but an abort is out */
 };
 
 struct ufshci_tracker {
@@ -95,8 +96,12 @@ struct ufshci_tracker {
 	struct ufshci_hw_queue *hwq;
 	uint8_t slot_num;
 	enum ufshci_slot_state slot_state;
+	/* Overall command status of the completed request. */
+	uint8_t ocs;
 	size_t response_size;
 	sbintime_t deadline;
+	bool abort_pending; /* An Abort Task for this request is out. */
+	bool abort_failed;  /* Its abort failed, so a reset fails it. */
 
 	bus_dmamap_t payload_dma_map;
 	uint64_t payload_addr;
@@ -126,12 +131,12 @@ struct ufshci_qops {
 	void (*destroy)(struct ufshci_controller *ctrlr,
 	    struct ufshci_req_queue *req_queue);
 	struct ufshci_hw_queue *(*get_hw_queue)(
-	    struct ufshci_req_queue *req_queue);
+	    struct ufshci_req_queue *req_queue, uint32_t qid);
 	int (*enable)(struct ufshci_controller *ctrlr,
 	    struct ufshci_req_queue *req_queue);
 	void (*disable)(struct ufshci_controller *ctrlr,
 	    struct ufshci_req_queue *req_queue);
-	int (*reserve_slot)(struct ufshci_req_queue *req_queue,
+	int (*reserve_slot)(struct ufshci_hw_queue *hwq,
 	    struct ufshci_tracker **tr, bool admin);
 	void (*ring_doorbell)(struct ufshci_controller *ctrlr,
 	    struct ufshci_tracker *tr);
@@ -139,11 +144,30 @@ struct ufshci_qops {
 	    uint8_t slot);
 	void (*clear_cpl_ntf)(struct ufshci_controller *ctrlr,
 	    struct ufshci_tracker *tr);
-	bool (*process_cpl)(struct ufshci_req_queue *req_queue);
+	bool (*clear_slot)(struct ufshci_controller *ctrlr,
+	    struct ufshci_tracker *tr);
+	bool (*process_cpl)(struct ufshci_hw_queue *hwq);
 	int (*get_inflight_io)(struct ufshci_controller *ctrlr);
 };
 
 #define UFSHCI_SDB_Q 0 /* Queue number for a single doorbell queue */
+
+#define UFSHCI_MCQ_ADMIN_Q 0 /* Queue id of the MCQ admin queue */
+
+/*
+ * Map a CPU to an I/O queue. CPU ids can be sparse, so scale by
+ * mp_maxid, the highest CPU id, to keep the result inside the queue
+ * array.
+ */
+#define UFSHCI_QP(ctrlr, cpu_id) \
+	((cpu_id) * (ctrlr)->num_io_queues / (mp_maxid + 1))
+
+/*
+ * Ring entries per MCQ hardware queue. The SQ and CQ rings are 1KiB
+ * each. Each queue uses its own range of the 8-bit task tag, so 32
+ * entries allow eight queues: the admin queue and seven I/O queues.
+ */
+#define UFSHCI_MCQ_ENTRIES 32
 
 enum ufshci_recovery {
 	RECOVERY_NONE = 0, /* Normal operations */
@@ -176,6 +200,29 @@ struct ufshci_hw_queue {
 	bus_dmamap_t queuemem_map;
 	bus_addr_t req_queue_addr;
 
+	/* MCQ mode: completion queue ring paired with the 'utrd' ring */
+	struct ufshci_completion_queue_entry *cqe;
+	bus_addr_t cq_queue_addr;
+
+	/*
+	 * MCQ mode: register bank offsets. qcfg comes from MCQCAP.QCFGPTR
+	 * and the others are read from the qcfg bank.
+	 */
+	uint32_t qcfg;	 /* SQ and CQ Configuration registers */
+	uint32_t sqdao;	 /* Submission Queue Doorbell Address Offset */
+	uint32_t sqisao; /* Submission Queue Interrupt Status Address Offset */
+	uint32_t cqdao;	 /* Completion Queue Doorbell Address Offset */
+	uint32_t cqisao; /* Completion Queue Interrupt Status Address Offset */
+
+	/* UTP command descriptor pool owned by this queue */
+	struct ufshci_utp_cmd_desc *ucd;
+	bus_dma_tag_t dma_tag_ucd;
+	/*
+	 * Payload tag. Busdma keeps the produced segment list in the
+	 * tag, so two queues must not share one.
+	 */
+	bus_dma_tag_t dma_tag_payload;
+	bus_dmamap_t ucdmem_map;
 	bus_addr_t *ucd_bus_addr;
 
 	uint32_t num_entries;
@@ -230,13 +277,6 @@ struct ufshci_req_queue {
 	uint32_t num_entries;
 	uint32_t num_trackers;
 
-	/* Shared DMA resource */
-	struct ufshci_utp_cmd_desc *ucd;
-
-	bus_dma_tag_t dma_tag_ucd;
-	bus_dma_tag_t dma_tag_payload;
-
-	bus_dmamap_t ucdmem_map;
 };
 
 enum ufshci_dev_pwr {
@@ -327,8 +367,8 @@ struct ufshci_controller {
 #define UFSHCI_QUIRK_REINIT_AFTER_MAX_GEAR_SWITCH                            \
 	128 /* Some controllers need to reinit the device after gear switch. \
 	     */
-#define UFSHCI_QUIRK_BROKEN_LSDBS_MCQS_CAP \
-	256 /* Some controllers have their LSDB and MCQS fields reset to 0. */
+#define UFSHCI_QUIRK_BROKEN_LSDBS_CAP \
+	256 /* Some controllers misreport the LSDBS capability bit. */
 
 	uint32_t ref_clk;
 	uint32_t hs_series;
@@ -380,6 +420,7 @@ struct ufshci_controller {
 
 	/* Controller capacity */
 	uint32_t cap;
+	uint32_t mcqcap;
 
 	/* Page size and log2(page_size) - 12 that we're currently using */
 	uint32_t page_size;
@@ -404,6 +445,8 @@ struct ufshci_controller {
 	struct ufshci_req_queue transfer_req_queue;
 	bool is_single_db_supported;
 	bool is_mcq_supported;
+	/* True when the driver runs the controller in MCQ mode. */
+	bool enable_mcq;
 
 	/* UFS Interconnect Layer (UIC) */
 	struct mtx uic_cmd_lock;
@@ -437,6 +480,30 @@ struct ufshci_controller {
 #define ufshci_mmio_write_4(sc, reg, val)                  \
 	bus_space_write_4((sc)->bus_tag, (sc)->bus_handle, \
 	    ufshci_mmio_offsetof(reg), val)
+
+/*
+ * The MCQ per-queue register banks live at offsets computed at run
+ * time, so they cannot be named through struct ufshci_registers.
+ */
+#define ufshci_mmio_read_4_off(sc, off) \
+	bus_space_read_4((sc)->bus_tag, (sc)->bus_handle, (off))
+
+#define ufshci_mmio_write_4_off(sc, off, val) \
+	bus_space_write_4((sc)->bus_tag, (sc)->bus_handle, (off), (val))
+
+/*
+ * Access a register in one of the MCQ register banks of a queue. 'bank'
+ * names both the struct ufshci_hw_queue field that holds the bank offset
+ * and the struct ufshci_mcq_<bank>_regs layout, so a register that is not
+ * in that bank does not compile.
+ */
+#define ufshci_hwq_read_4(hwq, bank, reg)                  \
+	ufshci_mmio_read_4_off((hwq)->ctrlr, (hwq)->bank + \
+	    offsetof(struct ufshci_mcq_##bank##_regs, reg))
+
+#define ufshci_hwq_write_4(hwq, bank, reg, val)             \
+	ufshci_mmio_write_4_off((hwq)->ctrlr, (hwq)->bank + \
+	    offsetof(struct ufshci_mcq_##bank##_regs, reg), (val))
 
 #define ufshci_printf(ctrlr, fmt, args...) \
 	device_printf(ctrlr->dev, fmt, ##args)
@@ -515,6 +582,8 @@ void ufshci_ctrlr_cmd_send_scsi_command(struct ufshci_controller *ctrlr,
     uint32_t data_len, uint8_t lun, bool is_write);
 
 /* Request Queue */
+int ufshci_req_queue_cmd_desc_construct(struct ufshci_hw_queue *hwq);
+void ufshci_req_queue_cmd_desc_destroy(struct ufshci_hw_queue *hwq);
 bool ufshci_req_queue_process_completions(struct ufshci_req_queue *req_queue);
 int ufshci_utmr_req_queue_construct(struct ufshci_controller *ctrlr);
 int ufshci_utr_req_queue_construct(struct ufshci_controller *ctrlr);
@@ -541,12 +610,12 @@ int ufshci_req_sdb_construct(struct ufshci_controller *ctrlr,
 void ufshci_req_sdb_destroy(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue);
 struct ufshci_hw_queue *ufshci_req_sdb_get_hw_queue(
-    struct ufshci_req_queue *req_queue);
+    struct ufshci_req_queue *req_queue, uint32_t qid);
 void ufshci_req_sdb_disable(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue);
 int ufshci_req_sdb_enable(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue);
-int ufshci_req_sdb_reserve_slot(struct ufshci_req_queue *req_queue,
+int ufshci_req_sdb_reserve_slot(struct ufshci_hw_queue *hwq,
     struct ufshci_tracker **tr, bool admin);
 void ufshci_req_sdb_utmr_ring_doorbell(struct ufshci_controller *ctrlr,
     struct ufshci_tracker *tr);
@@ -560,8 +629,25 @@ void ufshci_req_sdb_utmr_clear_cpl_ntf(struct ufshci_controller *ctrlr,
     struct ufshci_tracker *tr);
 void ufshci_req_sdb_utr_clear_cpl_ntf(struct ufshci_controller *ctrlr,
     struct ufshci_tracker *tr);
-bool ufshci_req_sdb_process_cpl(struct ufshci_req_queue *req_queue);
+bool ufshci_req_sdb_utr_clear_slot(struct ufshci_controller *ctrlr,
+    struct ufshci_tracker *tr);
+bool ufshci_req_sdb_process_cpl(struct ufshci_hw_queue *hwq);
 int ufshci_req_sdb_get_inflight_io(struct ufshci_controller *ctrlr);
+
+/* Request Multi-Circular Queue */
+int ufshci_req_mcq_check_layout(struct ufshci_controller *ctrlr,
+    uint32_t num_q);
+int ufshci_req_mcq_construct(struct ufshci_controller *ctrlr,
+    struct ufshci_req_queue *req_queue, uint32_t num_entries,
+    bool is_task_mgmt);
+void ufshci_req_mcq_destroy(struct ufshci_controller *ctrlr,
+    struct ufshci_req_queue *req_queue);
+struct ufshci_hw_queue *ufshci_req_mcq_get_hw_queue(
+    struct ufshci_req_queue *req_queue, uint32_t qid);
+int ufshci_req_mcq_enable(struct ufshci_controller *ctrlr,
+    struct ufshci_req_queue *req_queue);
+void ufshci_req_mcq_disable(struct ufshci_controller *ctrlr,
+    struct ufshci_req_queue *req_queue);
 
 /* UIC Command */
 int ufshci_uic_power_mode_ready(struct ufshci_controller *ctrlr);
