@@ -1117,7 +1117,8 @@ nfscl_checksattr(struct vattr *vap, struct nfsvattr *nvap)
 }
 
 /*
- * Map nfsv4 errors to errno.h errors.
+ * Map NFS errors to errno.h errors.  Any other value outside of the
+ * errno.h range is mapped to EIO.
  * The uid and gid arguments are only used for NFSERR_BADOWNER and that
  * error should only be returned for the Open, Create and Setattr Ops.
  * As such, most calls can just pass in 0 for those arguments.
@@ -1127,7 +1128,7 @@ nfscl_maperr(struct thread *td, int error, uid_t uid, gid_t gid)
 {
 	struct proc *p;
 
-	if (error < 10000 || error >= NFSERR_STALEWRITEVERF)
+	if (error >= 0 && error <= ELAST)
 		return (error);
 	if (td != NULL)
 		p = td->td_proc;
@@ -1163,7 +1164,7 @@ nfscl_maperr(struct thread *td, int error, uid_t uid, gid_t gid)
 	case NFSERR_RECLAIMBAD:
 	case NFSERR_BADXDR:
 	case NFSERR_OPILLEGAL:
-		printf("nfsv4 client/server protocol prob err=%d\n",
+		printf("nfs client/server protocol prob err=%d\n",
 		    error);
 		return (EIO);
 	case NFSERR_NOFILEHANDLE:
@@ -1175,7 +1176,7 @@ nfscl_maperr(struct thread *td, int error, uid_t uid, gid_t gid)
 		    " Kerberos TGT\n");
 		return (EIO);
 	default:
-		tprintf(p, LOG_INFO, "nfsv4 err=%d\n", error);
+		tprintf(p, LOG_INFO, "nfs err=%d\n", error);
 		return (EIO);
 	};
 }

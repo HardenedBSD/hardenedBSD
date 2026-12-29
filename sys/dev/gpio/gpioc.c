@@ -110,6 +110,8 @@ struct gpioc_pin_event {
 	bool			event_pin_state;
 };
 
+#define GPIOC_MAX_FIFO_SIZE	UINT16_MAX
+
 static MALLOC_DEFINE(M_GPIOC, "gpioc", "gpioc device data");
 
 static int	gpioc_allocate_pin_intr(struct gpioc_softc*,
@@ -915,11 +917,15 @@ gpioc_ioctl(struct cdev *cdev, u_long cmd, caddr_t arg, int fflag,
 			res = EINVAL;
 			break;
 		}
+		if (evcfg->gp_fifo_size > GPIOC_MAX_FIFO_SIZE) {
+			res = EINVAL;
+			break;
+		}
 		/* Reallocate the events buffer if the user wants it bigger. */
 		tmp = NULL;
 		if (evcfg->gp_report_type == GPIO_EVENT_REPORT_DETAIL &&
 		    priv->numevents < evcfg->gp_fifo_size) {
-			tmp = malloc(evcfg->gp_fifo_size *
+			tmp = mallocarray(evcfg->gp_fifo_size,
 			    sizeof(struct gpioc_pin_event), M_GPIOC,
 			    M_WAITOK | M_ZERO);
 		}
@@ -931,12 +937,14 @@ gpioc_ioctl(struct cdev *cdev, u_long cmd, caddr_t arg, int fflag,
 			res = EINVAL;
 			break;
 		}
-		if (tmp != NULL) {
+		/* priv->numevents may have changed since we last checked. */
+		if (tmp != NULL && priv->numevents < evcfg->gp_fifo_size) {
 			free(priv->events, M_GPIOC);
 			priv->events = tmp;
 			priv->numevents = evcfg->gp_fifo_size;
 			priv->evidx_head = priv->evidx_tail = 0;
-		}
+		} else
+			free(tmp, M_GPIOC);
 		priv->report_option = evcfg->gp_report_type;
 		mtx_unlock(&priv->mtx);
 		break;

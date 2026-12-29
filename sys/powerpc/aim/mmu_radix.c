@@ -615,6 +615,7 @@ static void _pmap_unwire_ptp(pmap_t pmap, vm_offset_t va, vm_page_t m,
 static bool pmap_unwire_ptp(pmap_t pmap, vm_offset_t va, vm_page_t m, struct spglist *free);
 
 static void pmap_invalidate_page(pmap_t pmap, vm_offset_t start);
+static void pmap_invalidate_page_2m(pmap_t pmap, vm_offset_t start);
 static void pmap_invalidate_all(pmap_t pmap);
 static int pmap_change_attr_locked(void *va, vm_size_t size, int mode, bool flush);
 static void pmap_fill_ptp(pt_entry_t *firstpte, pt_entry_t newpte);
@@ -1042,12 +1043,18 @@ pmap_nofault(pmap_t pmap, vm_offset_t va, vm_prot_t flags)
 	origpte = newpte = be64toh(*pte);
 	if (startpte == 0) {
 		startpte = origpte;
-		if (((flags & VM_PROT_WRITE) && (startpte & PG_M)) ||
-		    ((flags & VM_PROT_READ) && (startpte & PG_A))) {
-			pmap_invalidate_all(pmap);
+		if (((flags & VM_PROT_WRITE) && (startpte & PG_M) &&
+		    (startpte & RPTE_EAA_W) != 0) ||
+		    ((flags & VM_PROT_READ) && (startpte & PG_A) &&
+		    (startpte & (RPTE_EAA_R | RPTE_EAA_X)) != 0)) {
+			if (is_l3e)
+				pmap_invalidate_page_2m(pmap,
+				    trunc_2mpage(va));
+			else
+				pmap_invalidate_page(pmap, trunc_page(va));
 #ifdef INVARIANTS
 			if (VERBOSE_PMAP || pmap_logging)
-				printf("%s(%p, %#lx, %#x) (%#lx) -- invalidate all\n",
+				printf("%s(%p, %#lx, %#x) (%#lx) -- spurious\n",
 				    __func__, pmap, va, flags, origpte);
 #endif
 			return (KERN_FAILURE);
@@ -3650,10 +3657,10 @@ mmu_radix_enter_quick_locked(pmap_t pmap, vm_offset_t va, vm_page_t m,
 	pmap_resident_count_inc(pmap, 1);
 
 	pa = VM_PAGE_TO_PHYS(m) | pmap_cache_bits(m->md.mdpg_cache_attrs);
+	if ((prot & VM_PROT_READ) != 0 || (prot & VM_PROT_EXECUTE) == 0)
+		pa |= RPTE_EAA_R;
 	if (prot & VM_PROT_EXECUTE)
 		pa |= PG_X;
-	else
-		pa |= RPTE_EAA_R;
 	if ((m->oflags & VPO_UNMANAGED) == 0)
 		pa |= PG_MANAGED;
 
@@ -5711,7 +5718,7 @@ mmu_radix_remove_pages(pmap_t pmap)
 	vm_page_t m, mpte, mt;
 	pv_entry_t pv;
 	struct md_page *pvh;
-	struct pv_chunklist free_chunks;
+	struct pv_chunklist free_chunks[MAXMEMDOM];
 	struct pv_chunk *pc, *npc;
 	struct rwlock *lock;
 	int64_t bit;
@@ -5734,7 +5741,8 @@ mmu_radix_remove_pages(pmap_t pmap)
 
 	lock = NULL;
 
-	TAILQ_INIT(&free_chunks);
+	for (idx = 0; idx < MAXMEMDOM; idx++)
+		TAILQ_INIT(&free_chunks[idx]);
 	SLIST_INIT(&free);
 	PMAP_LOCK(pmap);
 	TAILQ_FOREACH_SAFE(pc, &pmap->pm_pvchunk, pc_list, npc) {
@@ -5869,13 +5877,13 @@ mmu_radix_remove_pages(pmap_t pmap)
 		PV_STAT(counter_u64_add(pv_entry_count, -freed));
 		if (allfree) {
 			TAILQ_REMOVE(&pmap->pm_pvchunk, pc, pc_list);
-			TAILQ_INSERT_TAIL(&free_chunks, pc, pc_list);
+			TAILQ_INSERT_TAIL(&free_chunks[pc_to_domain(pc)], pc, pc_list);
 		}
 	}
 	if (lock != NULL)
 		rw_wunlock(lock);
 	pmap_invalidate_all(pmap);
-	free_pv_chunk_batch(&free_chunks);
+	free_pv_chunk_batch(free_chunks);
 	PMAP_UNLOCK(pmap);
 	vm_page_free_pages_toq(&free, true);
 }
