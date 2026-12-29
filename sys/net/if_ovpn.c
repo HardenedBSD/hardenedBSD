@@ -193,6 +193,7 @@ struct ovpn_softc {
 	struct rmlock		 lock;
 	struct ifnet		*ifp;
 	struct socket		*so;
+	int			 fibnum;
 	int			 peercount;
 	struct ovpn_kpeers	 peers;
 
@@ -639,6 +640,7 @@ ovpn_new_peer(struct ifnet *ifp, const nvlist_t *nvl)
 	struct thread *td = curthread;
 	struct socket *so = NULL;
 	int fd;
+	int fibnum;
 	uint32_t peerid;
 	int ret = 0;
 	bool setcb = false;
@@ -706,6 +708,7 @@ ovpn_new_peer(struct ifnet *ifp, const nvlist_t *nvl)
 	ret = sosockaddr(so, (struct sockaddr *)&local);
 	if (ret != 0)
 		goto error;
+	fibnum = sotoinpcb(so)->inp_inc.inc_fibnum;
 	if (nvlist_exists_nvlist(nvl, "local")) {
 		struct sockaddr_storage local1;
 
@@ -745,7 +748,7 @@ ovpn_new_peer(struct ifnet *ifp, const nvlist_t *nvl)
 	if (peer->local.ss_family == AF_INET6 &&
 	    IN6_IS_ADDR_UNSPECIFIED(&TO_IN6(&peer->local)->sin6_addr)) {
 		NET_EPOCH_ENTER(et);
-		ret = in6_selectsrc_addr(curthread->td_proc->p_fibnum,
+		ret = in6_selectsrc_addr(fibnum,
 		    &TO_IN6(&peer->remote)->sin6_addr,
 		    TO_IN6(&peer->remote)->sin6_scope_id, NULL,
 		    &TO_IN6(&peer->local)->sin6_addr, NULL);
@@ -793,6 +796,7 @@ ovpn_new_peer(struct ifnet *ifp, const nvlist_t *nvl)
 		 * we're destroying the ifp.
 		 */
 		soref(sc->so);
+		sc->fibnum = fibnum;
 		setcb = true;
 	}
 
@@ -1771,8 +1775,9 @@ skip_float:
 	OVPN_PEER_COUNTER_ADD(peer, pkt_in, 1);
 	OVPN_PEER_COUNTER_ADD(peer, bytes_in, m->m_pkthdr.len);
 
-	/* Receive the packet on our interface. */
+	/* Receive the packet on our interface and FIB. */
 	m->m_pkthdr.rcvif = sc->ifp;
+	M_SETFIB(m, sc->ifp->if_fib);
 
 	/* Clear checksum flags in case the real hardware set them. */
 	m->m_pkthdr.csum_flags = 0;
@@ -2249,6 +2254,8 @@ ovpn_encap(struct ovpn_softc *sc, uint32_t peerid, struct mbuf *m)
 		return (ENOBUFS);
 	}
 	udp = mtod(m, struct udphdr *);
+
+	M_SETFIB(m, sc->fibnum);
 
 	MPASS(peer->local.ss_family == peer->remote.ss_family);
 
