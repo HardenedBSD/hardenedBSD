@@ -101,6 +101,7 @@ struct vscsi_softc {
 	int		bus_initialized;
 	int		bus_logged_in;
 	int		max_transactions;
+	int		simq_frozen;
 
 	int		irqid;
 	struct resource	*irq;
@@ -128,7 +129,7 @@ struct srp_login {
 	uint8_t type;
 	uint8_t reserved[7];
 	uint64_t tag;
-	uint64_t max_cmd_length;
+	uint32_t max_cmd_length;
 	uint32_t reserved2;
 	uint16_t buffer_formats;
 	uint8_t flags;
@@ -141,7 +142,7 @@ struct srp_login_rsp {
 	uint8_t type;
 	uint8_t reserved[3];
 	uint32_t request_limit_delta;
-	uint8_t tag;
+	uint64_t tag;
 	uint32_t max_i_to_t_len;
 	uint32_t max_t_to_i_len;
 	uint16_t buffer_formats;
@@ -209,6 +210,9 @@ struct srp_tsk_mgmt {
 
 #define SRP_CRED_RSP	0x41
 #define SRP_AER_RSP	0x41
+
+/* The largest IU a target sends */
+#define SRP_MAX_IU_LEN	256
 
 /* Flags for srp_rsp flags field */
 #define SRP_RSPVALID	0x01
@@ -519,8 +523,8 @@ vscsi_srp_login(struct vscsi_softc *sc)
 	bzero(login, xp->srp_iu_size);
 	login->type = SRP_LOGIN_REQ;
 	login->tag = (uint64_t)(xp);
-	login->max_cmd_length = htobe64(256);
-	login->buffer_formats = htobe16(0x1 | 0x2); /* Direct and indirect */
+	login->max_cmd_length = htobe32(256);
+	login->buffer_formats = htobe16(0x2 | 0x4); /* Direct and indirect */
 	login->flags = 0;
 
 	/* Create CRQ entry */
@@ -615,11 +619,25 @@ vscsi_scsi_command(void *xxp, bus_dma_segment_t *segs, int nsegs, int err)
 	crq.iu_length = htobe16(xp->srp_iu_size);
 	if (nsegs > 1)
 		xp->srp_iu_size += nsegs*16;
+	/* The response is written to the same place, with the sense data */
+	xp->srp_iu_size = MAX(xp->srp_iu_size, SRP_MAX_IU_LEN);
 	xp->srp_iu_size = roundup(xp->srp_iu_size, 16);
 	err = vmem_alloc(xp->sc->srp_iu_arena, xp->srp_iu_size,
 	    M_BESTFIT | M_NOWAIT, &xp->srp_iu_offset);
-	if (err)
-		panic("Error during VMEM allocation (%d)", err);
+	if (err) {
+		/* No room for the IU: try again when a command has finished */
+		bus_dmamap_unload(xp->sc->data_tag, xp->dmamap);
+		xp->ccb = NULL;
+		TAILQ_REMOVE(&xp->sc->active_xferq, xp, queue);
+		TAILQ_INSERT_TAIL(&xp->sc->free_xferq, xp, queue);
+		if (!xp->sc->simq_frozen) {
+			xp->sc->simq_frozen = 1;
+			xpt_freeze_simq(xp->sc->sim, 1);
+		}
+		ccb->ccb_h.status = CAM_REQUEUE_REQ;
+		xpt_done(ccb);
+		return;
+	}
 
 	cmd = (struct srp_cmd *)((uint8_t *)xp->sc->srp_iu_queue +
 	    (uintptr_t)xp->srp_iu_offset);
@@ -888,21 +906,39 @@ vscsi_srp_response(struct vscsi_xfer *xp, struct vscsi_crq *crq)
 		memcpy(&ccb->csio.sense_data,
 		    &rsp->data_payload[be32toh(rsp->response_data_len)],
 		    sense_len);
-		ccb->csio.sense_resid = ccb->csio.sense_len -
-		    be32toh(rsp->sense_data_len);
+		ccb->csio.sense_resid = ccb->csio.sense_len - sense_len;
 	}
 
 	switch (ccb->ccb_h.flags & CAM_DIR_MASK) {
 	case CAM_DIR_OUT:
-		ccb->csio.resid = rsp->data_out_resid;
+		ccb->csio.resid = be32toh(rsp->data_out_resid);
 		break;
 	case CAM_DIR_IN:
-		ccb->csio.resid = rsp->data_in_resid;
+		ccb->csio.resid = be32toh(rsp->data_in_resid);
 		break;
+	}
+
+	/*
+	 * More left over than the whole buffer: the target had more data
+	 * than fit, or wanted more than it was given.  Smaller residuals are
+	 * passed on whatever the flags say, as QEMU reports a short read from
+	 * a passed-through device as an overflow.
+	 */
+	if ((ccb->ccb_h.flags & CAM_DIR_MASK) != CAM_DIR_NONE &&
+	    ccb->csio.resid > ccb->csio.dxfer_len) {
+		ccb->csio.resid = 0;
+		if (ccb->ccb_h.status == CAM_REQ_CMP) {
+			ccb->ccb_h.status = CAM_DATA_RUN_ERR | CAM_DEV_QFRZN;
+			xpt_freeze_devq(ccb->ccb_h.path, /*count*/ 1);
+		}
 	}
 
 	bus_dmamap_sync(sc->data_tag, xp->dmamap, BUS_DMASYNC_POSTREAD);
 	bus_dmamap_unload(sc->data_tag, xp->dmamap);
+	if (sc->simq_frozen) {
+		sc->simq_frozen = 0;
+		ccb->ccb_h.status |= CAM_RELEASE_SIMQ;
+	}
 	xpt_done(ccb);
 	xp->ccb = NULL;
 }
@@ -916,7 +952,7 @@ vscsi_login_response(struct vscsi_xfer *xp, struct vscsi_crq *crq)
 	/* SRP response packet in original request */
 	rsp = (struct srp_login_rsp *)((uint8_t *)sc->srp_iu_queue +
 	    (uintptr_t)xp->srp_iu_offset);
-	KASSERT(be16toh(rsp->buffer_formats) & 0x3, ("Both direct and indirect "
+	KASSERT(be16toh(rsp->buffer_formats) & 0x6, ("Both direct and indirect "
 	    "buffers supported"));
 
 	sc->max_transactions = be32toh(rsp->request_limit_delta);

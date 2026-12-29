@@ -576,6 +576,8 @@ aq_if_resume(if_ctx_t ctx)
 
 	AQ_DBG_ENTER();
 	err = aq_hw_mpi_create(&softc->hw);
+	if (err == 0)
+		err = aq_hw_reset(&softc->hw, false);
 	AQ_DBG_EXIT(err);
 	return (err);
 }
@@ -739,6 +741,9 @@ aq_if_queues_free(if_ctx_t ctx)
 	return;
 }
 
+#define	AQ_SFP_T_INIT_MS	300	/* SFF-8472 t_init */
+#define	AQ_SFP_OFF_MS		50
+
 /* Device configuration */
 static void
 aq_if_init(if_ctx_t ctx)
@@ -769,7 +774,6 @@ aq_if_init(if_ctx_t ctx)
 		goto fail;
 	}
 	softc->init_failed = false;
-	softc->init_retries = 0;
 
 	aq_if_media_status(ctx, &ifmr);
 
@@ -833,6 +837,15 @@ aq_if_init(if_ctx_t ctx)
 			    "could not configure UDP RSS hashing: %d\n", err);
 	}
 	err = aq_hw_set_link_speed(hw, hw->link_rate);
+	/* SFP init delays per SFF-8472 */
+	if (err == 0 && softc->media_type == AQ_MEDIA_TYPE_FIBRE && hw->link_rate != 0) {
+		pause_sbt("aqsfp", AQ_SFP_T_INIT_MS * SBT_1MS, 0, 0);
+		err = aq_hw_set_link_speed(hw, 0);
+		if (err == 0) {
+			pause_sbt("aqsfp", AQ_SFP_OFF_MS * SBT_1MS, 0, 0);
+			err = aq_hw_set_link_speed(hw, hw->link_rate);
+		}
+	}
 	if (err != 0)
 		device_printf(softc->dev, "could not set link speed: %d\n", err);
 
@@ -887,8 +900,6 @@ aq_if_stop(if_ctx_t ctx)
 	if (aq_hw_reset(&softc->hw, true) != 0)
 		device_printf(softc->dev, "could not reset the MAC on stop\n");
 	memset(&softc->last_stats, 0, sizeof(softc->last_stats));
-	/* Each bring-up gets its own budget of re-init attempts. */
-	softc->init_retries = 0;
 	if (softc->linkup) {
 		softc->linkup = false;
 		softc->link_speed = 0;
