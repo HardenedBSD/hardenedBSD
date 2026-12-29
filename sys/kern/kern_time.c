@@ -231,6 +231,7 @@ sys_clock_gettime(struct thread *td, struct clock_gettime_args *uap)
 	struct timespec ats;
 	int error;
 
+	memset(&ats, 0, sizeof(ats));
 	error = kern_clock_gettime(td, uap->clock_id, &ats);
 	if (error == 0)
 		error = copyout(&ats, uap->tp, sizeof(ats));
@@ -447,6 +448,7 @@ sys_clock_getres(struct thread *td, struct clock_getres_args *uap)
 	if (uap->tp == NULL)
 		return (0);
 
+	memset(&ts, 0, sizeof(ts));
 	error = kern_clock_getres(td, uap->clock_id, &ts);
 	if (error == 0)
 		error = copyout(&ts, uap->tp, sizeof(ts));
@@ -614,7 +616,8 @@ kern_clock_nanosleep(struct thread *td, clockid_t clock_id, int flags,
 			ts.tv_sec += over;
 			if (ts.tv_sec < 0)
 				timespecclear(&ts);
-			*rmt = ts;
+			rmt->tv_sec = ts.tv_sec;
+			rmt->tv_nsec = ts.tv_nsec;
 		}
 		return (error);
 	}
@@ -664,6 +667,7 @@ user_clock_nanosleep(struct thread *td, clockid_t clock_id, int flags,
 	error = copyin(ua_rqtp, &rqt, sizeof(rqt));
 	if (error)
 		return (error);
+	memset(&rmt, 0, sizeof(rmt));
 	error = kern_clock_nanosleep(td, clock_id, flags, &rqt, &rmt);
 	if (error == EINTR && ua_rmtp != NULL && (flags & TIMER_ABSTIME) == 0) {
 		error2 = copyout(&rmt, ua_rmtp, sizeof(rmt));
@@ -694,6 +698,7 @@ kern_gettimeofday(struct thread *td, struct timeval *tp, struct timezone *tzp)
 	int error = 0;
 
 	if (tp) {
+		memset(&atv, 0, sizeof(atv));
 		microtime(&atv);
 		error = copyout(&atv, tp, sizeof(atv));
 	}
@@ -1316,8 +1321,7 @@ kern_ktimer_create(struct thread *td, clockid_t clock_id, struct sigevent *evp,
 	it = uma_zalloc(itimer_zone, M_WAITOK);
 	it->it_flags = 0;
 	it->it_usecount = 0;
-	timespecclear(&it->it_time.it_value);
-	timespecclear(&it->it_time.it_interval);
+	memset(&it->it_time, 0, sizeof(it->it_time));
 	it->it_overrun = 0;
 	it->it_overrun_last = 0;
 	it->it_clockid = clock_id;

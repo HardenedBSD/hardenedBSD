@@ -621,6 +621,7 @@ freebsd32_setitimer(struct thread *td, struct freebsd32_setitimer_args *uap)
 	error = kern_setitimer(td, uap->which, itvp, &oitv);
 	if (error || uap->oitv == NULL)
 		return (error);
+	bzero(&i32, sizeof(i32));
 	TV_CP(oitv, i32, it_interval);
 	TV_CP(oitv, i32, it_value);
 	return (copyout(&i32, uap->oitv, sizeof(i32)));
@@ -636,6 +637,7 @@ freebsd32_getitimer(struct thread *td, struct freebsd32_getitimer_args *uap)
 	error = kern_getitimer(td, uap->which, &itv);
 	if (error || uap->itv == NULL)
 		return (error);
+	bzero(&i32, sizeof(i32));
 	TV_CP(itv, i32, it_interval);
 	TV_CP(itv, i32, it_value);
 	return (copyout(&i32, uap->itv, sizeof(i32)));
@@ -941,6 +943,7 @@ freebsd32_gettimeofday(struct thread *td,
 
 	if (uap->tp) {
 		microtime(&atv);
+		bzero(&atv32, sizeof(atv32));
 		CP(atv, atv32, tv_sec);
 		CP(atv, atv32, tv_usec);
 		error = copyout(&atv32, uap->tp, sizeof (atv32));
@@ -1966,6 +1969,7 @@ freebsd32_adjtime(struct thread *td, struct freebsd32_adjtime_args *uap)
 		deltap = NULL;
 	error = kern_adjtime(td, deltap, &olddelta);
 	if (uap->olddelta && error == 0) {
+		bzero(&tv32, sizeof(tv32));
 		CP(olddelta, tv32, tv_sec);
 		CP(olddelta, tv32, tv_usec);
 		error = copyout(&tv32, uap->olddelta, sizeof(tv32));
@@ -3043,6 +3047,7 @@ freebsd32_user_clock_nanosleep(struct thread *td, clockid_t clock_id,
 
 	error = kern_clock_nanosleep(td, clock_id, flags, &rqt, &rmt);
 	if (error == EINTR && ua_rmtp != NULL && (flags & TIMER_ABSTIME) == 0) {
+		bzero(&rmt32, sizeof(rmt32));
 		CP(rmt, rmt32, tv_sec);
 		CP(rmt, rmt32, tv_nsec);
 
@@ -3063,6 +3068,7 @@ freebsd32_clock_gettime(struct thread *td,
 
 	error = kern_clock_gettime(td, uap->clock_id, &ats);
 	if (error == 0) {
+		bzero(&ats32, sizeof(ats32));
 		CP(ats, ats32, tv_sec);
 		CP(ats, ats32, tv_nsec);
 		error = copyout(&ats32, uap->tp, sizeof(ats32));
@@ -3099,6 +3105,7 @@ freebsd32_clock_getres(struct thread *td,
 		return (0);
 	error = kern_clock_getres(td, uap->clock_id, &ts);
 	if (error == 0) {
+		bzero(&ts32, sizeof(ts32));
 		CP(ts, ts32, tv_sec);
 		CP(ts, ts32, tv_nsec);
 		error = copyout(&ts32, uap->tp, sizeof(ts32));
@@ -3148,6 +3155,7 @@ freebsd32_ktimer_settime(struct thread *td,
 	ovalp = uap->ovalue != NULL ? &oval : NULL;
 	error = kern_ktimer_settime(td, uap->timerid, uap->flags, &val, ovalp);
 	if (error == 0 && uap->ovalue != NULL) {
+		bzero(&oval32, sizeof(oval32));
 		ITS_CP(oval, oval32);
 		error = copyout(&oval32, uap->ovalue, sizeof(oval32));
 	}
@@ -3164,6 +3172,7 @@ freebsd32_ktimer_gettime(struct thread *td,
 
 	error = kern_ktimer_gettime(td, uap->timerid, &val);
 	if (error == 0) {
+		bzero(&val32, sizeof(val32));
 		ITS_CP(val, val32);
 		error = copyout(&val32, uap->value, sizeof(val32));
 	}
@@ -3180,6 +3189,7 @@ freebsd32_timerfd_gettime(struct thread *td,
 
 	error = kern_timerfd_gettime(td, uap->fd, &curr_value);
 	if (error == 0) {
+		bzero(&curr_value32, sizeof(curr_value32));
 		CP(curr_value, curr_value32, it_value.tv_sec);
 		CP(curr_value, curr_value32, it_value.tv_nsec);
 		CP(curr_value, curr_value32, it_interval.tv_sec);
@@ -3213,6 +3223,7 @@ freebsd32_timerfd_settime(struct thread *td,
 		error = kern_timerfd_settime(td, uap->fd, uap->flags,
 		    &new_value, &old_value);
 		if (error == 0) {
+			bzero(&old_value32, sizeof(old_value32));
 			CP(old_value, old_value32, it_value.tv_sec);
 			CP(old_value, old_value32, it_value.tv_nsec);
 			CP(old_value, old_value32, it_interval.tv_sec);
@@ -3962,6 +3973,7 @@ freebsd32_sched_rr_get_interval(struct thread *td,
 
 	error = kern_sched_rr_get_interval(td, uap->pid, &ts);
 	if (error == 0) {
+		bzero(&ts32, sizeof(ts32));
 		CP(ts, ts32, tv_sec);
 		CP(ts, ts32, tv_nsec);
 		error = copyout(&ts32, uap->interval, sizeof(ts32));
