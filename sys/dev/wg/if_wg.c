@@ -2239,7 +2239,7 @@ wg_xmit(if_t ifp, struct mbuf *m, sa_family_t af, uint32_t mtu)
 	}
 
 	if (__predict_false(if_tunnel_check_nesting(ifp, m, MTAG_WGLOOP, MAX_LOOPS))) {
-		DPRINTF(sc, "Packet looped");
+		DPRINTF(sc, "Packet looped\n");
 		rc = ELOOP;
 		goto err_peer;
 	}
@@ -2392,15 +2392,14 @@ wg_xmit_netmap(if_t ifp, struct mbuf *m, int af)
 
 	if (__predict_false(if_tunnel_check_nesting(ifp, m, MTAG_WGLOOP,
 	    MAX_LOOPS))) {
-		printf("%s:%d\n", __func__, __LINE__);
-		if_inc_counter(ifp, IFCOUNTER_IERRORS, 1);
+		if_inc_counter(ifp, IFCOUNTER_OERRORS, 1);
 		m_freem(m);
 		return (ELOOP);
 	}
 
 	M_PREPEND(m, ETHER_HDR_LEN, M_NOWAIT);
 	if (__predict_false(m == NULL)) {
-		if_inc_counter(ifp, IFCOUNTER_IQDROPS, 1);
+		if_inc_counter(ifp, IFCOUNTER_OQDROPS, 1);
 		return (ENOBUFS);
 	}
 
@@ -2509,7 +2508,12 @@ wg_peer_add(struct wg_softc *sc, const nvlist_t *nvl)
 			err = EINVAL;
 			goto out;
 		}
+		rw_wlock(&peer->p_endpoint_lock);
 		memcpy(&peer->p_endpoint.e_remote, endpoint, size);
+		/* The cached source address may be wrong for the new endpoint. */
+		bzero(&peer->p_endpoint.e_local,
+		    sizeof(peer->p_endpoint.e_local));
+		rw_wunlock(&peer->p_endpoint_lock);
 	}
 	if (nvlist_exists_binary(nvl, "preshared-key")) {
 		preshared_key = nvlist_get_binary(nvl, "preshared-key", &size);
@@ -2672,6 +2676,7 @@ wgc_set(struct wg_softc *sc, struct wg_data_io *wgd)
 			else
 				cookie_checker_update(&sc->sc_cookie, NULL);
 		}
+		explicit_bzero(private, sizeof(private));
 	}
 	if (nvlist_exists_number(nvl, "user-cookie")) {
 		uint64_t user_cookie = nvlist_get_number(nvl, "user-cookie");
@@ -2712,6 +2717,7 @@ wgc_get(struct wg_softc *sc, struct wg_data_io *wgd)
 	nvlist_t *nvl, *nvl_peer, *nvl_aip, **nvl_peers, **nvl_aips;
 	size_t size, peer_count, aip_count, i, j;
 	struct wg_timespec64 ts64;
+	struct wg_endpoint endpoint;
 	struct wg_peer *peer;
 	struct wg_aip *aip;
 	void *packed;
@@ -2752,10 +2758,11 @@ wgc_get(struct wg_softc *sc, struct wg_data_io *wgd)
 			if (wgc_privileged(sc))
 				nvlist_add_binary(nvl_peer, "preshared-key", preshared_key, sizeof(preshared_key));
 			explicit_bzero(preshared_key, sizeof(preshared_key));
-			if (peer->p_endpoint.e_remote.r_sa.sa_family == AF_INET)
-				nvlist_add_binary(nvl_peer, "endpoint", &peer->p_endpoint.e_remote, sizeof(struct sockaddr_in));
-			else if (peer->p_endpoint.e_remote.r_sa.sa_family == AF_INET6)
-				nvlist_add_binary(nvl_peer, "endpoint", &peer->p_endpoint.e_remote, sizeof(struct sockaddr_in6));
+			wg_peer_get_endpoint(peer, &endpoint);
+			if (endpoint.e_remote.r_sa.sa_family == AF_INET)
+				nvlist_add_binary(nvl_peer, "endpoint", &endpoint.e_remote, sizeof(struct sockaddr_in));
+			else if (endpoint.e_remote.r_sa.sa_family == AF_INET6)
+				nvlist_add_binary(nvl_peer, "endpoint", &endpoint.e_remote, sizeof(struct sockaddr_in6));
 			wg_timers_get_last_handshake(peer, &ts64);
 			nvlist_add_binary(nvl_peer, "last-handshake-time", &ts64, sizeof(ts64));
 			nvlist_add_number(nvl_peer, "persistent-keepalive-interval", peer->p_persistent_keepalive_interval);
