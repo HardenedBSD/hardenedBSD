@@ -116,6 +116,8 @@ struct vscsi_softc {
 	vmem_t		*srp_iu_arena;
 	void		*srp_iu_queue;
 	bus_addr_t	srp_iu_phys;
+	vmem_addr_t	tm_iu_offset;
+	int		tm_iu_busy;
 
 	bus_dma_tag_t	data_tag;
 
@@ -148,6 +150,14 @@ struct srp_login_rsp {
 	uint16_t buffer_formats;
 	uint8_t flags;
 	/* Some reserved bits follow */
+} __packed;
+
+struct srp_login_rej {
+	uint8_t type;
+	uint8_t reserved[3];
+	uint32_t reason;
+	uint64_t tag;
+	/* Some reserved bits and the buffer formats follow */
 } __packed;
 
 struct srp_cmd {
@@ -337,6 +347,11 @@ vscsi_attach(device_t dev)
 
 	mtx_lock(&sc->io_lock);
 	vscsi_setup_bus(sc);
+	if (sc->bus_logged_in < 0) {
+		/* Not logged in: stay attached, without a SCSI bus */
+		mtx_unlock(&sc->io_lock);
+		return (0);
+	}
 	sc->xfer = malloc(sizeof(sc->xfer[0])*sc->max_transactions, M_VSCSI,
 	    M_NOWAIT);
 	if (sc->xfer == NULL) {
@@ -559,10 +574,27 @@ vscsi_task_management(struct vscsi_softc *sc, union ccb *ccb)
 
 	xp->srp_iu_size = sizeof(*cmd);
 	crq.iu_length = htobe16(xp->srp_iu_size);
-	err = vmem_alloc(xp->sc->srp_iu_arena, xp->srp_iu_size,
-	    M_BESTFIT | M_NOWAIT, &xp->srp_iu_offset);
-	if (err)
-		panic("Error during VMEM allocation (%d)", err);
+	if (!sc->tm_iu_busy) {
+		/* A reset has to go out with a full arena, too */
+		sc->tm_iu_busy = 1;
+		xp->srp_iu_offset = sc->tm_iu_offset;
+		err = 0;
+	} else
+		err = vmem_alloc(xp->sc->srp_iu_arena, xp->srp_iu_size,
+		    M_BESTFIT | M_NOWAIT, &xp->srp_iu_offset);
+	if (err) {
+		/* No room for the IU: try again when a command has finished */
+		xp->ccb = NULL;
+		TAILQ_REMOVE(&sc->active_xferq, xp, queue);
+		TAILQ_INSERT_TAIL(&sc->free_xferq, xp, queue);
+		if (!sc->simq_frozen) {
+			sc->simq_frozen = 1;
+			xpt_freeze_simq(sc->sim, 1);
+		}
+		ccb->ccb_h.status = CAM_REQUEUE_REQ;
+		xpt_done(ccb);
+		return;
+	}
 
 	cmd = (struct srp_tsk_mgmt *)((uint8_t *)xp->sc->srp_iu_queue +
 	    (uintptr_t)xp->srp_iu_offset);
@@ -746,8 +778,12 @@ vscsi_crq_load_cb(void *xsc, bus_dma_segment_t *segs, int nsegs, int err)
 
 	sc->srp_iu_queue = (uint8_t *)(sc->crq_queue);
 	sc->srp_iu_phys = segs[0].ds_addr;
-	sc->srp_iu_arena = vmem_create("VSCSI SRP IU", PAGE_SIZE,
-	    segs[0].ds_len - PAGE_SIZE, 16, 0, M_BESTFIT | M_NOWAIT);
+	/* The first IU is kept for task management, the arena has the rest */
+	sc->tm_iu_offset = PAGE_SIZE;
+	sc->srp_iu_arena = vmem_create("VSCSI SRP IU",
+	    PAGE_SIZE + sizeof(struct srp_tsk_mgmt),
+	    segs[0].ds_len - PAGE_SIZE - sizeof(struct srp_tsk_mgmt), 16, 0,
+	    M_BESTFIT | M_NOWAIT);
 }
 
 static void
@@ -863,6 +899,47 @@ vscsi_intr(void *xsc)
 }
 
 static void
+vscsi_reset_response(struct vscsi_xfer *xp, struct srp_rsp *rsp)
+{
+	union ccb *ccb = xp->ccb, *cccb;
+	struct vscsi_softc *sc = xp->sc;
+	struct vscsi_xfer *cxp, *nxp;
+	int failed;
+
+	/* The response code, if there is one, says how the reset went */
+	failed = rsp->status;
+	if ((rsp->flags & SRP_RSPVALID) && be32toh(rsp->response_data_len) >= 4)
+		failed = rsp->data_payload[3];
+	if (failed) {
+		ccb->ccb_h.status = CAM_REQ_CMP_ERR;
+		return;
+	}
+	ccb->ccb_h.status = CAM_REQ_CMP;
+
+	/*
+	 * The target has dropped the commands it had for the LUN and sends
+	 * no response for them.  They are ahead of the reset on the queue.
+	 */
+	TAILQ_FOREACH_SAFE(cxp, &sc->active_xferq, queue, nxp) {
+		if (cxp == xp)
+			break;
+		cccb = cxp->ccb;
+		if (cccb == NULL || cccb->ccb_h.func_code != XPT_SCSI_IO ||
+		    cccb->ccb_h.target_lun != ccb->ccb_h.target_lun)
+			continue;
+		bus_dmamap_unload(sc->data_tag, cxp->dmamap);
+		vmem_free(sc->srp_iu_arena, cxp->srp_iu_offset,
+		    cxp->srp_iu_size);
+		TAILQ_REMOVE(&sc->active_xferq, cxp, queue);
+		TAILQ_INSERT_TAIL(&sc->free_xferq, cxp, queue);
+		cxp->ccb = NULL;
+		cccb->ccb_h.status = CAM_BDR_SENT | CAM_DEV_QFRZN;
+		xpt_freeze_devq(cccb->ccb_h.path, /*count*/ 1);
+		xpt_done(cccb);
+	}
+}
+
+static void
 vscsi_srp_response(struct vscsi_xfer *xp, struct vscsi_crq *crq)
 {
 	union ccb *ccb = xp->ccb;
@@ -873,6 +950,10 @@ vscsi_srp_response(struct vscsi_xfer *xp, struct vscsi_crq *crq)
 	/* SRP response packet in original request */
 	rsp = (struct srp_rsp *)((uint8_t *)sc->srp_iu_queue +
 	    (uintptr_t)xp->srp_iu_offset);
+	if (ccb->ccb_h.func_code == XPT_RESET_DEV) {
+		vscsi_reset_response(xp, rsp);
+		goto done;
+	}
 	ccb->csio.scsi_status = rsp->status;
 	if (ccb->csio.scsi_status == SCSI_STATUS_OK)
 		ccb->ccb_h.status = CAM_REQ_CMP;
@@ -935,6 +1016,7 @@ vscsi_srp_response(struct vscsi_xfer *xp, struct vscsi_crq *crq)
 
 	bus_dmamap_sync(sc->data_tag, xp->dmamap, BUS_DMASYNC_POSTREAD);
 	bus_dmamap_unload(sc->data_tag, xp->dmamap);
+done:
 	if (sc->simq_frozen) {
 		sc->simq_frozen = 0;
 		ccb->ccb_h.status |= CAM_RELEASE_SIMQ;
@@ -959,6 +1041,19 @@ vscsi_login_response(struct vscsi_xfer *xp, struct vscsi_crq *crq)
 	device_printf(sc->dev, "Queue depth %d commands\n",
 	    sc->max_transactions);
 	sc->bus_logged_in = 1;
+}
+
+static void
+vscsi_login_reject(struct vscsi_xfer *xp, struct vscsi_crq *crq)
+{
+	struct vscsi_softc *sc = xp->sc;
+	struct srp_login_rej *rej;
+
+	rej = (struct srp_login_rej *)((uint8_t *)sc->srp_iu_queue +
+	    (uintptr_t)xp->srp_iu_offset);
+	device_printf(sc->dev, "SRP login rejected, reason 0x%x\n",
+	    be32toh(rej->reason));
+	sc->bus_logged_in = -1;
 }
 
 static void
@@ -1005,6 +1100,9 @@ vscsi_check_response_queue(struct vscsi_softc *sc)
 				case SRP_LOGIN_RSP:
 					vscsi_login_response(xp, crq);
 					break;
+				case SRP_LOGIN_REJ:
+					vscsi_login_reject(xp, crq);
+					break;
 				default:
 					device_printf(sc->dev, "Unknown SRP "
 					    "response code %d\n", code);
@@ -1018,8 +1116,11 @@ vscsi_check_response_queue(struct vscsi_softc *sc)
 				panic("Unknown CRQ format %d\n", crq->format);
 				break;
 			}
-			vmem_free(sc->srp_iu_arena, xp->srp_iu_offset,
-			    xp->srp_iu_size);
+			if (xp->srp_iu_offset == sc->tm_iu_offset)
+				sc->tm_iu_busy = 0;
+			else
+				vmem_free(sc->srp_iu_arena, xp->srp_iu_offset,
+				    xp->srp_iu_size);
 			TAILQ_REMOVE(&sc->active_xferq, xp, queue);
 			TAILQ_INSERT_TAIL(&sc->free_xferq, xp, queue);
 			break;
