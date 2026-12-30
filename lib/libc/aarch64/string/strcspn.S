@@ -5,14 +5,23 @@
 */
 
 #include <machine/asm.h>
+#include <sys/elf_common.h>
 
 	.weak	strcspn
 	.set	strcspn, __strcspn
 	.text
 
 ENTRY(__strcspn)
+	PAC_LR_SIGN
+#ifdef __ARM_FEATURE_PAC_DEFAULT
+	.cfi_negate_ra_state
+#endif
 	stp	x29, x30, [sp, #-16]!
+	.cfi_def_cfa_offset 16
+	.cfi_offset x29, -16
+	.cfi_offset x30, -8
 	mov	x29, sp
+	.cfi_def_cfa_register x29
 	mov	x15, #1			// preload register with 1 for stores
 
 	/* check for special cases */
@@ -83,14 +92,32 @@ ENTRY(__strcspn)
 2:	sub	x0, x0, x4
 	mov	sp, x29
 	ldp	x29, x30, [sp], #16	// restore sp and lr
+	.cfi_remember_state
+	.cfi_restore x30
+	.cfi_restore x29
+	.cfi_def_cfa sp, 0
+	PAC_LR_AUTH
+#ifdef __ARM_FEATURE_PAC_DEFAULT
+	.cfi_negate_ra_state
+#endif
 	ret
+	.cfi_restore_state
 
 	/* set is empty, degrades to strlen */
 	.p2align 4
 .Lstrlen:
 	mov	sp, x29
 	ldp	x29, x30, [sp], #16	// restore sp and lr
+	.cfi_remember_state
+	.cfi_restore x30
+	.cfi_restore x29
+	.cfi_def_cfa sp, 0
+	PAC_LR_AUTH
+#ifdef __ARM_FEATURE_PAC_DEFAULT
+	.cfi_negate_ra_state
+#endif
 	b	strlen
+	.cfi_restore_state
 
 	/* just one character in set, degrades to strchrnul */
 	.p2align 4
@@ -98,12 +125,21 @@ ENTRY(__strcspn)
 	stp	x0, x1, [sp, #-16]!
 	mov	x1, x4
 
-	bl	strchrnul
+	bl	__strchrnul
 
-	ldp	x18, x17, [sp], #16	// restore stashed src
-	sub	x0, x0, x18
+	ldp	x16, x17, [sp], #16	// restore stashed src
+	sub	x0, x0, x16
 
 	ldp	x29, x30, [sp], #16	// Restore sp and lr
+	.cfi_restore x30
+	.cfi_restore x29
+	.cfi_def_cfa sp, 0
+	PAC_LR_AUTH
+#ifdef __ARM_FEATURE_PAC_DEFAULT
+	.cfi_negate_ra_state
+#endif
 	ret
 
 END(__strcspn)
+
+GNU_PROPERTY_AARCH64_FEATURE_1_NOTE(GNU_PROPERTY_AARCH64_FEATURE_1_VAL)

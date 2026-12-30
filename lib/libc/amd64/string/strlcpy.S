@@ -41,9 +41,13 @@ ENDARCHFUNCS(__strlcpy)
 
 ARCHENTRY(__strlcpy, scalar)
 	push	%rbp		# establish stack frame
+	.cfi_def_cfa_offset 16
+	.cfi_offset %rbp, -16
 	mov	%rsp, %rbp
+	.cfi_def_cfa_register %rbp
 	push	%rsi
 	push	%rbx
+	.cfi_offset %rbx, -32
 	push	%rdi
 	push	%rdx
 	mov	%rsi, %rdi
@@ -60,7 +64,10 @@ ARCHENTRY(__strlcpy, scalar)
 	call	CNAME(memcpy)	# copy string to output
 0:	mov	%rbx, %rax	# restore return value
 	pop	%rbx
+	.cfi_restore %rbx
 	leave
+	.cfi_def_cfa %rsp, 8
+	.cfi_restore %rbp
 	ret
 ARCHEND(__strlcpy, scalar)
 
@@ -170,7 +177,6 @@ ARCHENTRY(__strlcpy, baseline)
 	ret
 
 4:	sub		$16, %rsi		# undo second advancement
-	add		$16, %rdx		# restore number of remaining bytes
 
 	/* string has ended but buffer has not */
 3:	tzcnt		%eax, %eax		# find length of string tail
@@ -216,13 +222,11 @@ ARCHENTRY(__strlcpy, baseline)
 	jmp		.L0031
 
 .Lsecond_nul:
-	add		%r8, %rdx		# restore buffer length
 	tzcnt		%eax, %eax		# where is the NUL byte?
 	lea		-16(%rcx), %r8d
 	sub		%r8d, %eax		# string length
-	cmp		%rax, %rdx		# is the string shorter than the buffer?
-	cmova		%rax, %rdx		# copy only min(buflen, srclen) bytes
-	movb		$0, (%rdi, %rdx, 1)	# write NUL terminator
+	mov		%eax, %edx		# copy srclen bytes
+	movb		$0, (%rdi, %rax, 1)	# write NUL terminator
 .L0031:	cmp		$16, %rdx		# at least 16 bytes to copy (not incl NUL)?
 	jb		.L0015
 
