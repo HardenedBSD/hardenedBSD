@@ -215,8 +215,7 @@ htable_link_entry(struct lltable *llt, struct llentry *lle)
 	hashidx = llt->llt_hash(lle, llt->llt_hsize);
 	lleh = &llt->lle_head[hashidx];
 
-	lle->lle_tbl  = llt;
-	lle->lle_head = lleh;
+	lle->lle_tbl = llt;
 	lle->la_flags |= LLE_LINKED;
 	CK_LIST_INSERT_HEAD(lleh, lle, lle_next);
 	llt->llt_entries++;
@@ -224,9 +223,21 @@ htable_link_entry(struct lltable *llt, struct llentry *lle)
 	return (1);
 }
 
+static void
+llentry_invalidate_child(struct llentry *child)
+{
+
+	LLE_WLOCK_ASSERT(child->lle_parent);
+	LLE_WLOCK_ASSERT(child);
+	child->la_flags &= ~(LLE_VALID | LLE_LINKED);
+	child->r_flags &= ~RLLE_VALID;
+	child->lle_parent = NULL;
+}
+
 static int
 htable_unlink_entry(struct llentry *lle)
 {
+	struct llentry *child;
 	struct lltable *llt;
 
 	if ((lle->la_flags & LLE_LINKED) == 0)
@@ -239,10 +250,16 @@ htable_unlink_entry(struct llentry *lle)
 
 	CK_LIST_REMOVE(lle, lle_next);
 	lle->la_flags &= ~(LLE_VALID | LLE_LINKED);
-#if 0
-	lle->lle_tbl = NULL;
-	lle->lle_head = NULL;
-#endif
+	/*
+	 * A route may cache a child independently of its parent.  Invalidate
+	 * those headers and detach the children now.  The retired parent
+	 * keeps the chain solely to release its references in llentry_free().
+	 */
+	CK_SLIST_FOREACH(child, &lle->lle_children, lle_child_next) {
+		LLE_WLOCK(child);
+		llentry_invalidate_child(child);
+		LLE_WUNLOCK(child);
+	}
 	llt->llt_entries--;
 
 	return (1);
@@ -648,6 +665,7 @@ lltable_update_ifaddr(struct lltable *llt)
 size_t
 llentry_free(struct llentry *lle)
 {
+	struct llentry *child;
 	size_t pkts_dropped;
 
 	LLE_WLOCK_ASSERT(lle);
@@ -655,6 +673,12 @@ llentry_free(struct llentry *lle)
 	KASSERT((lle->la_flags & LLE_LINKED) == 0, ("freeing linked lle"));
 
 	pkts_dropped = lltable_drop_entry_queue(lle);
+	while ((child = CK_SLIST_FIRST(&lle->lle_children)) != NULL) {
+		CK_SLIST_REMOVE_HEAD(&lle->lle_children, lle_child_next);
+		LLE_WLOCK(child);
+		MPASS(child->lle_parent == NULL);
+		pkts_dropped += llentry_free(child);
+	}
 
 	/* cancel timer */
 	if (callout_stop(&lle->lle_timer) > 0)
@@ -922,8 +946,7 @@ lltable_unlink_child_entry(struct llentry *child_lle)
 {
 	struct llentry *lle = child_lle->lle_parent;
 
-	child_lle->la_flags &= ~LLE_LINKED;
-	child_lle->lle_parent = NULL;
+	llentry_invalidate_child(child_lle);
 	CK_SLIST_REMOVE(&lle->lle_children, child_lle, llentry, lle_child_next);
 }
 
@@ -999,6 +1022,8 @@ lla_rt_output(struct rt_msghdr *rtm, struct rt_addrinfo *info)
 		laflags = 0;
 		if (rtm->rtm_rmx.rmx_expire == 0)
 			laflags = LLE_STATIC;
+		if (rtm->rtm_flags & RTF_ANNOUNCE)
+			laflags |= LLE_PUB;
 		lle = lltable_alloc_entry(llt, laflags, dst);
 		if (lle == NULL)
 			return (ENOMEM);
@@ -1006,16 +1031,13 @@ lla_rt_output(struct rt_msghdr *rtm, struct rt_addrinfo *info)
 		linkhdrsize = sizeof(linkhdr);
 		if (lltable_calc_llheader(ifp, dst->sa_family, LLADDR(dl),
 		    linkhdr, &linkhdrsize, &lladdr_off) != 0) {
+			LLE_WLOCK(lle);
 			lltable_free_entry(llt, lle);
 			return (EINVAL);
 		}
 		lltable_set_entry_addr(ifp, lle, linkhdr, linkhdrsize,
 		    lladdr_off);
-		if ((rtm->rtm_flags & RTF_ANNOUNCE))
-			lle->la_flags |= LLE_PUB;
 		lle->la_expire = rtm->rtm_rmx.rmx_expire;
-
-		laflags = lle->la_flags;
 
 		/* Try to link new entry */
 		lle_tmp = NULL;
@@ -1049,7 +1071,8 @@ lla_rt_output(struct rt_msghdr *rtm, struct rt_addrinfo *info)
 		 */
 		EVENTHANDLER_INVOKE(lle_event, lle, LLENTRY_RESOLVED);
 		LLE_WUNLOCK(lle);
-		llt->llt_post_resolved(llt, lle);
+		if (llt->llt_post_resolved != NULL)
+			llt->llt_post_resolved(llt, lle);
 		break;
 
 	case RTM_DELETE:
@@ -1074,7 +1097,6 @@ llatbl_lle_show(struct llentry *lle)
 	db_printf(" lle_next=%p\n", lle->lle_next.cle_next);
 	db_printf(" lle_lock=%p\n", &lle->lle_lock);
 	db_printf(" lle_tbl=%p\n", lle->lle_tbl);
-	db_printf(" lle_head=%p\n", lle->lle_head);
 	db_printf(" la_hold=%p\n", lle->la_hold);
 	db_printf(" la_numheld=%d\n", lle->la_numheld);
 	db_printf(" la_expire=%ju\n", (uintmax_t)lle->la_expire);

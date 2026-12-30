@@ -139,6 +139,7 @@ static int	bwn_attach_core(struct bwn_mac *);
 static int	bwn_phy_getinfo(struct bwn_mac *, int);
 static int	bwn_chiptest(struct bwn_mac *);
 static int	bwn_setup_channels(struct bwn_mac *, int, int);
+static bool	bwn_ht_supported(struct bwn_softc *);
 static void	bwn_shm_ctlword(struct bwn_mac *, uint16_t,
 		    uint16_t);
 static void	bwn_addchannels(struct ieee80211_channel [], int, int *,
@@ -1694,6 +1695,16 @@ error:
 	BWN_UNLOCK(sc);
 	device_printf(sc->sc_dev, "failed to validate the chipaccess\n");
 	return (ENODEV);
+}
+
+/*
+ * Whether 802.11n is used on this device.  Not yet on any.
+ */
+static bool
+bwn_ht_supported(struct bwn_softc *sc __unused)
+{
+
+	return (false);
 }
 
 static int
@@ -3775,6 +3786,19 @@ bwn_gpio_init(struct bwn_mac *mac)
 	BWN_WRITE_2(mac, BWN_GPIO_MASK,
 	    BWN_READ_2(mac, BWN_GPIO_MASK) | pins);
 
+	/*
+	 * On BT_SHARE_ANT0 boards antenna 0 is shared with Bluetooth through
+	 * a switch driven by GPIO 7.  The microcode sets GPIO 7 in
+	 * psm_gpio_out for WLAN, but the pin must also be handed to it.
+	 * Without that the switch stays on the Bluetooth side and core 0
+	 * receives about 16 dB weaker on 2.4 GHz.
+	 */
+	if (sc->sc_board_info.board_flags2 & BHND_BFL2_BT_SHARE_ANT0) {
+		BWN_WRITE_2(mac, BWN_GPIO_MASK,
+		    BWN_READ_2(mac, BWN_GPIO_MASK) | 0x0080);
+		pins |= 0x0080;
+	}
+
 	if (sc->sc_board_info.board_flags & BHND_BFL_PACTRL) {
 		/* MAC core is responsible for toggling PAREF via gpio9 */
 		BWN_WRITE_2(mac, BWN_GPIO_MASK,
@@ -4747,6 +4771,22 @@ bwn_mac_write_bssid(struct bwn_mac *mac)
 		tmp |= (uint32_t) (mac_bssid[i + 3]) << 24;
 		bwn_ram_write(mac, 0x20 + i, tmp);
 	}
+
+	/* There may be something else in the template RAM of older MACs. */
+	if (!bwn_ht_supported(sc))
+		return;
+
+	/*
+	 * The microcode sends Block-ACKs from a template and expects the
+	 * driver to fill in the transmitter address, our MAC address
+	 * (brcmsmac brcms_c_ampdu_macaddr_upd()).  Without it the BAs carry
+	 * TA 00:00:00:00:00:00, which the AP does not accept.
+	 */
+	bwn_ram_write(mac, BWN_T_BA_TPL_BASE + BWN_T_BA_TPL_TA,
+	    mac_bssid[0] | (mac_bssid[1] << 8) | (mac_bssid[2] << 16) |
+	    ((uint32_t)mac_bssid[3] << 24));
+	bwn_ram_write(mac, BWN_T_BA_TPL_BASE + BWN_T_BA_TPL_TA + 4,
+	    mac_bssid[4] | (mac_bssid[5] << 8));
 }
 
 static void
@@ -6093,7 +6133,7 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 	struct ieee80211_node *ni;
 	struct ieee80211com *ic = &sc->sc_ic;
 	uint32_t macstat;
-	int padding, rate, rssi = 0, noise = 0;
+	int padding, rate, rssi = 0, noise = 0, sig_dbm;
 	uint16_t phytype, phystat0, phystat3, chanstat;
 	unsigned char *mp = mtod(m, unsigned char *);
 
@@ -6201,11 +6241,22 @@ bwn_rxeof(struct bwn_mac *mac, struct mbuf *m, const void *_rxhdr)
 	 * RSSI here is absolute, not relative to the noise floor.
 	 */
 	noise = mac->mac_stats.link_noise;
-	rssi = rssi - noise;
+	sig_dbm = rssi;
 
-	/* RX radio tap */
+	/*
+	 * net80211 wants the signal relative to the noise floor in 0.5 dB
+	 * units (ifconfig shows rssi / 2 + noise).  Frames can be decoded
+	 * slightly below the noise floor, so allow down to -8 dB.
+	 */
+	rssi = 2 * (rssi - noise);
+	if (rssi < -16)
+		rssi = -16;
+	else if (rssi > 127)
+		rssi = 127;
+
+	/* RX radio tap: the antenna signal is in absolute dBm. */
 	if (ieee80211_radiotap_active(ic))
-		bwn_rx_radiotap(mac, m, rxhdr, plcp, rate, rssi, noise);
+		bwn_rx_radiotap(mac, m, rxhdr, plcp, rate, sig_dbm, noise);
 	m_adj(m, -IEEE80211_CRC_LEN);
 
 	BWN_UNLOCK(sc);
@@ -6558,6 +6609,14 @@ bwn_set_txhdr(struct bwn_mac *mac, struct ieee80211_node *ni,
 	/* Note: this maps the select ieee80211 rate to hardware rate */
 	rate = bwn_ieeerate2hwrate(sc, rate);
 	rate_fb = bwn_ieeerate2hwrate(sc, rate_fb);
+
+	/* Make sure OFDM rates are used in 5 GHz operation. */
+	if (IEEE80211_IS_CHAN_5GHZ(ic->ic_curchan)) {
+		if (BWN_ISCCKRATE(rate))
+			rate = BWN_OFDM_RATE_6MB;
+		if (BWN_ISCCKRATE(rate_fb))
+			rate_fb = BWN_OFDM_RATE_6MB;
+	}
 
 	txhdr->phyrate = (BWN_ISOFDMRATE(rate)) ? bwn_plcp_getofdm(rate) :
 	    bwn_plcp_getcck(rate);
