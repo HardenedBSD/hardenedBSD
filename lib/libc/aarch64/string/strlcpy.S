@@ -5,6 +5,7 @@
 */
 
 #include <machine/asm.h>
+#include <sys/elf_common.h>
 
 	.weak strlcpy
 	.set strlcpy, __strlcpy
@@ -290,9 +291,9 @@ ENTRY(__strlcpy)
 	cmp	x8, #3
 	b.ls	.L0203
 	ldr	w16, [x1]
-	ldr	w18, [x5, #-4]
+	ldr	w17, [x5, #-4]
 	str	w16, [x9]
-	str	w18, [x4, #-4]
+	str	w17, [x4, #-4]
 	ret
 
 .L0203:
@@ -314,3 +315,5 @@ ENTRY(__strlcpy)
 	b	strlen
 	ret
 END(__strlcpy)
+
+GNU_PROPERTY_AARCH64_FEATURE_1_NOTE(GNU_PROPERTY_AARCH64_FEATURE_1_VAL)
