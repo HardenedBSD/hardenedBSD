@@ -30,6 +30,7 @@ LIB${_LIBCOMPAT}WMAKEFLAGS+= CC=${${XCC} ${LIB${_LIBCOMPAT}CFLAGS}:L:Q} \
 		-DNO_CPU_CFLAGS \
 		MK_BOOT=no \
 		MK_CTF=no \
+<<<<<<< HEAD
 		MK_CFI=no \
 		MK_LTOLIB=no \
 		MK_SAFESTACK=no \
@@ -45,11 +46,31 @@ LIB${_LIBCOMPAT}WMAKE+=	${TIME_ENV} ${LIB${_LIBCOMPAT}WMAKEENV} ${MAKE} \
 			MK_MAN=no MK_HTML=no \
 			MK_INCLUDES=no \
 			MK_RETPOLINE=no
+=======
+		MK_TESTS=no \
+		OBJTOP=${LIB${_LIBCOMPAT}_OBJTOP} \
+		OBJROOT='$${OBJTOP}/' \
+		UNIVERSE_TOOLCHAIN_PATH=${UNIVERSE_TOOLCHAIN_PATH} \
+		MAKEOBJDIRPREFIX= \
+		MK_INCLUDES=no \
+		MK_MAN=no MK_HTML=no
+LIB${_LIBCOMPAT}WMAKE+=	${TIME_ENV} ${LIB${_LIBCOMPAT}WMAKEENV} ${MAKE} \
+			${LIB${_LIBCOMPAT}WMAKEFLAGS}
+>>>>>>> rad/freebsd/current/main
 LIB${_LIBCOMPAT}IMAKE+=	${LIB${_LIBCOMPAT}WMAKE:NINSTALL=*:NDESTDIR=*} \
 			${IMAKE_INSTALL} \
 			MK_TOOLCHAIN=no \
 			MK_RETPOLINE=no \
 			-DLIBRARIES_ONLY
+
+# The environment of buildenv${libcompat}: the environment and the make flags
+# of the compat world stage, with -DVAR replaced by VAR=1 in place.  TARGET
+# and TARGET_ARCH, which the stage gets from MAKEFLAGS, are included because
+# src.opts.mk selects the default options by them.  As for buildenv,
+# DESTDIR is not set.
+LIB${_LIBCOMPAT}BUILDENVVARS=	${LIB${_LIBCOMPAT}WMAKEENV} \
+			${LIB${_LIBCOMPAT}WMAKEFLAGS:NDESTDIR=*:C/^-D(.*)/\1=1/} \
+			TARGET=${TARGET} TARGET_ARCH=${TARGET_ARCH}
 
 # Shared logic
 build${libcompat}: .PHONY
@@ -88,9 +109,32 @@ distribute${libcompat} install${libcompat}: .PHONY
 	${_+_}cd ${.CURDIR}; \
 	    ${LIB${_LIBCOMPAT}IMAKE} -f Makefile.inc1 _lc_${.TARGET:S/${libcompat}$//}
 
+# The buildenv targets for the compat world, see buildenv and buildenvvars
+# in Makefile.inc1.  The compat world variables are printed after the
+# exported ones, which include OBJROOT when Makefile.inc1 is run directly.
+buildenv${libcompat}: .PHONY
+	@echo Entering lib${libcompat} world for ${TARGET_ARCH}:${TARGET}
+	@cd ${BUILDENV_DIR} && env ${LIB${_LIBCOMPAT}BUILDENVVARS} \
+	    INSTALL="${INSTALL_CMD} ${INSTALLFLAGS}" \
+	    MTREE_CMD="${MTREE_CMD} ${MTREEFLAGS}" BUILDENV=1 ${BUILDENV_SHELL}
+
+buildenvvars${libcompat}: .PHONY
+	@echo ${.MAKE.EXPORTED:@v@$v=\"${$v}\"@} \
+	    ${LIB${_LIBCOMPAT}BUILDENVVARS:Q}
+
 .endfor # libcompatidx _LIBCOMPAT libcompat
 
 .endif # defined(_LIBCOMPATS)
+
+# Fail the buildenv target of a compat world that is not built.  Left
+# undefined, it would be defined by src.init.mk to run make in the
+# top-level directory again, endlessly.
+.for libcompat in ${_ALL_libcompats}
+.if !target(buildenv${libcompat})
+buildenv${libcompat}: .PHONY
+	@echo "lib${libcompat} is not built for ${TARGET_ARCH}"; false
+.endif
+.endfor
 
 # These depend on MK_*, which could vary between the native and compat
 # architectures. Thus targets using them are run within a compat sub-make
