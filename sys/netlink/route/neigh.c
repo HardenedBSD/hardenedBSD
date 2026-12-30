@@ -440,12 +440,10 @@ rtnl_handle_newneigh(struct nlmsghdr *hdr, struct nlpcb *nlp, struct nl_pstate *
 			if ((lle_tmp->la_flags & LLE_IFADDR) == 0) {
 				error = 0; /* success */
 				lltable_unlink_entry(llt, lle_tmp);
-				llentry_free(lle_tmp);
-				lle_tmp = NULL;
 				lltable_link_entry(llt, lle);
 			}
 		}
-		if (lle_tmp)
+		if (error != 0)
 			LLE_WUNLOCK(lle_tmp);
 	} else {
 		if (hdr->nlmsg_flags & NLM_F_CREATE)
@@ -461,10 +459,14 @@ rtnl_handle_newneigh(struct nlmsghdr *hdr, struct nlpcb *nlp, struct nl_pstate *
 		return (error);
 	}
 
+	if (lle_tmp != NULL)
+		lltable_free_entry(llt, lle_tmp);
+
 	/* XXX: We're inside epoch */
 	EVENTHANDLER_INVOKE(lle_event, lle, LLENTRY_RESOLVED);
 	LLE_WUNLOCK(lle);
-	llt->llt_post_resolved(llt, lle);
+	if (llt->llt_post_resolved != NULL)
+		llt->llt_post_resolved(llt, lle);
 
 	return (0);
 }
