@@ -82,6 +82,74 @@ de_vncmpf(struct vnode *vp, void *arg)
 }
 
 /*
+ * Fill the denode from its directory entry.
+ */
+static int
+deload(struct denode *dep)
+{
+	struct direntry *direntptr;
+	struct buf *bp;
+	int error;
+
+	error = readde(dep, &bp, &direntptr);
+	if (error != 0)
+		return (error);
+	(void)DE_INTERNALIZE(dep, direntptr);
+	brelse(bp);
+
+	/*
+	 * A stale location, e.g. from a file handle, finds a deleted
+	 * entry, or one reused for a long name or a volume label.  A
+	 * directory is located by its "." entry, any other directory entry
+	 * means that the location was reused.
+	 */
+	if (dep->de_Name[0] == SLOT_DELETED ||
+	    dep->de_Name[0] == SLOT_EMPTY ||
+	    (dep->de_Attributes & ATTR_VOLUME) != 0 ||
+	    ((dep->de_Attributes & ATTR_DIRECTORY) != 0 &&
+	    (dep->de_diroffset != 0 ||
+	    memcmp(dep->de_Name, ".          ", 11) != 0)))
+		return (ENOENT);
+	return (0);
+}
+
+/*
+ * Since DOS directory entries that describe directories have 0 in the
+ * filesize field, we take this opportunity to find out the length of the
+ * directory and plug it into the denode structure.
+ */
+static void
+dedirsize(struct denode *dep)
+{
+	u_long size;
+	int error;
+
+	/*
+	 * XXX it sometimes happens that the "." entry has cluster
+	 * number 0 when it shouldn't.  Use the actual cluster number
+	 * instead of what is written in directory entry.
+	 */
+	if (dep->de_diroffset == 0 &&
+	    dep->de_StartCluster != dep->de_dirclust) {
+#ifdef MSDOSFS_DEBUG
+		printf("deget(): \".\" entry at clust %lu != %lu\n",
+		    dep->de_dirclust, dep->de_StartCluster);
+#endif
+		dep->de_StartCluster = dep->de_dirclust;
+	}
+
+	if (dep->de_StartCluster != MSDOSFSROOT) {
+		error = pcbmap(dep, 0xffff, 0, &size, 0);
+		if (error == E2BIG)
+			dep->de_FileSize = de_cn2off(dep->de_pmp, size);
+#ifdef MSDOSFS_DEBUG
+		else
+			printf("deget(): pcbmap returned %d\n", error);
+#endif
+	}
+}
+
+/*
  * If deget() succeeds it returns with the gotten denode locked().
  *
  * pmp	     - address of msdosfsmount structure of the filesystem containing
@@ -101,10 +169,8 @@ deget(struct msdosfsmount *pmp, u_long dirclust, u_long diroffset,
 	int error;
 	uint64_t inode;
 	struct mount *mntp = pmp->pm_mountp;
-	struct direntry *direntptr;
 	struct denode *ldep;
 	struct vnode *nvp, *xvp;
-	struct buf *bp;
 
 #ifdef MSDOSFS_DEBUG
 	printf("deget(pmp %p, dirclust %lu, diroffset %lx, flags %#x, "
@@ -182,6 +248,12 @@ badoff:
 	ldep->de_dirclust = dirclust;
 	ldep->de_diroffset = diroffset;
 	ldep->de_inode = inode;
+	/*
+	 * Set before vfs_hash_insert() makes the vnode visible,
+	 * de_vncmpf() skips denodes with zero de_refcnt.
+	 */
+	ldep->de_pmp = pmp;
+	ldep->de_refcnt = 1;
 	cluster_init_vn(&ldep->de_clusterw);
 	lockmgr(nvp->v_vnlock, LK_EXCLUSIVE | LK_NOWITNESS, NULL);
 	VN_LOCK_AREC(nvp);	/* for doscheckpath */
@@ -206,8 +278,6 @@ badoff:
 		return (0);
 	}
 
-	ldep->de_pmp = pmp;
-	ldep->de_refcnt = 1;
 	/*
 	 * Copy the directory entry into the denode area of the vnode.
 	 */
@@ -247,8 +317,8 @@ badoff:
 		ldep->de_MDate = ldep->de_CDate;
 		/* leave the other fields as garbage */
 	} else {
-		error = readep(pmp, dirclust, diroffset, &bp, &direntptr);
-		if (error) {
+		error = deload(ldep);
+		if (error != 0) {
 			/*
 			 * The denode does not contain anything useful, so
 			 * it would be wrong to leave it on its hash chain.
@@ -260,8 +330,6 @@ badoff:
 			*depp = NULL;
 			return (error);
 		}
-		(void)DE_INTERNALIZE(ldep, direntptr);
-		brelse(bp);
 	}
 
 	/*
@@ -269,44 +337,63 @@ badoff:
 	 * denode.  Then return the address of the found denode.
 	 */
 	if (ldep->de_Attributes & ATTR_DIRECTORY) {
-		/*
-		 * Since DOS directory entries that describe directories
-		 * have 0 in the filesize field, we take this opportunity
-		 * to find out the length of the directory and plug it into
-		 * the denode structure.
-		 */
-		u_long size;
-
-		/*
-		 * XXX it sometimes happens that the "." entry has cluster
-		 * number 0 when it shouldn't.  Use the actual cluster number
-		 * instead of what is written in directory entry.
-		 */
-		if (diroffset == 0 && ldep->de_StartCluster != dirclust) {
-#ifdef MSDOSFS_DEBUG
-			printf("deget(): \".\" entry at clust %lu != %lu\n",
-			    dirclust, ldep->de_StartCluster);
-#endif
-			ldep->de_StartCluster = dirclust;
-		}
-
 		nvp->v_type = VDIR;
-		if (ldep->de_StartCluster != MSDOSFSROOT) {
-			error = pcbmap(ldep, 0xffff, 0, &size, 0);
-			if (error == E2BIG) {
-				ldep->de_FileSize = de_cn2off(pmp, size);
-				error = 0;
-			} else {
-#ifdef MSDOSFS_DEBUG
-				printf("deget(): pcbmap returned %d\n", error);
-#endif
-			}
-		}
+		dedirsize(ldep);
 	} else
 		nvp->v_type = VREG;
 	vn_set_state(nvp, VSTATE_CONSTRUCTED);
 	ldep->de_modrev = init_va_filerev();
 	*depp = ldep;
+	return (0);
+}
+
+/*
+ * Re-read the denode from its directory entry, which could have been
+ * changed by other writers of the device.  Returns ENOENT if the entry
+ * is gone or now describes another file.
+ */
+int
+dereload(struct denode *dep)
+{
+	struct vnode *vp;
+	u_long cn;
+	u_char name[11];
+	int error;
+
+	vp = DETOV(dep);
+	ASSERT_VOP_ELOCKED(vp, "dereload");
+	fc_purge(dep, 0);
+	if ((vp->v_vflag & VV_ROOT) == 0) {
+		/* An unlinked file has no entry. */
+		if (dep->de_refcnt <= 0)
+			return (ENOENT);
+		memcpy(name, dep->de_Name, sizeof(name));
+		error = deload(dep);
+		if (error != 0)
+			return (error);
+		if (memcmp(name, dep->de_Name, sizeof(name)) != 0 ||
+		    ((dep->de_Attributes & ATTR_DIRECTORY) != 0) !=
+		    (vp->v_type == VDIR))
+			return (ENOENT);
+
+		/*
+		 * A directory removed or truncated e.g. by fsck leaves
+		 * its entries, including ".", in the freed clusters.
+		 * The FAT12/16 root directory has no clusters.
+		 */
+		if (dep->de_dirclust != MSDOSFSROOT) {
+			error = fatentry(FAT_GET, dep->de_pmp,
+			    dep->de_dirclust, &cn, 0);
+			if (error != 0)
+				return (error);
+			if (cn == CLUST_FREE)
+				return (ENOENT);
+		}
+	}
+	if (vp->v_type == VDIR)
+		dedirsize(dep);
+	else
+		vnode_pager_setsize(vp, dep->de_FileSize);
 	return (0);
 }
 

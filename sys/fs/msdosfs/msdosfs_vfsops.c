@@ -114,6 +114,7 @@ struct iconv_functions *msdosfs_iconv;
 
 static int	update_mp(struct mount *mp, struct thread *td);
 static int	mountmsdosfs(struct vnode *devvp, struct mount *mp);
+static int	msdosfs_reload(struct mount *mp);
 static void	msdosfs_remount_ro(void *arg, int pending);
 static vfs_fhtovp_t	msdosfs_fhtovp;
 static vfs_mount_t	msdosfs_mount;
@@ -167,6 +168,8 @@ update_mp(struct mount *mp, struct thread *td)
 		pmp->pm_mask = v & ALLPERMS;
 	if (vfs_scanopt(mp->mnt_optnew, "dirmask", "%d", &v) == 1)
 		pmp->pm_dirmask = v & ALLPERMS;
+
+	MSDOSFS_LOCK_MP(pmp);
 	vfs_flagopt(mp->mnt_optnew, "shortname",
 	    &pmp->pm_flags, MSDOSFSMNT_SHORTNAME);
 	vfs_flagopt(mp->mnt_optnew, "shortnames",
@@ -187,6 +190,7 @@ update_mp(struct mount *mp, struct thread *td)
 		pmp->pm_flags |= MSDOSFSMNT_SHORTNAME;
 	else
 		pmp->pm_flags |= MSDOSFSMNT_LONGNAME;
+	MSDOSFS_UNLOCK_MP(pmp);
 	return 0;
 }
 
@@ -256,7 +260,7 @@ msdosfs_mount(struct mount *mp)
 		 * The remount after an error keeps the device, which may
 		 * be gone, and does not check it.
 		 */
-		if ((pmp->pm_flags & MSDOSFS_ERR_RO) == 0) {
+		if (pmp->pm_rw2ro_td != curthread) {
 			from = vfs_getopts(mp->mnt_optnew, "from", &error);
 			error = vfs_mount_getdev(mp, from, &devvp);
 			if (error != 0)
@@ -295,17 +299,22 @@ msdosfs_mount(struct mount *mp)
 
 			/*
 			 * Now the volume is clean.  Mark it so while the
-			 * device is still rw.
+			 * device is still rw.  After an integrity error, it
+			 * is not, and stays marked dirty for fsck.
 			 */
-			error = markvoldirty(pmp, 0);
+			if (pmp->pm_corrupted == 0)
+				error = markvoldirty(pmp, 0);
 			if (error != 0) {
 				vfs_write_resume(mp, 0);
 				(void)markvoldirty(pmp, 1);
 				return (error);
 			}
 
-			/* Downgrade the device from rw to ro. */
-			error = g_vfs_access(pmp->pm_cp, 0, -1, 0);
+			/*
+			 * Downgrade the device from rw to ro.  As for the
+			 * initial ro mount, other writers are not excluded.
+			 */
+			error = g_vfs_access(pmp->pm_cp, 0, -1, -1);
 			if (error) {
 				vfs_write_resume(mp, 0);
 				(void)markvoldirty(pmp, 1);
@@ -317,7 +326,9 @@ msdosfs_mount(struct mount *mp)
 			 * above.  Now we are committed to succeeding.
 			 */
 			pmp->pm_fmod = 0;
+			MSDOSFS_LOCK_MP(pmp);
 			pmp->pm_flags |= MSDOSFSMNT_RONLY;
+			MSDOSFS_UNLOCK_MP(pmp);
 			MNT_ILOCK(mp);
 			mp->mnt_flag |= MNT_RDONLY;
 			MNT_IUNLOCK(mp);
@@ -339,34 +350,39 @@ msdosfs_mount(struct mount *mp)
 				return (error);
 			}
 			VOP_UNLOCK(odevvp);
-			error = g_vfs_access(pmp->pm_cp, 0, 1, 0);
+
+			/*
+			 * Request exclusive write access, then re-read the
+			 * volume which other writers could have changed.
+			 */
+			error = g_vfs_access(pmp->pm_cp, 0, 1, 1);
 			if (error)
 				return (error);
+			error = msdosfs_reload(mp);
 
 			/* Now that the volume is modifiable, mark it dirty. */
-			error = markvoldirty_upgrade(pmp, true, true);
+			if (error == 0)
+				error = markvoldirty_upgrade(pmp, true, true);
 			if (error) {
 				/*
-				 * If dirtying the superblock failed, drop GEOM
-				 * 'w' refs (we're still RO).
+				 * If reloading or dirtying the superblock
+				 * failed, drop GEOM 'w' and 'e' refs (we're
+				 * still RO).
 				 */
-				(void)g_vfs_access(pmp->pm_cp, 0, -1, 0);
-
+				(void)g_vfs_access(pmp->pm_cp, 0, -1, -1);
 				return (error);
 			}
 
 			pmp->pm_fmod = 1;
+			MSDOSFS_LOCK_MP(pmp);
 			pmp->pm_flags &= ~MSDOSFSMNT_RONLY;
+			MSDOSFS_UNLOCK_MP(pmp);
 			MNT_ILOCK(mp);
 			mp->mnt_flag &= ~MNT_RDONLY;
 			MNT_IUNLOCK(mp);
 		}
 
-		/*
-		 * The remount after an error did not look up the device.
-		 * Test from, not MSDOSFS_ERR_RO: the remount task may have
-		 * cleared the flag since.
-		 */
+		/* The remount after an error did not look up the device. */
 		if (from == NULL)
 			return (0);
 	} else {
@@ -491,6 +507,63 @@ rootdir_free(struct msdosfsmount* pmp, int *ffreep)
 	}
 
 	*ffreep = ffree;
+	return (0);
+}
+
+/*
+ * A ro mount does not exclude other writers of the device.  Re-read the
+ * in-core state that they could have made stale.
+ */
+static int
+msdosfs_reload(struct mount *mp)
+{
+	struct msdosfsmount *pmp;
+	struct vnode *devvp, *mvp, *vp;
+	int error, rootdirfree;
+
+	pmp = VFSTOMSDOSFS(mp);
+	devvp = pmp->pm_devvp;
+	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
+	error = vinvalbuf(devvp, V_ALLOWCLEAN, 0, 0);
+	VOP_UNLOCK(devvp);
+	if (error != 0)
+		return (error);
+
+	MSDOSFS_LOCK_MP(pmp);
+	error = fillinusemap(pmp);
+	MSDOSFS_UNLOCK_MP(pmp);
+	if (error != 0)
+		return (error);
+	if (!FAT32(pmp)) {
+		error = rootdir_free(pmp, &rootdirfree);
+		if (error != 0)
+			return (error);
+		pmp->pm_rootdirfree = rootdirfree;
+	}
+
+loop:
+	MNT_VNODE_FOREACH_ALL(vp, mp, mvp) {
+		if (vget(vp, LK_EXCLUSIVE | LK_INTERLOCK) != 0) {
+			MNT_VNODE_FOREACH_ALL_ABORT(mp, mvp);
+			goto loop;
+		}
+		error = vinvalbuf(vp, 0, 0, 0);
+		if (error == 0) {
+			error = dereload(VTODE(vp));
+			if (error == ENOENT) {
+				/* The entry is gone, reclaim the vnode. */
+				VTODE(vp)->de_Name[0] = SLOT_DELETED;
+				vgone(vp);
+				error = 0;
+			}
+		}
+		vput(vp);
+		if (error != 0) {
+			MNT_VNODE_FOREACH_ALL_ABORT(mp, mvp);
+			return (error);
+		}
+	}
+	cache_purgevfs(mp);
 	return (0);
 }
 
@@ -715,7 +788,7 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 		}
 	}
 
-	clusters = (pmp->pm_fatsize / pmp->pm_fatmult) * pmp->pm_fatdiv;
+	clusters = pmp->pm_fatsize * pmp->pm_fatdiv / pmp->pm_fatmult;
 	if (clusters >= (CLUST_RSRVD & pmp->pm_fatmask))
 		clusters = CLUST_RSRVD & pmp->pm_fatmask;
 	if (pmp->pm_maxcluster >= clusters) {
@@ -890,12 +963,18 @@ msdosfs_unmount(struct mount *mp, int mntflags)
 	if ((mntflags & MNT_FORCE) != 0)
 		flags |= FORCECLOSE;
 	error = vflush(mp, 0, flags, curthread);
+	/*
+	 * vflush() fsyncs each vnode before reclaiming it.  Flush what
+	 * was left on devvp after the last one, and FSInfo.
+	 */
+	if (error == 0 && susp)
+		error = VFS_SYNC(mp, MNT_WAIT);
 	if (error != 0 && error != ENXIO) {
 		if (susp)
 			vfs_write_resume(mp, VR_START_WRITE);
 		return (error);
 	}
-	if (susp) {
+	if (susp && pmp->pm_corrupted == 0) {
 		error = markvoldirty(pmp, 0);
 		if (error != 0 && error != ENXIO) {
 			if (susp)
@@ -956,28 +1035,19 @@ msdosfs_remount_ro(void *arg, int pending)
 
 	pmp = arg;
 
-	MSDOSFS_LOCK_MP(pmp);
-	if ((pmp->pm_flags & MSDOSFS_ERR_RO) != 0) {
-		while ((pmp->pm_flags & MSDOSFS_ERR_RO) != 0)
-			msleep(&pmp->pm_flags, &pmp->pm_fatlock, PVFS,
-			    "msdoserrro", hz);
-	} else if ((pmp->pm_mountp->mnt_flag & MNT_RDONLY) == 0) {
-		pmp->pm_flags |= MSDOSFS_ERR_RO;
-		MSDOSFS_UNLOCK_MP(pmp);
+	if ((pmp->pm_mountp->mnt_flag & MNT_RDONLY) == 0) {
 		printf("%s: remounting read-only due to corruption\n",
 		    pmp->pm_mountp->mnt_stat.f_mntfromname);
+		pmp->pm_rw2ro_td = curthread;
 		error = vfs_remount_ro(pmp->pm_mountp);
+		pmp->pm_rw2ro_td = NULL;
 		if (error != 0)
 			printf("%s: remounting read-only failed: error %d\n",
 			    pmp->pm_mountp->mnt_stat.f_mntfromname, error);
 		else
 			printf("remounted %s read-only\n",
 			    pmp->pm_mountp->mnt_stat.f_mntfromname);
-		MSDOSFS_LOCK_MP(pmp);
-		pmp->pm_flags &= ~MSDOSFS_ERR_RO;
-		wakeup(&pmp->pm_flags);
 	}
-	MSDOSFS_UNLOCK_MP(pmp);
 
 	while (--pending >= 0)
 		vfs_unbusy(pmp->pm_mountp);
@@ -988,6 +1058,11 @@ msdosfs_integrity_error(struct msdosfsmount *pmp)
 {
 	int error;
 
+	/*
+	 * Do not leave this to the task, an update or unmount can get
+	 * ahead of it.
+	 */
+	pmp->pm_corrupted = 1;
 	error = vfs_busy(pmp->pm_mountp, MBF_NOWAIT);
 	if (error == 0) {
 		error = taskqueue_enqueue(taskqueue_thread,
@@ -1167,13 +1242,46 @@ msdosfs_fhtovp(struct mount *mp, struct fid *fhp, int flags, struct vnode **vpp)
 	struct msdosfsmount *pmp = VFSTOMSDOSFS(mp);
 	struct defid *defhp = (struct defid *) fhp;
 	struct denode *dep;
+	u_long cn, size;
 	int error;
+	bool isroot;
+
+	/*
+	 * The root directory has no entry, see deget().  Otherwise the
+	 * offset must be that of an entry in the cluster, or in the
+	 * FAT12/16 root directory.  FAT32 has zero pm_rootdirsize.
+	 */
+	isroot = defhp->defid_dirofs == MSDOSFSROOT_OFS &&
+	    (defhp->defid_dirclust == MSDOSFSROOT ||
+	    (FAT32(pmp) && defhp->defid_dirclust == pmp->pm_rootdirblk));
+	size = defhp->defid_dirclust == MSDOSFSROOT ?
+	    pmp->pm_rootdirsize * DEV_BSIZE : pmp->pm_bpcluster;
+	if (!isroot && (defhp->defid_dirofs >= size ||
+	    defhp->defid_dirofs % sizeof(struct direntry) != 0)) {
+		*vpp = NULL;
+		return (ESTALE);
+	}
+
+	/*
+	 * A directory removed e.g. by fsck leaves its entries, including
+	 * ".", in the freed clusters.  The FAT12/16 root directory has no
+	 * clusters.  EINVAL is for a cluster out of range.
+	 */
+	if (defhp->defid_dirclust != MSDOSFSROOT) {
+		error = fatentry(FAT_GET, pmp, defhp->defid_dirclust, &cn, 0);
+		if (error == EINVAL || (error == 0 && cn == CLUST_FREE))
+			error = ESTALE;
+		if (error != 0) {
+			*vpp = NULL;
+			return (error);
+		}
+	}
 
 	error = deget(pmp, defhp->defid_dirclust, defhp->defid_dirofs,
 	    LK_EXCLUSIVE, &dep);
 	if (error) {
 		*vpp = NULL;
-		return (error);
+		return (error == ENOENT ? ESTALE : error);
 	}
 	*vpp = DETOV(dep);
 	vnode_create_vobject(*vpp, dep->de_FileSize, curthread);

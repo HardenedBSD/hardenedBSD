@@ -320,7 +320,7 @@ static int wg_aip_del(struct wg_softc *, struct wg_peer *, sa_family_t,
 static struct wg_peer *wg_aip_lookup(struct wg_softc *, sa_family_t, void *);
 static void wg_aip_remove_all(struct wg_softc *, struct wg_peer *);
 static struct wg_peer *wg_peer_create(struct wg_softc *,
-    const uint8_t [WG_KEY_SIZE], int *);
+    const uint8_t [WG_KEY_SIZE]);
 static void wg_peer_free_deferred(struct noise_remote *);
 static void wg_peer_destroy(struct wg_peer *);
 static void wg_peer_destroy_all(struct wg_softc *);
@@ -354,7 +354,8 @@ static void wg_queue_push_staged(struct wg_queue *, struct wg_packet *);
 static void wg_queue_enlist_staged(struct wg_queue *, struct wg_packet_list *);
 static void wg_queue_delist_staged(struct wg_queue *, struct wg_packet_list *);
 static void wg_queue_purge(struct wg_queue *);
-static int wg_queue_both(struct wg_queue *, struct wg_queue *, struct wg_packet *);
+static int wg_queue_both(struct wg_queue *, struct wg_queue *,
+    struct wg_packet *, bool *);
 static struct wg_packet *wg_queue_dequeue_serial(struct wg_queue *);
 static struct wg_packet *wg_queue_dequeue_parallel(struct wg_queue *);
 static bool wg_input(struct mbuf *, int, struct inpcb *, const struct sockaddr *, void *);
@@ -383,8 +384,7 @@ static void wg_module_deinit(void);
 
 /* TODO Peer */
 static struct wg_peer *
-wg_peer_create(struct wg_softc *sc, const uint8_t pub_key[WG_KEY_SIZE],
-    int *errp)
+wg_peer_create(struct wg_softc *sc, const uint8_t pub_key[WG_KEY_SIZE])
 {
 	struct wg_peer *peer;
 
@@ -393,12 +393,6 @@ wg_peer_create(struct wg_softc *sc, const uint8_t pub_key[WG_KEY_SIZE],
 	peer = malloc(sizeof(*peer), M_WG, M_WAITOK | M_ZERO);
 
 	peer->p_remote = noise_remote_alloc(sc->sc_local, peer, pub_key);
-	if ((*errp = noise_remote_enable(peer->p_remote)) != 0) {
-		noise_remote_free(peer->p_remote, NULL);
-		free(peer, M_WG);
-		return (NULL);
-	}
-
 	peer->p_id = peer_counter++;
 	peer->p_sc = sc;
 	peer->p_tx_bytes = counter_u64_alloc(M_WAITOK);
@@ -1034,7 +1028,7 @@ wg_timers_disable(struct wg_peer *peer)
 	 * NET_EPOCH_{ENTER,EXIT}.
 	 *
 	 * However, as new callouts may be scheduled during NET_EPOCH_WAIT (but
-	 * not after), we stop all callouts leaving no callouts active.
+	 * not after), we drain all callouts leaving no callouts active.
 	 *
 	 * We should also pull NET_EPOCH_WAIT out of the FOREACH(peer) loops, but the
 	 * performance impact is acceptable for the time being. */
@@ -1042,11 +1036,11 @@ wg_timers_disable(struct wg_peer *peer)
 	NET_EPOCH_WAIT();
 	atomic_store_bool(&peer->p_need_another_keepalive, false);
 
-	callout_stop(&peer->p_new_handshake);
-	callout_stop(&peer->p_send_keepalive);
-	callout_stop(&peer->p_retry_handshake);
-	callout_stop(&peer->p_persistent_keepalive);
-	callout_stop(&peer->p_zero_key_material);
+	callout_drain(&peer->p_new_handshake);
+	callout_drain(&peer->p_send_keepalive);
+	callout_drain(&peer->p_retry_handshake);
+	callout_drain(&peer->p_persistent_keepalive);
+	callout_drain(&peer->p_zero_key_material);
 }
 
 static void
@@ -1979,7 +1973,8 @@ wg_queue_purge(struct wg_queue *staged)
 }
 
 static int
-wg_queue_both(struct wg_queue *parallel, struct wg_queue *serial, struct wg_packet *pkt)
+wg_queue_both(struct wg_queue *parallel, struct wg_queue *serial,
+    struct wg_packet *pkt, bool *deliver)
 {
 	pkt->p_state = WG_PACKET_UNCRYPTED;
 
@@ -2001,6 +1996,8 @@ wg_queue_both(struct wg_queue *parallel, struct wg_queue *serial, struct wg_pack
 	} else {
 		mtx_unlock(&parallel->q_mtx);
 		pkt->p_state = WG_PACKET_DEAD;
+		/* Still on the serial queue for the delivery task to free. */
+		*deliver = true;
 		return (ENOBUFS);
 	}
 	mtx_unlock(&parallel->q_mtx);
@@ -2052,6 +2049,7 @@ wg_input(struct mbuf *m, int offset, struct inpcb *inpcb,
 	struct wg_peer			*peer;
 	struct wg_softc			*sc = _sc;
 	struct mbuf			*defragged;
+	bool				 deliver = false;
 
 	defragged = m_defrag(m, M_NOWAIT);
 	if (defragged)
@@ -2122,8 +2120,11 @@ wg_input(struct mbuf *m, int offset, struct inpcb *inpcb,
 
 		remote = noise_keypair_remote(pkt->p_keypair);
 		peer = noise_remote_arg(remote);
-		if (wg_queue_both(&sc->sc_decrypt_parallel, &peer->p_decrypt_serial, pkt) != 0)
+		if (wg_queue_both(&sc->sc_decrypt_parallel,
+		    &peer->p_decrypt_serial, pkt, &deliver) != 0)
 			if_inc_counter(sc->sc_ifp, IFCOUNTER_IQDROPS, 1);
+		if (deliver)
+			GROUPTASK_ENQUEUE(&peer->p_recv);
 		wg_decrypt_dispatch(sc);
 		noise_remote_put(remote);
 	} else {
@@ -2143,6 +2144,7 @@ wg_peer_send_staged(struct wg_peer *peer)
 	struct noise_keypair	*keypair;
 	struct wg_packet	*pkt, *tpkt;
 	struct wg_softc		*sc = peer->p_sc;
+	bool			 deliver = false;
 
 	wg_queue_delist_staged(&peer->p_stage_queue, &list);
 
@@ -2158,10 +2160,13 @@ wg_peer_send_staged(struct wg_peer *peer)
 	}
 	STAILQ_FOREACH_SAFE(pkt, &list, p_parallel, tpkt) {
 		pkt->p_keypair = noise_keypair_ref(keypair);
-		if (wg_queue_both(&sc->sc_encrypt_parallel, &peer->p_encrypt_serial, pkt) != 0)
+		if (wg_queue_both(&sc->sc_encrypt_parallel,
+		    &peer->p_encrypt_serial, pkt, &deliver) != 0)
 			if_inc_counter(sc->sc_ifp, IFCOUNTER_OQDROPS, 1);
 	}
 	wg_encrypt_dispatch(sc);
+	if (deliver)
+		GROUPTASK_ENQUEUE(&peer->p_send);
 	noise_keypair_put(keypair);
 	return;
 
@@ -2483,7 +2488,7 @@ wg_peer_add(struct wg_softc *sc, const nvlist_t *nvl)
 	size_t size;
 	struct noise_remote *remote;
 	struct wg_peer *peer = NULL;
-	bool need_cleanup = false;
+	bool peer_created = false;
 
 	sx_assert(&sc->sc_lock, SX_XLOCKED);
 
@@ -2515,10 +2520,8 @@ wg_peer_add(struct wg_softc *sc, const nvlist_t *nvl)
 		wg_aip_remove_all(sc, peer);
 	}
 	if (peer == NULL) {
-		peer = wg_peer_create(sc, pub_key, &err);
-		if (peer == NULL)
-			goto out;
-		need_cleanup = true;
+		peer = wg_peer_create(sc, pub_key);
+		peer_created = true;
 	}
 	if (nvlist_exists_binary(nvl, "endpoint")) {
 		endpoint = nvlist_get_binary(nvl, "endpoint", &size);
@@ -2603,11 +2606,14 @@ wg_peer_add(struct wg_softc *sc, const nvlist_t *nvl)
 				goto out;
 		}
 	}
+	if (peer_created &&
+	    (err = noise_remote_enable(peer->p_remote)) != 0)
+		goto out;
 	if (remote != NULL)
 		noise_remote_put(remote);
 	return (0);
 out:
-	if (need_cleanup) /* If we fail, only destroy if it was new. */
+	if (peer_created) /* If we fail, only destroy if it was new. */
 		wg_peer_destroy(peer);
 	if (remote != NULL)
 		noise_remote_put(remote);
