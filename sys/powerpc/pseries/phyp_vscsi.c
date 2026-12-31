@@ -357,15 +357,11 @@ vscsi_attach(device_t dev)
 	}
 	sc->xfer = malloc(sizeof(sc->xfer[0])*sc->max_transactions, M_VSCSI,
 	    M_NOWAIT);
-<<<<<<< HEAD
 	if (sc->xfer == NULL) {
 		device_printf(dev, "Could not allocate buffer\n");
 		return (ENOMEM)
 	}
-	for (i = 0; i < sc->max_transactions; i++) {
-=======
 	for (i = 0; sc->xfer != NULL && i < sc->max_transactions; i++) {
->>>>>>> upstream/main
 		xp = &sc->xfer[i];
 		xp->sc = sc;
 
