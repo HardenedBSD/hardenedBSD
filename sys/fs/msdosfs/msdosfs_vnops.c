@@ -1048,10 +1048,12 @@ relock:
 		vrele(tvp);
 		tvp = NULL;
 	}
-	if (error == 0 && tvp != NULL &&
-	    (ap->a_flags & AT_RENAME_NOREPLACE) != 0) {
+	if (error == 0 && (ap->a_flags & AT_RENAME_NOREPLACE) != 0) {
+		VOP_UNLOCK(fdvp);
+		VOP_UNLOCK(tdvp);
+		VOP_UNLOCK(fvp);
 		error = EEXIST;
-		goto unlock;
+		goto releout;
 	}
 	if (error == 0) {
 		nip = NULL;
@@ -1077,6 +1079,13 @@ relock:
 			goto relock;
 		}
 		tvp = DETOV(nip);
+
+		/*
+		 * With the original target gone, its name can match the
+		 * source by the 8.3 alias.  Nothing to do then.
+		 */
+		if (tvp == fvp)
+			goto unlock;
 	}
 
 	fdip = VTODE(fdvp);
@@ -1193,6 +1202,17 @@ relock:
 	memcpy(oldname, fip->de_Name, 11);
 	memcpy(fip->de_Name, toname, 11);	/* update denode */
 	error = msdosfs_lookup_ino(tdvp, NULL, tcnp, &scn, &blkoff);
+	if (error == 0) {
+		/*
+		 * The volume is corrupted, one more entry has the target
+		 * name.  Start again to replace it as well.
+		 */
+		memcpy(fip->de_Name, oldname, 11);
+		VOP_UNLOCK(fdvp);
+		VOP_UNLOCK(tdvp);
+		VOP_UNLOCK(fvp);
+		goto relock;
+	}
 	/* createde() moves de_fndoffset to the first long name entry. */
 	to_diroffset = tdip->de_fndoffset;
 	if (error == EJUSTRETURN)
@@ -1988,7 +2008,7 @@ msdosfs_vptofh(struct vop_vptofh_args *ap)
 	defhp->defid_len = sizeof(struct defid);
 	defhp->defid_dirclust = dep->de_dirclust;
 	defhp->defid_dirofs = dep->de_diroffset;
-	/* defhp->defid_gen = dep->de_gen; */
+	defhp->defid_gen = degen(dep);
 	return (0);
 }
 
