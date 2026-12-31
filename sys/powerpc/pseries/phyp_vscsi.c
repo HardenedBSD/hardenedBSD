@@ -318,9 +318,6 @@ vscsi_attach(device_t dev)
 		return (ENXIO);
 	}
 
-	bus_setup_intr(dev, sc->irq, INTR_TYPE_CAM | INTR_MPSAFE |
-	    INTR_ENTROPY, NULL, vscsi_intr, sc, &sc->irq_cookie);
-
 	/* Data DMA */
 	error = bus_dma_tag_create(bus_get_dma_tag(dev), 1, 0,
 	    BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL, NULL, BUS_SPACE_MAXSIZE,
@@ -346,6 +343,10 @@ vscsi_attach(device_t dev)
 	error = bus_dmamap_load(sc->crq_tag, sc->crq_map, sc->crq_queue,
 	    8*PAGE_SIZE, vscsi_crq_load_cb, sc, 0);
 
+	/* The handler reads the CRQ: only now may an interrupt come */
+	bus_setup_intr(dev, sc->irq, INTR_TYPE_CAM | INTR_MPSAFE |
+	    INTR_ENTROPY, NULL, vscsi_intr, sc, &sc->irq_cookie);
+
 	vscsi_free_crq(sc);
 	mtx_lock(&sc->io_lock);
 	vscsi_setup_bus(sc);
@@ -360,7 +361,7 @@ vscsi_attach(device_t dev)
 		device_printf(dev, "Could not allocate buffer\n");
 		return (ENOMEM)
 	}
-	for (i = 0; i < sc->max_transactions; i++) {
+	for (i = 0; sc->xfer != NULL && i < sc->max_transactions; i++) {
 		xp = &sc->xfer[i];
 		xp->sc = sc;
 
@@ -373,7 +374,13 @@ vscsi_attach(device_t dev)
 
 		TAILQ_INSERT_TAIL(&sc->free_xferq, xp, queue);
 	}
+	/* CAM may send no more commands at once than there are transfers */
+	sc->max_transactions = i;
 	mtx_unlock(&sc->io_lock);
+	if (sc->max_transactions == 0) {
+		device_printf(dev, "No memory for the transfers\n");
+		return (0);
+	}
 
 	/*
 	 * Allocate CAM bits.  Without them the device stays attached, with no
@@ -1063,6 +1070,7 @@ vscsi_login_response(struct vscsi_xfer *xp, struct vscsi_crq *crq)
 {
 	struct vscsi_softc *sc = xp->sc;
 	struct srp_login_rsp *rsp;
+	int32_t depth;
 
 	/* SRP response packet in original request */
 	rsp = (struct srp_login_rsp *)((uint8_t *)sc->srp_iu_queue +
@@ -1070,7 +1078,15 @@ vscsi_login_response(struct vscsi_xfer *xp, struct vscsi_crq *crq)
 	KASSERT(be16toh(rsp->buffer_formats) & 0x6, ("Both direct and indirect "
 	    "buffers supported"));
 
-	sc->max_transactions = be32toh(rsp->request_limit_delta);
+	depth = be32toh(rsp->request_limit_delta);
+	if (depth < 1) {
+		device_printf(sc->dev, "Bad queue depth %d from the server\n",
+		    depth);
+		sc->bus_logged_in = -1;
+		return;
+	}
+	/* Each command is answered through the CRQ: no more than it holds */
+	sc->max_transactions = MIN(depth, sc->n_crqs);
 	device_printf(sc->dev, "Queue depth %d commands\n",
 	    sc->max_transactions);
 	sc->bus_logged_in = 1;

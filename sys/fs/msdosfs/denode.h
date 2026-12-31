@@ -217,11 +217,17 @@ struct denode {
 #define	VTODE(vp)	((struct denode *)(vp)->v_data)
 #define	DETOV(de)	((de)->de_vnode)
 
+/*
+ * Hash key of the denode, which is the index of its directory entry.  The
+ * root directory has no entry.
+ */
 #define DETOI(pmp, cn, off)						\
-	((cn) == MSDOSFSROOT						\
+	((off) == MSDOSFSROOT_OFS					\
+	    ? UINT64_MAX						\
+	    : (cn) == MSDOSFSROOT					\
 	    ? (((uint64_t)(off) >> 5))					\
 	    : (((((uint64_t)pmp->pm_bpcluster * ((cn) - 2) + (off))) >> 5) \
-		+ pmp->pm_RootDirEnts))
+		+ pmp->pm_rootdirsize * (DEV_BSIZE / sizeof(struct direntry))))
 
 #define	DETIMES(dep, acc, mod, cre) do {				\
 	if ((dep)->de_flag & DE_UPDATE) {				\
@@ -260,9 +266,7 @@ struct defid {
 
 	uint32_t defid_dirclust; /* cluster this dir entry came from */
 	uint32_t defid_dirofs;	/* offset of entry within the cluster */
-#if 0
 	uint32_t defid_gen;	/* generation number */
-#endif
 };
 
 extern struct vop_vector msdosfs_vnodeops;
@@ -279,7 +283,10 @@ int msdosfs_lookup_ino(struct vnode *vdp, struct vnode **vpp,
  * Internal service routine prototypes.
  */
 struct componentname;
+uint32_t degen(struct denode *dep);
 int deget(struct msdosfsmount *, u_long, u_long, int, struct denode **);
+int deget_gen(struct msdosfsmount *pmp, u_long dirclust, u_long diroffset,
+    const uint32_t *genp, int lkflags, struct denode **depp);
 int dereload(struct denode *dep);
 int uniqdosname(struct denode *, struct componentname *, u_char *);
 
