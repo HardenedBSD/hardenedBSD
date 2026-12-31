@@ -252,6 +252,7 @@ static void	vscsi_cam_poll(struct cam_sim *);
 static void	vscsi_intr(void *arg);
 static void	vscsi_check_response_queue(struct vscsi_softc *sc);
 static void	vscsi_setup_bus(struct vscsi_softc *sc);
+static void	vscsi_free_crq(struct vscsi_softc *sc);
 
 static void	vscsi_srp_login(struct vscsi_softc *sc);
 static void	vscsi_crq_load_cb(void *, bus_dma_segment_t *, int, int);
@@ -345,6 +346,7 @@ vscsi_attach(device_t dev)
 	error = bus_dmamap_load(sc->crq_tag, sc->crq_map, sc->crq_queue,
 	    8*PAGE_SIZE, vscsi_crq_load_cb, sc, 0);
 
+	vscsi_free_crq(sc);
 	mtx_lock(&sc->io_lock);
 	vscsi_setup_bus(sc);
 	if (sc->bus_logged_in < 0) {
@@ -373,9 +375,15 @@ vscsi_attach(device_t dev)
 	}
 	mtx_unlock(&sc->io_lock);
 
-	/* Allocate CAM bits */
-	if ((sc->devq = cam_simq_alloc(sc->max_transactions)) == NULL)
-		return (ENOMEM);
+	/*
+	 * Allocate CAM bits.  Without them the device stays attached, with no
+	 * SCSI bus: an error would free the softc, and the interrupt handler
+	 * cannot be removed here, with an interrupt of the login pending.
+	 */
+	if ((sc->devq = cam_simq_alloc(sc->max_transactions)) == NULL) {
+		device_printf(dev, "CAM SIM queue allocation failed\n");
+		return (0);
+	}
 
 	sc->sim = cam_sim_alloc(vscsi_cam_action, vscsi_cam_poll, "vscsi", sc,
 				device_get_unit(dev), &sc->io_lock,
@@ -385,7 +393,7 @@ vscsi_attach(device_t dev)
 		cam_simq_free(sc->devq);
 		sc->devq = NULL;
 		device_printf(dev, "CAM SIM attach failed\n");
-		return (EINVAL);
+		return (0);
 	}
 
 	mtx_lock(&sc->io_lock);
@@ -396,7 +404,7 @@ vscsi_attach(device_t dev)
 		cam_simq_free(sc->devq);
 		sc->devq = NULL;
 		mtx_unlock(&sc->io_lock);
-		return (EINVAL);
+		return (0);
 	}
 	mtx_unlock(&sc->io_lock);
 
@@ -408,7 +416,6 @@ vscsi_detach(device_t dev)
 {
 	struct vscsi_softc *sc;
 	struct vscsi_xfer *xp;
-	int error;
 
 	sc = device_get_softc(dev);
 	if (sc == NULL)
@@ -428,9 +435,7 @@ vscsi_detach(device_t dev)
 	}
 
 	/* Nothing comes from the server once the CRQ is closed */
-	do {
-		error = phyp_hcall(H_FREE_CRQ, sc->unit);
-	} while (error == H_BUSY);
+	vscsi_free_crq(sc);
 	bus_teardown_intr(dev, sc->irq, sc->irq_cookie);
 	bus_release_resource(dev, SYS_RES_IRQ, sc->irqid, sc->irq);
 
@@ -448,6 +453,18 @@ vscsi_detach(device_t dev)
 	mtx_destroy(&sc->io_lock);
 
 	return (0);
+}
+
+static void
+vscsi_free_crq(struct vscsi_softc *sc)
+{
+	int error;
+
+	/* The hypervisor may say more than once that it is still busy */
+	while ((error = phyp_hcall(H_FREE_CRQ, sc->unit)) == H_BUSY ||
+	    (error >= H_LONG_BUSY_ORDER_1_MS &&
+	    error <= H_LONG_BUSY_ORDER_100_S))
+		pause("vscrq", hz / 10);
 }
 
 static void
@@ -834,10 +851,6 @@ vscsi_setup_bus(struct vscsi_softc *sc)
 	/* Init message */
 	crq.valid = 0xc0;
 	crq.format = 0x01;
-
-	do {
-		error = phyp_hcall(H_FREE_CRQ, sc->unit);
-	} while (error == H_BUSY);
 
 	/* See initialization sequence page 757 */
 	bzero(sc->crq_queue, sc->n_crqs*sizeof(sc->crq_queue[0]));
