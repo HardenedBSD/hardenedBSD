@@ -573,7 +573,17 @@ foundroot:
 		    &dd_arg, cnp->cn_lkflags, vpp);
 		if (error != 0) {
 			*vpp = NULL;
-			return (error);
+			if (error != ENOENT || VN_IS_DOOMED(pdp))
+				return (error);
+			/*
+			 * The parent was removed while pdp was unlocked.
+			 * Retry if pdp was moved to another parent.
+			 */
+			if (msdosfs_lookup_ino(pdp, NULL, cnp, &scn,
+			    &blkoff) == 0 && (scn != dd_arg.cluster ||
+			    blkoff != dd_arg.blkoff))
+				goto restart;
+			return (ENOENT);
 		}
 		/*
 		 * A corrupted ".." entry can point back at vdp itself.
@@ -925,7 +935,8 @@ doscheckpath(struct denode *source, struct denode *target, daddr_t *wait_scn)
 		/* NOTE: deget() clears dep on error */
 		error = deget(pmp, scn, 0, LK_EXCLUSIVE | LK_NOWAIT, &dep);
 		if (error != 0) {
-			*wait_scn = scn;
+			if (error == EBUSY)
+				*wait_scn = scn;
 			break;
 		}
 	}
@@ -1052,6 +1063,29 @@ removede(struct denode *pdep, struct denode *dep)
 	    && !(offset & pmp->pm_crbomask)
 	    && offset);
 	return 0;
+}
+
+/*
+ * Mark the "." entry of the directory dep deleted.  The directory is
+ * located by its "." entry, and deget() refuses a deleted entry, so a
+ * stale location cannot instantiate the removed directory from its freed
+ * cluster.  Call before removede() hides the denode from deget().
+ *
+ * Write synchronously, a delayed write could land after the cluster is
+ * reused for file data.
+ */
+int
+removedot(struct denode *dep)
+{
+	struct direntry *ep;
+	struct buf *bp;
+	int error;
+
+	error = readde(dep, &bp, &ep);
+	if (error != 0)
+		return (error);
+	ep->deName[0] = SLOT_DELETED;
+	return (bwrite(bp));
 }
 
 /*

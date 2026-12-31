@@ -1019,7 +1019,13 @@ relock:
 		VOP_UNLOCK(tdvp);
 		if (error != EBUSY)
 			goto releout;
+		/*
+		 * Wait for the lock.  deget() fails with ENOENT if the
+		 * entry was removed meanwhile, look it up again then.
+		 */
 		error = deget(pmp, scn, blkoff, LK_EXCLUSIVE, &nip);
+		if (error == ENOENT)
+			goto relock;
 		if (error != 0)
 			goto releout;
 		vp = fvp;
@@ -1063,6 +1069,8 @@ relock:
 				goto releout;
 			error = deget(pmp, scn, blkoff, LK_EXCLUSIVE,
 			    &nip);
+			if (error == ENOENT)
+				goto relock;
 			if (error != 0)
 				goto releout;
 			vput(DETOV(nip));
@@ -1075,11 +1083,6 @@ relock:
 	fip = VTODE(fvp);
 	tdip = VTODE(tdvp);
 	tip = tvp != NULL ? VTODE(tvp) : NULL;
-
-	/*
-	 * Remember direntry place to use for destination
-	 */
-	to_diroffset = tdip->de_fndoffset;
 
 	/*
 	 * Be sure we are not renaming ".", "..", or an alias of ".". This
@@ -1126,10 +1129,12 @@ relock:
 				VOP_UNLOCK(tvp);
 			error = deget(pmp, wait_scn, 0, LK_EXCLUSIVE,
 			    &nip);
-			if (error == 0) {
-				vput(DETOV(nip));
+			if (error == ENOENT)
 				goto relock;
-			}
+			if (error != 0)
+				goto releout;
+			vput(DETOV(nip));
+			goto relock;
 		}
 		if (error != 0)
 			goto unlock;
@@ -1150,6 +1155,9 @@ relock:
 				error = ENOTDIR;
 				goto unlock;
 			}
+			error = removedot(tip);
+			if (error != 0)
+				goto unlock;
 			cache_purge(tdvp);
 		} else if (doingdirectory) {
 			error = EISDIR;
@@ -1185,10 +1193,10 @@ relock:
 	memcpy(oldname, fip->de_Name, 11);
 	memcpy(fip->de_Name, toname, 11);	/* update denode */
 	error = msdosfs_lookup_ino(tdvp, NULL, tcnp, &scn, &blkoff);
-	if (error == EJUSTRETURN) {
-		tdip->de_fndoffset = to_diroffset;
+	/* createde() moves de_fndoffset to the first long name entry. */
+	to_diroffset = tdip->de_fndoffset;
+	if (error == EJUSTRETURN)
 		error = createde(fip, tdip, NULL, tcnp);
-	}
 	if (error != 0) {
 		memcpy(fip->de_Name, oldname, 11);
 		goto unlock;
@@ -1467,6 +1475,9 @@ msdosfs_rmdir(struct vop_rmdir_args *ap)
 		error = ENOTEMPTY;
 		goto out;
 	}
+	error = removedot(ip);
+	if (error)
+		goto out;
 	/*
 	 * Delete the entry from the directory.  For dos filesystems this
 	 * gets rid of the directory entry on disk, the in memory copy
