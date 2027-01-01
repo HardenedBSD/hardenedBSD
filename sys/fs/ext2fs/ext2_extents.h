@@ -29,6 +29,7 @@
 #define	_FS_EXT2FS_EXT2_EXTENTS_H_
 
 #include <sys/types.h>
+#include <sys/endian.h>
 
 #define	EXT4_EXT_MAGIC  0xf30a
 #define EXT4_MAX_BLOCKS 0xffffffff
@@ -56,6 +57,29 @@ struct ext4_extent {
 	uint16_t e_start_hi;		/* high 16 bits of physical block */
 	uint32_t e_start_lo;		/* low 32 bits of physical block */
 };
+
+static inline uint16_t
+ext4_ext_get_actual_len(const struct ext4_extent *ext)
+{
+	uint16_t len;
+
+	len = le16toh(ext->e_len);
+	return (len <= EXT_INIT_MAX_LEN ? len : len - EXT_INIT_MAX_LEN);
+}
+
+static inline int
+ext4_ext_is_unwritten(const struct ext4_extent *ext)
+{
+
+	return (le16toh(ext->e_len) > EXT_INIT_MAX_LEN);
+}
+
+static inline uint16_t
+ext4_ext_encode_len(uint16_t len, int unwritten)
+{
+
+	return (htole16(len + (unwritten ? EXT_INIT_MAX_LEN : 0)));
+}
 
 /*
  * Extent index on disk.
@@ -126,7 +150,7 @@ int	ext4_ext_remove_space(struct inode *ip, off_t length, int flags,
     struct ucred *cred, struct thread *td);
 int	ext4_ext_get_blocks(struct inode *ip, int64_t iblock,
     unsigned long max_blocks, struct ucred *cred, struct buf **bpp,
-    int *allocate, daddr_t *);
+    int *allocate, daddr_t *, int flags);
 #ifdef EXT2FS_PRINT_EXTENTS
 int	ext4_ext_walk(struct inode *ip);
 #endif

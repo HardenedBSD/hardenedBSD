@@ -125,8 +125,6 @@ ext2_mount(struct mount *mp)
 	struct thread *td;
 	struct ext2mount *ump = NULL;
 	struct m_ext2fs *fs;
-	struct nameidata nd, *ndp = &nd;
-	accmode_t accmode;
 	char *path, *fspec;
 	int error, flags, len;
 
@@ -148,12 +146,24 @@ ext2_mount(struct mount *mp)
 
 	/*
 	 * If updating, check whether changing from read-only to
-	 * read/write; if there is no device name, that's all we do.
+	 * read/write.
 	 */
 	if (mp->mnt_flag & MNT_UPDATE) {
 		ump = VFSTOEXT2(mp);
 		fs = ump->um_e2fs;
-		error = 0;
+		/*
+		 * Check the device before changing anything: a failure
+		 * after the change would leave the mount flags, which
+		 * vfs_domount_update() restores, at odds with e2fs_ronly.
+		 */
+		error = vfs_mount_getdev(mp, fspec, &devvp);
+		if (error != 0)
+			return (error);
+		if (devvp != ump->um_odevvp)
+			error = EINVAL;
+		vput(devvp);
+		if (error != 0)
+			return (error);
 		if (fs->e2fs_ronly == 0 &&
 		    vfs_flagopt(opts, "ro", NULL, 0)) {
 			error = VFS_SYNC(mp, MNT_WAIT);
@@ -163,7 +173,9 @@ ext2_mount(struct mount *mp)
 			if (mp->mnt_flag & MNT_FORCE)
 				flags |= FORCECLOSE;
 			error = ext2_flushfiles(mp, flags, td);
-			if (error == 0 && fs->e2fs_wasvalid &&
+			if (error != 0)
+				return (error);
+			if (fs->e2fs_wasvalid &&
 			    ext2_cgupdate(ump, MNT_WAIT) == 0) {
 				fs->e2fs->e2fs_state =
 				    htole16((le16toh(fs->e2fs->e2fs_state) |
@@ -172,9 +184,7 @@ ext2_mount(struct mount *mp)
 			}
 			fs->e2fs_ronly = 1;
 			vfs_flagopt(opts, "ro", &mp->mnt_flag, MNT_RDONLY);
-			g_topology_lock();
-			g_access(ump->um_cp, 0, -1, 0);
-			g_topology_unlock();
+			(void)g_vfs_access(ump->um_cp, 0, -1, 0);
 		}
 		if (!error && (mp->mnt_flag & MNT_RELOAD))
 			error = ext2_reload(mp, td);
@@ -189,6 +199,7 @@ ext2_mount(struct mount *mp)
 			 * If upgrade to read-write by non-root, then verify
 			 * that user has necessary permissions on the device.
 			 */
+			devvp = ump->um_odevvp;
 			vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
 			error = VOP_ACCESS(devvp, VREAD | VWRITE,
 			    td->td_ucred, td);
@@ -199,11 +210,6 @@ ext2_mount(struct mount *mp)
 				return (error);
 			}
 			VOP_UNLOCK(devvp);
-			g_topology_lock();
-			error = g_access(ump->um_cp, 0, 1, 0);
-			g_topology_unlock();
-			if (error)
-				return (error);
 
 			if ((le16toh(fs->e2fs->e2fs_state) & E2FS_ISCLEAN) == 0 ||
 			    (le16toh(fs->e2fs->e2fs_state) & E2FS_ERRORS)) {
@@ -217,6 +223,9 @@ ext2_mount(struct mount *mp)
 					return (EPERM);
 				}
 			}
+			error = g_vfs_access(ump->um_cp, 0, 1, 0);
+			if (error != 0)
+				return (error);
 			fs->e2fs->e2fs_state =
 			    htole16(le16toh(fs->e2fs->e2fs_state) & ~E2FS_ISCLEAN);
 			(void)ext2_cgupdate(ump, MNT_WAIT);
@@ -229,54 +238,15 @@ ext2_mount(struct mount *mp)
 			/* Process export requests in vfs_mount.c. */
 			return (error);
 		}
-	}
-
-	/*
-	 * Not an update, or updating the name: look up the name
-	 * and verify that it refers to a sensible disk device.
-	 */
-	if (fspec == NULL)
-		return (EINVAL);
-	NDINIT(ndp, LOOKUP, FOLLOW | LOCKLEAF, UIO_SYSSPACE, fspec);
-	if ((error = namei(ndp)) != 0)
-		return (error);
-	NDFREE_PNBUF(ndp);
-	devvp = ndp->ni_vp;
-
-	if (!vn_isdisk_error(devvp, &error)) {
-		vput(devvp);
-		return (error);
-	}
-
-	/*
-	 * If mount by non-root, then verify that user has necessary
-	 * permissions on the device.
-	 *
-	 * XXXRW: VOP_ACCESS() enough?
-	 */
-	accmode = VREAD;
-	if ((mp->mnt_flag & MNT_RDONLY) == 0)
-		accmode |= VWRITE;
-	error = VOP_ACCESS(devvp, accmode, td->td_ucred, td);
-	if (error)
-		error = priv_check(td, PRIV_VFS_MOUNT_PERM);
-	if (error) {
-		vput(devvp);
-		return (error);
-	}
-
-	if ((mp->mnt_flag & MNT_UPDATE) == 0) {
-		error = ext2_mountfs(devvp, mp);
 	} else {
-		if (devvp != ump->um_devvp) {
-			vput(devvp);
-			return (EINVAL);	/* needs translation */
-		} else
-			vput(devvp);
-	}
-	if (error) {
-		vrele(devvp);
-		return (error);
+		error = vfs_mount_getdev(mp, fspec, &devvp);
+		if (error != 0)
+			return (error);
+		error = ext2_mountfs(devvp, mp);
+		if (error != 0) {
+			vrele(devvp);
+			return (error);
+		}
 	}
 	ump = VFSTOEXT2(mp);
 	fs = ump->um_e2fs;
@@ -765,7 +735,7 @@ ext2_reload(struct mount *mp, struct thread *td)
 		return (EIO);		/* XXX needs translation */
 	}
 	fs = VFSTOEXT2(mp)->um_e2fs;
-	bcopy(bp->b_data, fs->e2fs, sizeof(struct ext2fs));
+	bcopy(es, fs->e2fs, sizeof(struct ext2fs));
 
 	if ((error = ext2_compute_sb_data(devvp, es, fs)) != 0) {
 		brelse(bp);
@@ -829,13 +799,14 @@ loop:
  * Common code for mount and mountroot.
  */
 static int
-ext2_mountfs(struct vnode *devvp, struct mount *mp)
+ext2_mountfs(struct vnode *odevvp, struct mount *mp)
 {
 	struct ext2mount *ump;
 	struct buf *bp;
 	struct m_ext2fs *fs;
 	struct ext2fs *es;
-	struct cdev *dev = devvp->v_rdev;
+	struct vnode *devvp;
+	struct cdev *dev;
 	struct g_consumer *cp;
 	struct csum *sump;
 	int error;
@@ -850,27 +821,27 @@ ext2_mountfs(struct vnode *devvp, struct mount *mp)
 
 	ronly = vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0);
 	/* XXX: use VOP_ACESS to check FS perms */
-	g_topology_lock();
-	error = g_vfs_open(devvp, &cp, "ext2fs", ronly ? 0 : 1);
-	g_topology_unlock();
-	VOP_UNLOCK(devvp);
-	if (error)
+	error = g_vfs_mount_open(mp, odevvp, "ext2fs", ronly ? 0 : 1,
+	    &devvp, &cp);
+	if (error != 0)
 		return (error);
+	VOP_UNLOCK(devvp);
+	dev = devvp->v_rdev;
 
 	if (PAGE_SIZE != SBLOCKBLKSIZE) {
 		printf("WARNING: Unsupported page size %d\n", PAGE_SIZE);
 		error = EINVAL;
 		goto out;
 	}
-	if (cp->provider->sectorsize > PAGE_SIZE) {
+	if (devvp->v_bufobj.bo_bsize > PAGE_SIZE) {
 		printf("WARNING: Device sectorsize(%d) is more than %d\n",
-		    cp->provider->sectorsize, PAGE_SIZE);
+		    devvp->v_bufobj.bo_bsize, PAGE_SIZE);
 		error = EINVAL;
 		goto out;
 	}
 
-	if (devvp->v_rdev->si_iosize_max != 0)
-		mp->mnt_iosize_max = devvp->v_rdev->si_iosize_max;
+	if (dev->si_iosize_max != 0)
+		mp->mnt_iosize_max = dev->si_iosize_max;
 	if (mp->mnt_iosize_max > maxphys)
 		mp->mnt_iosize_max = maxphys;
 	if ((error = bread(devvp, SBLOCK, SBLOCKBLKSIZE, NOCRED, &bp)) != 0)
@@ -956,6 +927,7 @@ ext2_mountfs(struct vnode *devvp, struct mount *mp)
 	ump->um_mountp = mp;
 	ump->um_dev = dev;
 	ump->um_devvp = devvp;
+	ump->um_odevvp = odevvp;
 	ump->um_bo = &devvp->v_bufobj;
 	ump->um_cp = cp;
 
@@ -979,8 +951,7 @@ ext2_mountfs(struct vnode *devvp, struct mount *mp)
 out:
 	if (bp)
 		brelse(bp);
-	if (cp != NULL)
-		g_vfs_close_unlocked(cp);
+	g_vfs_mount_close(odevvp, cp);
 	if (ump) {
 		mtx_destroy(EXT2_MTX(ump));
 		free(ump->um_e2fs->e2fs_gd, M_EXT2MNT);
@@ -1022,8 +993,8 @@ ext2_unmount(struct mount *mp, int mntflags)
 		ext2_sbupdate(ump, MNT_WAIT);
 	}
 
-	g_vfs_close_unlocked(ump->um_cp);
-	vrele(ump->um_devvp);
+	g_vfs_mount_close(ump->um_odevvp, ump->um_cp);
+	vrele(ump->um_odevvp);
 	sump = fs->e2fs_clustersum;
 	for (i = 0; i < fs->e2fs_gcount; i++, sump++)
 		free(sump->cs_sum, M_EXT2MNT);

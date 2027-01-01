@@ -235,21 +235,38 @@ msdosfs_mount(struct mount *mp)
 	struct thread *td;
 	/* msdosfs specific mount control block */
 	struct msdosfsmount *pmp = NULL;
-	struct nameidata ndp;
 	int error, flags;
-	accmode_t accmode;
 	char *from;
 
 	td = curthread;
 	if (vfs_filteropt(mp->mnt_optnew, msdosfs_opts))
 		return (EINVAL);
 
+	from = NULL;
 	/*
 	 * If updating, check whether changing from read-only to
-	 * read/write; if there is no device name, that's all we do.
+	 * read/write.
 	 */
 	if (mp->mnt_flag & MNT_UPDATE) {
 		pmp = VFSTOMSDOSFS(mp);
+		/*
+		 * Check the device before changing anything: a failure
+		 * after the change would leave the mount flags, which
+		 * vfs_domount_update() restores, at odds with pm_flags.
+		 * The remount after an error keeps the device, which may
+		 * be gone, and does not check it.
+		 */
+		if ((pmp->pm_flags & MSDOSFS_ERR_RO) == 0) {
+			from = vfs_getopts(mp->mnt_optnew, "from", &error);
+			error = vfs_mount_getdev(mp, from, &devvp);
+			if (error != 0)
+				return (error);
+			if (devvp != pmp->pm_odevvp)
+				error = EINVAL;
+			vput(devvp);
+			if (error != 0)
+				return (error);
+		}
 		if (!(pmp->pm_flags & MSDOSFSMNT_RONLY) &&
 		    vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0)) {
 			if ((error = vn_start_write(NULL, &mp, V_WAIT)) != 0)
@@ -288,9 +305,7 @@ msdosfs_mount(struct mount *mp)
 			}
 
 			/* Downgrade the device from rw to ro. */
-			g_topology_lock();
-			error = g_access(pmp->pm_cp, 0, -1, 0);
-			g_topology_unlock();
+			error = g_vfs_access(pmp->pm_cp, 0, -1, 0);
 			if (error) {
 				vfs_write_resume(mp, 0);
 				(void)markvoldirty(pmp, 1);
@@ -324,9 +339,7 @@ msdosfs_mount(struct mount *mp)
 				return (error);
 			}
 			VOP_UNLOCK(odevvp);
-			g_topology_lock();
-			error = g_access(pmp->pm_cp, 0, 1, 0);
-			g_topology_unlock();
+			error = g_vfs_access(pmp->pm_cp, 0, 1, 0);
 			if (error)
 				return (error);
 
@@ -337,9 +350,7 @@ msdosfs_mount(struct mount *mp)
 				 * If dirtying the superblock failed, drop GEOM
 				 * 'w' refs (we're still RO).
 				 */
-				g_topology_lock();
-				(void)g_access(pmp->pm_cp, 0, -1, 0);
-				g_topology_unlock();
+				(void)g_vfs_access(pmp->pm_cp, 0, -1, 0);
 
 				return (error);
 			}
@@ -352,57 +363,25 @@ msdosfs_mount(struct mount *mp)
 		}
 
 		/*
-		 * Avoid namei() below.  The "from" option is not set.
-		 * Update of the devvp is pointless for this case.
+		 * The remount after an error did not look up the device.
+		 * Test from, not MSDOSFS_ERR_RO: the remount task may have
+		 * cleared the flag since.
 		 */
-		if ((pmp->pm_flags & MSDOSFS_ERR_RO) != 0)
+		if (from == NULL)
 			return (0);
-	}
-	/*
-	 * Not an update, or updating the name: look up the name
-	 * and verify that it refers to a sensible disk device.
-	 */
-	from = vfs_getopts(mp->mnt_optnew, "from", &error);
-	if (from == NULL)
-		return (EINVAL);
-	NDINIT(&ndp, LOOKUP, FOLLOW | LOCKLEAF, UIO_SYSSPACE, from);
-	error = namei(&ndp);
-	if (error)
-		return (error);
-	devvp = ndp.ni_vp;
-	NDFREE_PNBUF(&ndp);
-
-	if (!vn_isdisk_error(devvp, &error)) {
-		vput(devvp);
-		return (error);
-	}
-	/*
-	 * If mount by non-root, then verify that user has necessary
-	 * permissions on the device.
-	 */
-	accmode = VREAD;
-	if ((mp->mnt_flag & MNT_RDONLY) == 0)
-		accmode |= VWRITE;
-	error = VOP_ACCESS(devvp, accmode, td->td_ucred, td);
-	if (error)
-		error = priv_check(td, PRIV_VFS_MOUNT_PERM);
-	if (error) {
-		vput(devvp);
-		return (error);
-	}
-	if ((mp->mnt_flag & MNT_UPDATE) == 0) {
+	} else {
+		from = vfs_getopts(mp->mnt_optnew, "from", &error);
+		error = vfs_mount_getdev(mp, from, &devvp);
+		if (error != 0)
+			return (error);
 		error = mountmsdosfs(devvp, mp);
+		if (error != 0) {
+			vrele(devvp);
+			return (error);
+		}
 #ifdef MSDOSFS_DEBUG		/* only needed for the printf below */
 		pmp = VFSTOMSDOSFS(mp);
 #endif
-	} else {
-		vput(devvp);
-		if (devvp != pmp->pm_odevvp)
-			return (EINVAL);	/* XXX needs translation */
-	}
-	if (error) {
-		vrele(devvp);
-		return (error);
 	}
 
 	error = update_mp(mp, td);
@@ -528,6 +507,7 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 	struct byte_bpb710 *b710;
 	uint8_t SecPerClust;
 	u_long clusters;
+	off_t mediasize;
 	int ronly, error;
 	struct g_consumer *cp;
 	struct bufobj *bo;
@@ -536,27 +516,25 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 	pmp = NULL;
 	ronly = (mp->mnt_flag & MNT_RDONLY) != 0;
 
-	devvp = mntfs_allocvp(mp, odevvp);
-	dev = devvp->v_rdev;
-	if (atomic_cmpset_acq_ptr((uintptr_t *)&dev->si_mountpt, 0,
-	    (uintptr_t)mp) == 0) {
-		mntfs_freevp(devvp);
-		return (EBUSY);
-	}
-	g_topology_lock();
-	error = g_vfs_open(devvp, &cp, "msdosfs", ronly ? 0 : 1);
-	g_topology_unlock();
-	if (error != 0) {
-		atomic_store_rel_ptr((uintptr_t *)&dev->si_mountpt, 0);
-		mntfs_freevp(devvp);
+	error = g_vfs_mount_open(mp, odevvp, "msdosfs", ronly ? 0 : 1,
+	    &devvp, &cp);
+	if (error != 0)
 		return (error);
-	}
-	dev_ref(dev);
+	dev = devvp->v_rdev;
 	bo = &devvp->v_bufobj;
-	BO_LOCK(&odevvp->v_bufobj);
-	odevvp->v_bufobj.bo_flag |= BO_NOBUFS;
-	BO_UNLOCK(&odevvp->v_bufobj);
 	VOP_UNLOCK(devvp);
+	/*
+	 * Save the media size for the check against the BPB below.  That
+	 * check runs with the boot sector buffer held, and the topology lock
+	 * cannot be taken while holding a buffer lock.
+	 */
+	g_topology_lock();
+	mediasize = cp->provider != NULL ? cp->provider->mediasize : 0;
+	g_topology_unlock();
+	if (mediasize == 0) {
+		error = ENXIO;
+		goto error_exit;
+	}
 	if (dev->si_iosize_max != 0)
 		mp->mnt_iosize_max = dev->si_iosize_max;
 	if (mp->mnt_iosize_max > maxphys)
@@ -683,7 +661,7 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 	if ((off_t)pmp->pm_HugeSectors * pmp->pm_BytesPerSec <
 	    pmp->pm_HugeSectors /* overflow */ ||
 	    (off_t)pmp->pm_HugeSectors * pmp->pm_BytesPerSec >
-	    cp->provider->mediasize /* past end of vol */) {
+	    mediasize /* past end of vol */) {
 		error = EINVAL;
 		goto error_exit;
 	}
@@ -879,22 +857,13 @@ mountmsdosfs(struct vnode *odevvp, struct mount *mp)
 error_exit:
 	if (bp != NULL)
 		brelse(bp);
-	taskqueue_drain(taskqueue_thread, &mp->mnt_bdflush_task);
-	if (cp != NULL)
-		g_vfs_close_unlocked(cp);
+	g_vfs_mount_close(odevvp, cp);
 	if (pmp != NULL) {
 		lockdestroy(&pmp->pm_fatlock);
 		free(pmp->pm_inusemap, M_MSDOSFSFAT);
 		free(pmp, M_MSDOSFSMNT);
 		mp->mnt_data = NULL;
 	}
-	BO_LOCK(&odevvp->v_bufobj);
-	odevvp->v_bufobj.bo_flag &= ~BO_NOBUFS;
-	BO_UNLOCK(&odevvp->v_bufobj);
-	atomic_store_rel_ptr((uintptr_t *)&dev->si_mountpt, 0);
-	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
-	mntfs_freevp(devvp);
-	dev_rel(dev);
 	return (error);
 }
 
@@ -970,18 +939,8 @@ msdosfs_unmount(struct mount *mp, int mntflags)
 	if (susp)
 		vfs_write_resume(mp, VR_START_WRITE);
 
-	taskqueue_drain(taskqueue_thread, &mp->mnt_bdflush_task);
-	vn_lock(pmp->pm_devvp, LK_EXCLUSIVE | LK_RETRY);
-	g_topology_lock();
-	g_vfs_close(pmp->pm_cp);
-	g_topology_unlock();
-	BO_LOCK(&pmp->pm_odevvp->v_bufobj);
-	pmp->pm_odevvp->v_bufobj.bo_flag &= ~BO_NOBUFS;
-	BO_UNLOCK(&pmp->pm_odevvp->v_bufobj);
-	atomic_store_rel_ptr((uintptr_t *)&pmp->pm_dev->si_mountpt, 0);
-	mntfs_freevp(pmp->pm_devvp);
+	g_vfs_mount_close(pmp->pm_odevvp, pmp->pm_cp);
 	vrele(pmp->pm_odevvp);
-	dev_rel(pmp->pm_dev);
 	free(pmp->pm_inusemap, M_MSDOSFSFAT);
 	lockdestroy(&pmp->pm_fatlock);
 	free(pmp, M_MSDOSFSMNT);
