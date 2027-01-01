@@ -106,7 +106,7 @@
 		IPCOMPSTAT_INC(ipcomps_##name);	\
 } while (0)
 
-static int ipsec_encap(struct mbuf **mp, struct secasindex *saidx);
+static int ipsec_encap(struct mbuf **mp, struct secasvar *sav);
 static size_t ipsec_get_pmtu(struct secasvar *sav);
 
 /*
@@ -128,7 +128,7 @@ ipsec_set_flowid(struct mbuf *m, struct secasvar *sav)
 #ifdef INET
 static struct secasvar *
 ipsec4_allocsa(struct ifnet *ifp, struct mbuf *m, const struct ip *ip,
-    struct secpolicy *sp, u_int *pidx, int *error)
+    struct secpolicy *sp, u_int *pidx, int *error, bool skip)
 {
 	struct secasindex *saidx, tmpsaidx;
 	struct ipsecrequest *isr;
@@ -186,9 +186,10 @@ next:
 			 * We have no SA and policy that doesn't require
 			 * this IPsec transform, thus we can continue w/o
 			 * IPsec processing, i.e. return EJUSTRETURN.
-			 * But first check if there is some bundled transform.
+			 * But first check if there is some bundled transform,
+			 * unless the caller looks at this request alone.
 			 */
-			if (sp->tcount > ++(*pidx))
+			if (skip && sp->tcount > ++(*pidx))
 				goto next;
 			*error = EJUSTRETURN;
 		}
@@ -224,7 +225,7 @@ ipsec4_perform_request(struct ifnet *ifp, struct mbuf *m, struct ip *ip1,
 	 * determine next transform. At the end of transform we can
 	 * release reference to SP.
 	 */
-	sav = ipsec4_allocsa(ifp, m, ip1, sp, &idx, &error);
+	sav = ipsec4_allocsa(ifp, m, ip1, sp, &idx, &error, true);
 	if (sav == NULL) {
 		if (error == EJUSTRETURN) { /* No IPsec required */
 			(void)ipsec_accel_output(ifp, m, inp, sp, NULL,
@@ -289,7 +290,7 @@ ipsec4_perform_request(struct ifnet *ifp, struct mbuf *m, struct ip *ip1,
 		ip->ip_len = htons(m->m_pkthdr.len);
 		ip->ip_sum = 0;
 		ip->ip_sum = in_cksum(m, ip->ip_hl << 2);
-		error = ipsec_encap(&m, &sav->sah->saidx);
+		error = ipsec_encap(&m, sav);
 		if (error != 0) {
 			DPRINTF(("%s: encapsulation for SPI 0x%08x failed "
 			    "with error %d\n", __func__, ntohl(sav->spi),
@@ -357,7 +358,7 @@ ipsec4_check_pmtu(struct ifnet *ifp, struct mbuf *m, struct ip *ip1,
 {
 	struct secasvar *sav;
 	size_t hlen, pmtu;
-	uint32_t idx;
+	uint32_t i, idx;
 	int error;
 
 	/* Don't check PMTU if the frame won't have DF bit set. */
@@ -371,9 +372,37 @@ ipsec4_check_pmtu(struct ifnet *ifp, struct mbuf *m, struct ip *ip1,
 		return (0);
 
 setdf:
-	idx = sp->tcount - 1;
-	sav = ipsec4_allocsa(ifp, m, ip1, sp, &idx, &error);
+	/*
+	 * The outer destination is that of the last request that has both
+	 * addresses of its own, as every tunnel request does, and an SA.
+	 * One at level use without an SA is skipped, so the requests before
+	 * it may apply.  The SA of a request without addresses depends on
+	 * the header that the requests before it leave, so look those up,
+	 * with the addresses of the packet, only when no request with
+	 * addresses applies.
+	 */
+	sav = NULL;
+	error = EJUSTRETURN;
+	for (i = sp->tcount; i > 0 && sav == NULL && error == EJUSTRETURN;
+	    i--) {
+		idx = i - 1;
+		if (sp->req[idx]->saidx.dst.sa.sa_len != 0)
+			sav = ipsec4_allocsa(ifp, m, ip1, sp, &idx, &error,
+			    false);
+	}
+	for (idx = 0; idx < sp->tcount && sav == NULL && error == EJUSTRETURN;
+	    idx++) {
+		if (sp->req[idx]->saidx.dst.sa.sa_len == 0)
+			sav = ipsec4_allocsa(ifp, m, ip1, sp, &idx, &error,
+			    false);
+	}
 	if (sav == NULL) {
+		/*
+		 * No request applies.  ipsec4_process_packet() finds the
+		 * same and sends the packet without IPsec processing.
+		 */
+		if (error == EJUSTRETURN)
+			return (0);
 		key_freesp(&sp);
 		/*
 		 * No matching SA was found and SADB_ACQUIRE message was generated.
@@ -381,8 +410,7 @@ setdf:
 		 */
 		if (error == 0)
 			error = EINPROGRESS;
-		if (error != EJUSTRETURN)
-			m_freem(m);
+		m_freem(m);
 
 		return (error);
 	}
@@ -451,12 +479,8 @@ ipsec4_common_output1(struct ifnet *ifp, struct mbuf *m, struct inpcb *inp,
 
 	/* NB: callee frees mbuf and releases reference to SP */
 	error = ipsec4_check_pmtu(ifp, m, ip1, sp, forwarding);
-	if (error != 0) {
-		if (error == EJUSTRETURN)
-			return (0);
-
+	if (error != 0)
 		return (error);
-	}
 
 	error = ipsec4_process_packet(ifp, m, ip1, sp, inp, mtu);
 	if (error == EJUSTRETURN) {
@@ -556,7 +580,7 @@ in6_sa_equal_addrwithscope(const struct sockaddr_in6 *sa,
 
 static struct secasvar *
 ipsec6_allocsa(struct ifnet *ifp, struct mbuf *m, struct secpolicy *sp,
-    u_int *pidx, int *error)
+    u_int *pidx, int *error, bool skip)
 {
 	struct secasindex *saidx, tmpsaidx;
 	struct ipsecrequest *isr;
@@ -628,9 +652,10 @@ next:
 			 * We have no SA and policy that doesn't require
 			 * this IPsec transform, thus we can continue w/o
 			 * IPsec processing, i.e. return EJUSTRETURN.
-			 * But first check if there is some bundled transform.
+			 * But first check if there is some bundled transform,
+			 * unless the caller looks at this request alone.
 			 */
-			if (sp->tcount > ++(*pidx))
+			if (skip && sp->tcount > ++(*pidx))
 				goto next;
 			*error = EJUSTRETURN;
 		}
@@ -656,7 +681,7 @@ ipsec6_perform_request(struct ifnet *ifp, struct mbuf *m, struct secpolicy *sp,
 
 	IPSEC_ASSERT(idx < sp->tcount, ("Wrong IPsec request index %d", idx));
 
-	sav = ipsec6_allocsa(ifp, m, sp, &idx, &error);
+	sav = ipsec6_allocsa(ifp, m, sp, &idx, &error, true);
 	if (sav == NULL) {
 		if (error == EJUSTRETURN) { /* No IPsec required */
 			(void)ipsec_accel_output(ifp, m, inp, sp, NULL,
@@ -712,7 +737,7 @@ ipsec6_perform_request(struct ifnet *ifp, struct mbuf *m, struct secpolicy *sp,
 			error = ENXIO;   /*XXX*/
 			goto bad;
 		}
-		error = ipsec_encap(&m, &sav->sah->saidx);
+		error = ipsec_encap(&m, sav);
 		if (error != 0) {
 			DPRINTF(("%s: encapsulation for SPI 0x%08x failed "
 			    "with error %d\n", __func__, ntohl(sav->spi),
@@ -778,7 +803,7 @@ ipsec6_check_pmtu(struct ifnet *ifp, struct mbuf *m, struct secpolicy *sp,
 {
 	struct secasvar *sav;
 	size_t hlen, pmtu;
-	uint32_t idx;
+	uint32_t i, idx;
 	int error;
 
 	/*
@@ -790,9 +815,35 @@ ipsec6_check_pmtu(struct ifnet *ifp, struct mbuf *m, struct secpolicy *sp,
 	if (!forwarding)
 		return (0);
 
-	idx = sp->tcount - 1;
-	sav = ipsec6_allocsa(ifp, m, sp, &idx, &error);
+	/*
+	 * The outer destination is that of the last request that has both
+	 * addresses of its own, as every tunnel request does, and an SA.
+	 * One at level use without an SA is skipped, so the requests before
+	 * it may apply.  The SA of a request without addresses depends on
+	 * the header that the requests before it leave, so look those up,
+	 * with the addresses of the packet, only when no request with
+	 * addresses applies.
+	 */
+	sav = NULL;
+	error = EJUSTRETURN;
+	for (i = sp->tcount; i > 0 && sav == NULL && error == EJUSTRETURN;
+	    i--) {
+		idx = i - 1;
+		if (sp->req[idx]->saidx.dst.sa.sa_len != 0)
+			sav = ipsec6_allocsa(ifp, m, sp, &idx, &error, false);
+	}
+	for (idx = 0; idx < sp->tcount && sav == NULL && error == EJUSTRETURN;
+	    idx++) {
+		if (sp->req[idx]->saidx.dst.sa.sa_len == 0)
+			sav = ipsec6_allocsa(ifp, m, sp, &idx, &error, false);
+	}
 	if (sav == NULL) {
+		/*
+		 * No request applies.  ipsec6_process_packet() finds the
+		 * same and sends the packet without IPsec processing.
+		 */
+		if (error == EJUSTRETURN)
+			return (0);
 		key_freesp(&sp);
 		/*
 		 * No matching SA was found and SADB_ACQUIRE message was generated.
@@ -800,8 +851,7 @@ ipsec6_check_pmtu(struct ifnet *ifp, struct mbuf *m, struct secpolicy *sp,
 		 */
 		if (error == 0)
 			error = EINPROGRESS;
-		if (error != EJUSTRETURN)
-			m_freem(m);
+		m_freem(m);
 
 		return (error);
 	}
@@ -817,17 +867,24 @@ ipsec6_check_pmtu(struct ifnet *ifp, struct mbuf *m, struct secpolicy *sp,
 
 	if (m_length(m, NULL) + hlen > pmtu) {
 		/*
+		 * Senders do not go below IPV6_MMTU whatever a Packet Too
+		 * Big says (RFC 8201), so never ask for less.  A packet of
+		 * that size goes on, and the outer packet is fragmented
+		 * (RFC 2473 section 7.1).
+		 */
+		if (pmtu < hlen + IPV6_MMTU) {
+			if (m_length(m, NULL) <= IPV6_MMTU)
+				return (0);
+			pmtu = hlen + IPV6_MMTU;
+		}
+		/*
 		 * If we're forwarding generate ICMPv6 message here,
 		 * so that it contains pmtu subtracted by header size.
 		 * Set error to EINPROGRESS, in order for the frame
 		 * to be dropped silently.
 		 */
 		if (forwarding) {
-			if (pmtu > hlen)
-				icmp6_error(m, ICMP6_PACKET_TOO_BIG, 0, pmtu - hlen);
-			else
-				m_freem(m);
-
+			icmp6_error(m, ICMP6_PACKET_TOO_BIG, 0, pmtu - hlen);
 			key_freesp(&sp);
 			return (EINPROGRESS); /* Pretend that we consumed it. */
 		}
@@ -855,12 +912,8 @@ ipsec6_common_output(struct ifnet *ifp, struct mbuf *m, struct inpcb *inp,
 	}
 
 	error = ipsec6_check_pmtu(ifp, m, sp, forwarding);
-	if (error != 0) {
-		if (error == EJUSTRETURN)
-			return (0);
-
+	if (error != 0)
 		return (error);
-	}
 
 	/* NB: callee frees mbuf and releases reference to SP */
 	error = ipsec6_process_packet(ifp, m, sp, inp, mtu);
@@ -916,6 +969,40 @@ ipsec6_forward(struct mbuf *m)
 	}
 	return (ipsec6_common_output(NULL /* XXXKIB */, m, NULL, 1, 0));
 }
+
+/*
+ * Whether one of the first n requests of sp applied to m was a tunnel
+ * mode request.  Each applied request leaves a record in the packet's
+ * output history, with the mode of the request.  Records of an earlier
+ * output pass seldom survive to here, but nothing in a record ties it to
+ * this pass, so count only those that match one of the policy's own
+ * tunnel requests.
+ */
+static bool
+ipsec6_tunnel_applied(struct mbuf *m, struct secpolicy *sp, u_int n)
+{
+	struct xform_history *xh;
+	struct secasindex *saidx;
+	struct m_tag *mtag;
+	u_int i;
+
+	mtag = NULL;
+	while ((mtag = m_tag_find(m, PACKET_TAG_IPSEC_OUT_DONE,
+	    mtag)) != NULL) {
+		xh = (struct xform_history *)(mtag + 1);
+		if (xh->mode != IPSEC_MODE_TUNNEL)
+			continue;
+		for (i = 0; i < n; i++) {
+			saidx = &sp->req[i]->saidx;
+			if (saidx->mode == IPSEC_MODE_TUNNEL &&
+			    saidx->proto == xh->proto &&
+			    key_sockaddrcmp(&xh->dst.sa,
+			    &saidx->dst.sa, 0) == 0)
+				return (true);
+		}
+	}
+	return (false);
+}
 #endif /* INET6 */
 
 int
@@ -928,6 +1015,9 @@ ipsec_process_done(struct mbuf *m, struct secpolicy *sp, struct secasvar *sav,
 	struct m_tag *mtag;
 #ifdef INET
 	struct ip *ip;
+#endif
+#ifdef INET6
+	struct ip6_hdr *ip6;
 #endif
 	int error;
 
@@ -968,7 +1058,9 @@ ipsec_process_done(struct mbuf *m, struct secpolicy *sp, struct secasvar *sav,
 	}
 
 	/*
-	 * Add a record of what we've done to the packet.
+	 * Add a record of what we've done to the packet.  The mode is that
+	 * of the request the SA was applied for, as the SA's own may be
+	 * "any".
 	 */
 	mtag = m_tag_get(PACKET_TAG_IPSEC_OUT_DONE, sizeof(*xh), M_NOWAIT);
 	if (mtag == NULL) {
@@ -980,7 +1072,7 @@ ipsec_process_done(struct mbuf *m, struct secpolicy *sp, struct secasvar *sav,
 	xh = (struct xform_history *)(mtag + 1);
 	xh->dst = saidx->dst;
 	xh->proto = saidx->proto;
-	xh->mode = saidx->mode;
+	xh->mode = sp->req[idx]->saidx.mode;
 	xh->spi = sav->spi;
 	m_tag_prepend(m, mtag);
 
@@ -994,22 +1086,29 @@ ipsec_process_done(struct mbuf *m, struct secpolicy *sp, struct secasvar *sav,
 	 * doing further processing.
 	 */
 	if (++idx < sp->tcount) {
+		/*
+		 * The request consumes a reference to the SP.  Keep ours and
+		 * the SA: when none of the remaining requests has an SA and
+		 * none requires one, the request returns EJUSTRETURN and
+		 * leaves the packet to be sent here, with the transforms
+		 * applied so far.
+		 */
 		switch (saidx->dst.sa.sa_family) {
 #ifdef INET
 		case AF_INET:
-			key_freesav(&sav);
+			key_addref(sp);
 			IPSECSTAT_INC(ips_out_bundlesa);
-			return (ipsec4_perform_request(NULL, m, ip, sp, NULL,
-			    idx, 0));
-			/* NOTREACHED */
+			error = ipsec4_perform_request(NULL, m, ip, sp, NULL,
+			    idx, 0);
+			break;
 #endif
 #ifdef INET6
 		case AF_INET6:
-			key_freesav(&sav);
+			key_addref(sp);
 			IPSEC6STAT_INC(ips_out_bundlesa);
-			return (ipsec6_perform_request(NULL, m, sp, NULL,
-			    idx, 0));
-			/* NOTREACHED */
+			error = ipsec6_perform_request(NULL, m, sp, NULL,
+			    idx, 0);
+			break;
 #endif /* INET6 */
 		default:
 			DPRINTF(("%s: unknown protocol family %u\n", __func__,
@@ -1017,7 +1116,31 @@ ipsec_process_done(struct mbuf *m, struct secpolicy *sp, struct secasvar *sav,
 			error = EPFNOSUPPORT;
 			goto bad;
 		}
+		if (error != EJUSTRETURN) {
+			key_freesav(&sav);
+			key_freesp(&sp);
+			return (error);
+		}
 	}
+#ifdef INET6
+	/*
+	 * Transport mode requests that follow a tunnel mode request in a
+	 * bundle leave the outer IPv6 header in place.  Relabel it from the
+	 * outermost SA: it is the one whose sequence numbers reorder first
+	 * when the path differs between packets, and the inner SAs ride
+	 * along.  Only if a tunnel mode request was applied: one at level use
+	 * without an SA is skipped, and the transport requests after it are
+	 * then applied to the packet's own header, with the label its source
+	 * chose, unless one names another destination and adds a header.
+	 */
+	if (idx > 1 && saidx->dst.sa.sa_family == AF_INET6 &&
+	    sp->req[idx - 1]->saidx.mode == IPSEC_MODE_TRANSPORT &&
+	    ipsec6_tunnel_applied(m, sp, idx - 1)) {
+		ip6 = mtod(m, struct ip6_hdr *);
+		ip6->ip6_flow = (ip6->ip6_flow & ~IPV6_FLOWLABEL_MASK) |
+		    (htonl(sav->flowid) & IPV6_FLOWLABEL_MASK);
+	}
+#endif
 
 	key_freesp(&sp), sp = NULL;	/* Release reference to SP */
 #if defined(INET) || defined(INET6)
@@ -1161,8 +1284,9 @@ ipsec_get_pmtu(struct secasvar *sav)
 }
 
 static int
-ipsec_encap(struct mbuf **mp, struct secasindex *saidx)
+ipsec_encap(struct mbuf **mp, struct secasvar *sav)
 {
+	struct secasindex *saidx;
 #ifdef INET6
 	struct ip6_hdr *ip6;
 #endif
@@ -1172,6 +1296,7 @@ ipsec_encap(struct mbuf **mp, struct secasindex *saidx)
 #endif
 	uint8_t itos, proto;
 
+	saidx = &sav->sah->saidx;
 	ip = mtod(*mp, struct ip *);
 	switch (ip->ip_v) {
 #ifdef INET
@@ -1233,7 +1358,12 @@ ipsec_encap(struct mbuf **mp, struct secasindex *saidx)
 		if (*mp == NULL)
 			return (ENOBUFS);
 		ip6 = mtod(*mp, struct ip6_hdr *);
-		ip6->ip6_flow = 0;
+		/*
+		 * Derive the outer flow label from the SA, so that routers
+		 * and link aggregates hashing on it keep the packets of one
+		 * SA on one path, which limits sequence number reordering.
+		 */
+		ip6->ip6_flow = htonl(sav->flowid) & IPV6_FLOWLABEL_MASK;
 		ip6->ip6_vfc = IPV6_VERSION;
 		ip6->ip6_hlim = V_ip6_defhlim;
 		ip6->ip6_nxt = proto;

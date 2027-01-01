@@ -75,7 +75,7 @@ msdosfs_lookup_checker(struct msdosfsmount *pmp, struct vnode *dvp,
 	 * Corrupted msdosfs filesystem could break this assumption.
 	 */
 	if (vp == dvp) {
-		vput(vp);
+		vput(vp);	/* deget() recursed on the lock of dvp */
 		msdosfs_integrity_error(pmp);
 		*vpp = NULL;
 		return (EBADF);
@@ -576,6 +576,17 @@ foundroot:
 			return (error);
 		}
 		/*
+		 * A corrupted ".." entry can point back at vdp itself.
+		 * vn_vget_ino_gen() then returns vdp locked only once,
+		 * so drop the reference and keep the lock.
+		 */
+		if (*vpp == vdp) {
+			vunref(vdp);
+			*vpp = NULL;
+			msdosfs_integrity_error(pmp);
+			return (EBADF);
+		}
+		/*
 		 * Recheck that ".." still points to the inode we
 		 * looked up before pdp lock was dropped.
 		 */
@@ -592,9 +603,6 @@ foundroot:
 			vput(*vpp);
 			goto restart;
 		}
-		error = msdosfs_lookup_checker(pmp, vdp, VTODE(*vpp), vpp);
-		if (error != 0)
-			return (error);
 	} else if (dp->de_StartCluster == scn && isadir) {
 		if (cnp->cn_namelen != 1 || cnp->cn_nameptr[0] != '.') {
 			/* fs is corrupted, non-dot lookup returned dvp */
@@ -841,6 +849,7 @@ doscheckpath(struct denode *source, struct denode *target, daddr_t *wait_scn)
 	struct direntry *ep;
 	struct denode *dep;
 	struct buf *bp = NULL;
+	u_long n;
 	int error = 0;
 
 	*wait_scn = 0;
@@ -862,7 +871,7 @@ doscheckpath(struct denode *source, struct denode *target, daddr_t *wait_scn)
 
 	dep = target;
 	vget(DETOV(dep), LK_EXCLUSIVE);
-	for (;;) {
+	for (n = 0;; n++) {
 		if ((dep->de_Attributes & ATTR_DIRECTORY) == 0) {
 			error = ENOTDIR;
 			break;
@@ -897,6 +906,17 @@ doscheckpath(struct denode *source, struct denode *target, daddr_t *wait_scn)
 			 * scn should be 0 in this case,
 			 * but we silently ignore the error.
 			 */
+			break;
+		}
+		/*
+		 * Every directory on the way up starts in a cluster of its
+		 * own.  A ".." entry that points at its own directory, or
+		 * a walk longer than the number of clusters, means that
+		 * the ".." entries form a loop.
+		 */
+		if (scn == dep->de_StartCluster || n >= pmp->pm_maxcluster) {
+			msdosfs_integrity_error(pmp);
+			error = EBADF;
 			break;
 		}
 
