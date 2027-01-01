@@ -121,10 +121,13 @@ static void errmsg_restore(struct dlerror_save *);
 static struct dlerror_save *errmsg_save(void);
 static void *fill_search_info(const char *, size_t, void *);
 static char *find_library(const char *, const Obj_Entry *, int *);
+static const Elf_Sym *find_symdef1(unsigned long, const Obj_Entry *,
+    const Obj_Entry **, Obj_Entry **, int, SymCache *, RtldLockState *);
 static const char *gethints(bool);
 static void hold_object(Obj_Entry *);
 static void unhold_object(Obj_Entry *);
 static void init_dag(Obj_Entry *);
+static int init_filtee(Obj_Entry *, const Obj_Entry *, RtldLockState *);
 static void init_marker(Obj_Entry *);
 static void init_pagesizes(Elf_Auxinfo **aux_info);
 static void init_rtld(caddr_t, Elf_Auxinfo **);
@@ -148,6 +151,7 @@ static Obj_Entry *load_object(const char *, int fd, const Obj_Entry *, int);
 static void map_stacks_exec(RtldLockState *);
 static int obj_disable_relro(Obj_Entry *);
 static int obj_enforce_relro(Obj_Entry *);
+static void objlist_add_filtees(Objlist *, const Needed_Entry *);
 static void objlist_call_fini(Objlist *, Obj_Entry *, RtldLockState *);
 static void objlist_call_init(Objlist *, RtldLockState *);
 static void objlist_clear(Objlist *);
@@ -192,6 +196,7 @@ static int symlook_obj1_gnu(SymLook *, const Obj_Entry *);
 static void *tls_get_addr_slow(struct tcb *, int, size_t, bool) __noinline;
 static void trace_loaded_objects(Obj_Entry *, bool);
 static int try_fds_open(const char *name, const char *path);
+static Obj_Entry *uninit_filtee(const Obj_Entry *);
 static void unlink_object(Obj_Entry *);
 static void unload_object(Obj_Entry *, RtldLockState *lockstate);
 static void unref_dag(Obj_Entry *);
@@ -267,6 +272,7 @@ static Obj_Entry *obj_main;	    /* The main program shared object */
 static Obj_Entry obj_rtld;	    /* The dynamic linker shared object */
 static unsigned int obj_count;	    /* Number of objects in obj_list */
 static unsigned int obj_loads;	    /* Number of loads of objects (gen count) */
+static struct tcb *phdr_iter_tcb;   /* Thread in dl_iterate_phdr() callback */
 size_t ld_static_tls_extra =	    /* Static TLS extra space (bytes) */
     RTLD_STATIC_TLS_EXTRA;
 
@@ -1105,14 +1111,25 @@ _rtld(Elf_Addr *sp, func_ptr_type *exit_proc, Obj_Entry **objp)
 		preinit_main(&lockstate);
 	objlist_call_init(&initlist, &lockstate);
 	_r_debug_postinit(&obj_main->linkmap);
-	objlist_clear(&initlist);
+
+	/*
+	 * Only do this for the objects loaded at startup, which are on
+	 * initlist.  Objects from dlopen(3) can be unloaded by another
+	 * thread while the bind lock is dropped for the init functions.
+	 */
 	dbg("loading filtees");
-	TAILQ_FOREACH(obj, &obj_list, next) {
-		if (obj->marker)
-			continue;
-		if (ld_loadfltr || obj->z_loadfltr)
+	STAILQ_FOREACH(entry, &initlist, link) {
+		obj = entry->obj;
+		if (ld_loadfltr || obj->z_loadfltr) {
 			load_filtees(obj, 0, &lockstate);
+			objlist_add_filtees(&initlist, obj->needed_filtees);
+			objlist_add_filtees(&initlist,
+			    obj->needed_aux_filtees);
+		}
+		/* The filtees loaded above are later in the list. */
+		(void)init_filtee(obj, NULL, &lockstate);
 	}
+	objlist_clear(&initlist);
 
 	dbg("enforcing main obj relro");
 	if (obj_enforce_relro(obj_main) == -1)
@@ -1212,6 +1229,7 @@ _rtld_bind(Obj_Entry *obj, Elf_Size reloff)
 	const Elf_Rel *rel;
 	const Elf_Sym *def;
 	const Obj_Entry *defobj;
+	Obj_Entry *filtee;
 	Elf_Addr *where;
 	Elf_Addr target;
 	RtldLockState lockstate;
@@ -1229,9 +1247,13 @@ relock:
 		rel = (const Elf_Rel *)((const char *)obj->pltrela + reloff);
 
 	where = (Elf_Addr *)(obj->relocbase + rel->r_offset);
-	def = find_symdef(ELF_R_SYM(rel->r_info), obj, &defobj, SYMLOOK_IN_PLT,
-	    NULL, &lockstate);
+	def = find_symdef1(ELF_R_SYM(rel->r_info), obj, &defobj, &filtee,
+	    SYMLOOK_IN_PLT, NULL, &lockstate);
 	if (def == NULL)
+		rtld_die();
+	if (filtee == NULL)
+		filtee = uninit_filtee(defobj);
+	if (filtee != NULL && init_filtee(filtee, obj, &lockstate) == -1)
 		rtld_die();
 	if (ELF_ST_TYPE(def->st_info) == STT_GNU_IFUNC) {
 		if (lockstate_wlocked(&lockstate)) {
@@ -2174,12 +2196,13 @@ find_library(const char *xname, const Obj_Entry *refobj, int *fdp)
  * Given a symbol number in a referencing object, find the corresponding
  * definition of the symbol.  Returns a pointer to the symbol, or NULL if
  * no definition was found.  Returns a pointer to the Obj_Entry of the
- * defining object via the reference parameter DEFOBJ_OUT.
+ * defining object via the reference parameter DEFOBJ_OUT, and of the
+ * filtee which provided the definition, if any, via FILTEE_OUT.
  */
-const Elf_Sym *
-find_symdef(unsigned long symnum, const Obj_Entry *refobj,
-    const Obj_Entry **defobj_out, int flags, SymCache *cache,
-    RtldLockState *lockstate)
+static const Elf_Sym *
+find_symdef1(unsigned long symnum, const Obj_Entry *refobj,
+    const Obj_Entry **defobj_out, Obj_Entry **filtee_out, int flags,
+    SymCache *cache, RtldLockState *lockstate)
 {
 	const Elf_Sym *ref;
 	const Elf_Sym *def;
@@ -2188,6 +2211,8 @@ find_symdef(unsigned long symnum, const Obj_Entry *refobj,
 	SymLook req;
 	const char *name;
 	int res;
+
+	*filtee_out = NULL;
 
 	/*
 	 * If we have already found this symbol, get the information from
@@ -2227,6 +2252,7 @@ find_symdef(unsigned long symnum, const Obj_Entry *refobj,
 		if (res == 0) {
 			def = req.sym_out;
 			defobj = req.defobj_out;
+			*filtee_out = req.filtee_out;
 		}
 	} else {
 		def = ref;
@@ -2257,6 +2283,35 @@ find_symdef(unsigned long symnum, const Obj_Entry *refobj,
 			_rtld_error("%s: Undefined symbol \"%s%s%s\"",
 			    refobj->path, name, ve != NULL ? "@" : "",
 			    ve != NULL ? ve->name : "");
+	}
+	return (def);
+}
+
+/*
+ * Find the definition of a symbol for a relocation of refobj.  If it is
+ * provided by a filtee whose init functions were not called yet, arrange
+ * for them to be called before those of refobj.
+ */
+const Elf_Sym *
+find_symdef(unsigned long symnum, const Obj_Entry *refobj,
+    const Obj_Entry **defobj_out, int flags, SymCache *cache,
+    RtldLockState *lockstate)
+{
+	const Elf_Sym *def;
+	Obj_Entry *filtee;
+	Objlist *used;
+
+	def = find_symdef1(symnum, refobj, defobj_out, &filtee, flags, cache,
+	    lockstate);
+	if (def == NULL)
+		return (NULL);
+	/* The definition can also be found in a filtee without the filter. */
+	if (filtee == NULL)
+		filtee = __DECONST(Obj_Entry *, *defobj_out);
+	if (filtee->filtee && !filtee->initializers_done) {
+		used = &__DECONST(Obj_Entry *, refobj)->filtees_used;
+		if (objlist_find(used, filtee) == NULL)
+			objlist_push_tail(used, filtee);
 	}
 	return (def);
 }
@@ -2764,6 +2819,16 @@ initlist_add_neededs(Needed_Entry *needed, Objlist *list, Objlist *iflist)
 		initlist_add_objects(needed->obj, needed->obj, list, iflist);
 }
 
+/* Add the filtees that provide symbols for the relocations of "obj". */
+static void
+initlist_add_filtees(Obj_Entry *obj, Objlist *list, Objlist *iflist)
+{
+	Objlist_Entry *elm;
+
+	STAILQ_FOREACH(elm, &obj->filtees_used, link)
+		initlist_add_objects(elm->obj, elm->obj, list, iflist);
+}
+
 /*
  * Scan all of the DAGs rooted in the range of objects from "obj" to
  * "tail" and add their init functions to "list".  This recurses over
@@ -2785,6 +2850,7 @@ initlist_for_loaded_obj(Obj_Entry *obj, Obj_Entry *tail, Objlist *list)
 	STAILQ_FOREACH(tmp, &iflist, link) {
 		Obj_Entry *tobj = tmp->obj;
 
+		tobj->initfirst_scanned = false;
 		if ((tobj->fini != 0 || tobj->fini_array != NULL) &&
 		    !tobj->on_fini_list) {
 			objlist_push_tail(&list_fini, tobj);
@@ -2795,13 +2861,22 @@ initlist_for_loaded_obj(Obj_Entry *obj, Obj_Entry *tail, Objlist *list)
 	/*
 	 * This might result in the same object appearing more
 	 * than once on the init list.  objlist_call_init()
-	 * uses obj->init_scanned to avoid dup calls.
+	 * uses obj->init_done to avoid dup calls.
 	 */
 	STAILQ_REVERSE(&iflist, Struct_Objlist_Entry, link);
 	STAILQ_FOREACH(tmp, &iflist, link)
 		objlist_push_head(list, tmp->obj);
 
 	objlist_clear(&iflist);
+
+	/*
+	 * init_scanned only guards this walk.  Clear it before the
+	 * bind lock can be dropped, e.g. for the IFUNC resolvers, so
+	 * that a list built meanwhile by another thread, or by a
+	 * nested dlopen(3), does not skip the objects.
+	 */
+	STAILQ_FOREACH(tmp, list, link)
+		tmp->obj->init_scanned = false;
 }
 
 static void
@@ -2810,8 +2885,9 @@ initlist_add_objects(Obj_Entry *obj, Obj_Entry *tail, Objlist *list,
 {
 	Obj_Entry *nobj;
 
-	if (obj->init_done)
+	if (obj->initializers_done)
 		return;
+	obj->init_queued = true;
 
 	if (obj->z_initfirst || list == NULL) {
 		/*
@@ -2820,7 +2896,15 @@ initlist_add_objects(Obj_Entry *obj, Obj_Entry *tail, Objlist *list,
 		 * needed by an initfirst object, we must put it at
 		 * the head of the init list.  obj->init_done protects
 		 * against double-initialization.
+		 *
+		 * If obj was already scanned because an initfirst
+		 * object needs it, do not do it again.  Otherwise the
+		 * recursion does not end when objects need each other.
 		 */
+		if (list == NULL && obj->initfirst_scanned)
+			return;
+		obj->initfirst_scanned = true;
+
 		if (obj->needed != NULL)
 			initlist_add_neededs(obj->needed, NULL, iflist);
 		if (obj->needed_filtees != NULL)
@@ -2829,6 +2913,7 @@ initlist_add_objects(Obj_Entry *obj, Obj_Entry *tail, Objlist *list,
 		if (obj->needed_aux_filtees != NULL)
 			initlist_add_neededs(obj->needed_aux_filtees,
 			    NULL, iflist);
+		initlist_add_filtees(obj, NULL, iflist);
 		objlist_push_tail(iflist, obj);
 
 		/* Recursively process the successor objects. */
@@ -2854,6 +2939,7 @@ initlist_add_objects(Obj_Entry *obj, Obj_Entry *tail, Objlist *list,
 		if (obj->needed_aux_filtees != NULL)
 			initlist_add_neededs(obj->needed_aux_filtees, list,
 			    iflist);
+		initlist_add_filtees(obj, list, iflist);
 
 		/* Add the object to the init list. */
 		objlist_push_tail(list, obj);
@@ -2903,8 +2989,11 @@ load_filtee1(Obj_Entry *obj, Needed_Entry *needed, int flags,
 {
 	for (; needed != NULL; needed = needed->next) {
 		needed->obj = dlopen_object(obj->strtab + needed->name, -1, obj,
-		    flags, ((ld_loadfltr || obj->z_loadfltr) ? RTLD_NOW :
-		    RTLD_LAZY) | RTLD_LOCAL, lockstate);
+		    flags | RTLD_LO_FILTEES, ((ld_loadfltr ||
+		    obj->z_loadfltr) ? RTLD_NOW : RTLD_LAZY) | RTLD_LOCAL,
+		    lockstate);
+		if (needed->obj != NULL && (flags & RTLD_LO_EARLY) == 0)
+			needed->obj->filtee = true;
 	}
 }
 
@@ -2927,6 +3016,14 @@ process_needed(Obj_Entry *obj, Needed_Entry *needed, int flags)
 	Obj_Entry *obj1;
 
 	for (; needed != NULL; needed = needed->next) {
+		/*
+		 * Keep a dependency that was already resolved.  The
+		 * object's DAG, and the references taken through it, were
+		 * built from it.  If the dependency is doomed, looking it
+		 * up again would map a new copy that nothing references.
+		 */
+		if (needed->obj != NULL)
+			continue;
 		obj1 = needed->obj = load_object(obj->strtab + needed->name, -1,
 		    obj, flags & ~RTLD_LO_NOLOAD);
 		if (obj1 == NULL && !ld_tracing &&
@@ -3386,11 +3483,30 @@ preinit_main(RtldLockState *lockstate)
 }
 
 /*
+ * Returns true if obj is never unloaded, because it or an object which
+ * depends on it is marked as nodelete.
+ */
+static bool
+obj_is_nodelete(const Obj_Entry *obj)
+{
+	const Objlist_Entry *elm;
+
+	if (obj->z_nodelete)
+		return (true);
+	STAILQ_FOREACH(elm, &obj->dldags, link) {
+		if (elm->obj->z_nodelete)
+			return (true);
+	}
+	return (false);
+}
+
+/*
  * Call the finalization functions for each of the objects in "list"
  * belonging to the DAG of "root" and referenced once. If NULL "root"
  * is specified, every finalization function will be called regardless
- * of the reference count and the list elements won't be freed. All of
- * the objects are expected to have non-NULL fini functions.
+ * of the reference count, except for the objects whose initializers
+ * did not finish, and the list elements won't be freed. All of the
+ * objects are expected to have non-NULL fini functions.
  */
 static void
 objlist_call_fini(Objlist *list, Obj_Entry *root, RtldLockState *lockstate)
@@ -3417,11 +3533,31 @@ objlist_call_fini(Objlist *list, Obj_Entry *root, RtldLockState *lockstate)
 				objlist_find(&root->dagmembers, elm->obj) ==
 				    NULL))
 				continue;
-			/* Remove object from fini list to prevent recursive
-			 * invocation. */
+			/*
+			 * At exit, skip an object whose initializers did
+			 * not finish, unless this thread runs them.  They
+			 * either run in another thread, or a dlopen(3) in
+			 * progress has not called them yet.  Waiting for
+			 * them could block exit(3) forever, e.g. in a
+			 * fork(2) child.
+			 */
+			if (root == NULL && !elm->obj->initializers_done &&
+			    (!elm->obj->init_done ||
+			    elm->obj->initializing_tcb != _tcb_get()))
+				continue;
+			/*
+			 * Remove object from fini list to prevent recursive
+			 * invocation.
+			 */
 			STAILQ_REMOVE(list, elm, Struct_Objlist_Entry, link);
-			/* Ensure that new references cannot be acquired. */
-			elm->obj->doomed = true;
+			/*
+			 * Ensure that new references cannot be acquired.
+			 * At exit, this is not needed for an object that
+			 * is never unloaded, dlopen(3) can still return
+			 * it.
+			 */
+			if (root != NULL || !obj_is_nodelete(elm->obj))
+				elm->obj->doomed = true;
 
 			hold_object(elm->obj);
 			lock_release(rtld_bind_lock, lockstate);
@@ -3475,6 +3611,107 @@ objlist_call_fini(Objlist *list, Obj_Entry *root, RtldLockState *lockstate)
 }
 
 /*
+ * Drop the bind lock, sleep for a millisecond, and take the lock again
+ * for write.  Used to busy-wait for another thread.
+ */
+static void
+rtld_bind_pause(RtldLockState *lockstate)
+{
+	struct timespec ts;
+
+	lock_release(rtld_bind_lock, lockstate);
+	ts.tv_sec = 0;
+	ts.tv_nsec = 1000000;
+	__sys_nanosleep(&ts, NULL); /* no cancel */
+	wlock_acquire(rtld_bind_lock, lockstate);
+}
+
+/*
+ * Wait for another thread to finish running the initializers of obj.
+ * Returns true if the bind lock was dropped while waiting.
+ *
+ * Threads are identified by TCB, not by lwpid.  If an initializer
+ * calls fork(2), the thread in the child has a new lwpid but the same
+ * TCB, so it does not wait for itself.
+ *
+ * The wait never finishes in a child created by fork(2) while another
+ * thread of the parent was running the initializers of obj.  The child
+ * inherits init_done set and initializers_done clear, and has no
+ * thread to finish them.
+ */
+static bool
+obj_wait_for_init(Obj_Entry *obj, RtldLockState *lockstate)
+{
+	if (!obj->init_done || obj->initializers_done ||
+	    obj->initializing_tcb == _tcb_get())
+		return (false);
+
+	/*
+	 * The callback of dl_iterate_phdr(3) is called with
+	 * rtld_phdr_lock owned.  The initializers might need the lock
+	 * to throw an exception or to call fork(2).
+	 */
+	if (phdr_iter_tcb == _tcb_get())
+		return (false);
+
+	/*
+	 * Race: we might try to use this object before
+	 * other thread completes the initialization.
+	 * Busy wait for it.
+	 */
+	hold_object(obj);
+	while (!obj->initializers_done)
+		rtld_bind_pause(lockstate);
+	unhold_object(obj);
+	return (true);
+}
+
+static bool
+obj_wait_for_init_dag1(const Obj_Entry *root, DoneList *dlp,
+    RtldLockState *lockstate)
+{
+	const Objlist_Entry *elm, *elm1;
+
+	STAILQ_FOREACH(elm, &root->dagmembers, link) {
+		if (donelist_check(dlp, elm->obj))
+			continue;
+		if (obj_wait_for_init(elm->obj, lockstate))
+			return (true);
+		STAILQ_FOREACH(elm1, &elm->obj->filtees_used, link) {
+			if (obj_wait_for_init_dag1(elm1->obj, dlp, lockstate))
+				return (true);
+		}
+	}
+	return (false);
+}
+
+/*
+ * Wait for all members of the root DAG, and for the filtees used by them,
+ * that other threads are still initializing.  A member can still be in
+ * its initializers after root is done: when root is dlopen()ed from that
+ * member's initializer, objlist_call_init() skips the member because it
+ * is owned by the current thread.  The bind lock is dropped while
+ * waiting, so rescan the lists after each wait.
+ *
+ * Do not wait for refobj, if it is not NULL.
+ */
+static void
+obj_wait_for_init_dag(Obj_Entry *root, const Obj_Entry *refobj,
+    RtldLockState *lockstate)
+{
+	DoneList donelist;
+	bool waited;
+
+	do {
+		donelist_init(&donelist, lockstate);
+		if (refobj != NULL)
+			(void)donelist_check(&donelist, refobj);
+		waited = obj_wait_for_init_dag1(root, &donelist, lockstate);
+		donelist_free(&donelist);
+	} while (waited);
+}
+
+/*
  * Call the initialization functions for each of the objects in
  * "list".  All of the objects are expected to have non-NULL init
  * functions.
@@ -3483,22 +3720,10 @@ static void
 objlist_call_init(Objlist *list, RtldLockState *lockstate)
 {
 	Objlist_Entry *elm;
-	Obj_Entry *obj;
 	struct dlerror_save *saved_msg;
 	uintptr_t *init_addr;
 	void (*reg)(void (*)(void));
 	int index;
-
-	/*
-	 * Clean init_scanned flag so that objects can be rechecked and
-	 * possibly initialized earlier if any of vectors called below
-	 * cause the change by using dlopen.
-	 */
-	TAILQ_FOREACH(obj, &obj_list, next) {
-		if (obj->marker)
-			continue;
-		obj->init_scanned = false;
-	}
 
 	/*
 	 * Preserve the current error message since an init function might
@@ -3506,14 +3731,13 @@ objlist_call_init(Objlist *list, RtldLockState *lockstate)
 	 */
 	saved_msg = errmsg_save();
 	STAILQ_FOREACH(elm, list, link) {
-		if (elm->obj->init_done) /* Initialized early. */
+		if (elm->obj->init_done) {	/* Initialized earlier. */
+			obj_wait_for_init(elm->obj, lockstate);
 			continue;
-		/*
-		 * Race: other thread might try to use this object before
-		 * current one completes the initialization. Not much can be
-		 * done here without better locking.
-		 */
+		}
+
 		elm->obj->init_done = true;
+		elm->obj->initializing_tcb = _tcb_get();
 		hold_object(elm->obj);
 		reg = NULL;
 		if (elm->obj == obj_main && obj_main->crt_no_init) {
@@ -3556,6 +3780,7 @@ objlist_call_init(Objlist *list, RtldLockState *lockstate)
 			}
 		}
 		wlock_acquire(rtld_bind_lock, lockstate);
+		elm->obj->initializers_done = true;
 		unhold_object(elm->obj);
 	}
 	errmsg_restore(saved_msg);
@@ -3570,6 +3795,23 @@ objlist_clear(Objlist *list)
 		elm = STAILQ_FIRST(list);
 		STAILQ_REMOVE_HEAD(list, link);
 		free(elm);
+	}
+}
+
+/*
+ * Add the filtees and their dependencies to the list, if they are loaded.
+ */
+static void
+objlist_add_filtees(Objlist *list, const Needed_Entry *needed)
+{
+	Objlist_Entry *elm;
+
+	for (; needed != NULL; needed = needed->next) {
+		if (needed->obj == NULL ||
+		    objlist_find(list, needed->obj) != NULL)
+			continue;
+		STAILQ_FOREACH(elm, &needed->obj->dagmembers, link)
+			objlist_push_tail(list, elm->obj);
 	}
 }
 
@@ -3718,23 +3960,13 @@ reloc_relr(Obj_Entry *obj)
 }
 
 /*
- * Relocate single object.
- * Returns 0 on success, or -1 on failure.
+ * Process the relocations of the object.  The jump slots are left for lazy
+ * binding, unless the object requires immediate binding.
  */
 static int
-relocate_object(Obj_Entry *obj, bool bind_now, Obj_Entry *rtldobj, int flags,
+relocate_object1(Obj_Entry *obj, Obj_Entry *rtldobj, int flags,
     RtldLockState *lockstate)
 {
-	if (obj->relocated)
-		return (0);
-	obj->relocated = true;
-	if (obj != rtldobj)
-		dbg("relocating \"%s\"", obj->path);
-
-	if (obj->symtab == NULL || obj->strtab == NULL ||
-	    !(obj->valid_hash_sysv || obj->valid_hash_gnu))
-		dbg("object %s has no run-time symbol table", obj->path);
-
 	/* There are relocations to the write-protected text segment. */
 	if (obj->textrel && reloc_textrel_prot(obj, true) != 0)
 		return (-1);
@@ -3754,8 +3986,62 @@ relocate_object(Obj_Entry *obj, bool bind_now, Obj_Entry *rtldobj, int flags,
 	/* Process the PLT relocations. */
 	if (reloc_plt(obj, flags, lockstate) == -1)
 		return (-1);
+	if (obj->bind_now && reloc_jmpslots(obj, flags, lockstate) == -1)
+		return (-1);
+
+	return (0);
+}
+
+/* Remember the current error message, unless there is an error already. */
+static void
+set_reloc_error(Obj_Entry *obj)
+{
+	if (obj->reloc_error == NULL)
+		obj->reloc_error = xstrdup(lockinfo.dlerror_loc());
+}
+
+/*
+ * Relocate single object.
+ * Returns 0 on success, or -1 on failure.
+ */
+static int
+relocate_object(Obj_Entry *obj, bool bind_now, Obj_Entry *rtldobj, int flags,
+    RtldLockState *lockstate)
+{
+	Objlist_Entry *elm;
+	int error;
+
+	if (obj->relocated) {
+		/*
+		 * This might have failed when a symbol lookup loaded a
+		 * filtee that needs obj.
+		 */
+		if (obj->reloc_error == NULL)
+			return (0);
+		_rtld_error("%s", obj->reloc_error);
+		return (-1);
+	}
+	obj->relocated = true;
+	if (obj != rtldobj)
+		dbg("relocating \"%s\"", obj->path);
+
+	if (obj->symtab == NULL || obj->strtab == NULL ||
+	    !(obj->valid_hash_sysv || obj->valid_hash_gnu))
+		dbg("object %s has no run-time symbol table", obj->path);
+
+	obj->relocating = true;
+	error = relocate_object1(obj, rtldobj, flags, lockstate);
+	obj->relocating = false;
+	if (error == -1) {
+		set_reloc_error(obj);
+		/* The filtees that need obj cannot be used either. */
+		STAILQ_FOREACH(elm, &obj->dldags, link)
+			set_reloc_error(elm->obj);
+		return (-1);
+	}
+
 	/* Relocate the jump slots if we are doing immediate binding. */
-	if ((obj->bind_now || bind_now) &&
+	if (bind_now && !obj->bind_now &&
 	    reloc_jmpslots(obj, flags, lockstate) == -1)
 		return (-1);
 
@@ -3812,13 +4098,44 @@ static int
 resolve_object_ifunc(Obj_Entry *obj, bool bind_now, int flags,
     RtldLockState *lockstate)
 {
+	int res;
+
 	if (obj->ifuncs_resolved)
 		return (0);
-	obj->ifuncs_resolved = true;
+	if (obj->ifuncs_resolving) {
+		/*
+		 * The resolvers run with the bind lock dropped.  If
+		 * another thread runs them, wait for it to finish, so
+		 * that our caller neither runs the initializers nor
+		 * returns the object from dlopen(3) too early.  Do not
+		 * wait for ourselves when our own resolver recursed
+		 * into rtld.  As with obj_wait_for_init(), the wait
+		 * never finishes in a fork(2) child if the resolvers
+		 * were running in another thread of the parent.
+		 */
+		if (obj->ifuncs_tcb != _tcb_get()) {
+			hold_object(obj);
+			while (!obj->ifuncs_resolved)
+				rtld_bind_pause(lockstate);
+			unhold_object(obj);
+		}
+		return (0);
+	}
+
+	/*
+	 * reloc_iresolve() and friends clear these flags when they
+	 * start, so the test is valid only while nobody is resolving.
+	 */
 	if (!obj->irelative && !obj->irelative_nonplt &&
 	    !((obj->bind_now || bind_now) && obj->gnu_ifunc) &&
-	    !obj->non_plt_gnu_ifunc)
+	    !obj->non_plt_gnu_ifunc) {
+		obj->ifuncs_resolved = true;
 		return (0);
+	}
+
+	obj->ifuncs_tcb = _tcb_get();
+	obj->ifuncs_resolving = true;
+	res = 0;
 	if (obj_disable_relro(obj) == -1 ||
 	    (obj->irelative && reloc_iresolve(obj, lockstate) == -1) ||
 	    (obj->irelative_nonplt &&
@@ -3829,8 +4146,10 @@ resolve_object_ifunc(Obj_Entry *obj, bool bind_now, int flags,
 	    reloc_non_plt(obj, &obj_rtld, flags | SYMLOOK_IFUNC,
 	    lockstate) == -1) ||
 	    obj_enforce_relro(obj) == -1)
-		return (-1);
-	return (0);
+		res = -1;
+	obj->ifuncs_resolving = false;
+	obj->ifuncs_resolved = true;
+	return (res);
 }
 
 static int
@@ -3858,10 +4177,22 @@ static void
 rtld_exit(void)
 {
 	RtldLockState lockstate;
+	Obj_Entry *obj;
 
 	lockstate_init(&lockstate);
 	wlock_acquire(rtld_bind_lock, &lockstate);
 	dbg("rtld_exit()");
+
+	/*
+	 * Only dlopen(3) creates the DAGs of nodelete objects.  Create
+	 * them for the objects loaded at startup, obj_is_nodelete()
+	 * needs them to recognize the dependencies.
+	 */
+	TAILQ_FOREACH(obj, &obj_list, next) {
+		if (!obj->marker && obj->z_nodelete)
+			init_dag(obj);
+	}
+
 	objlist_call_fini(&list_fini, NULL, &lockstate);
 	/* No need to remove the items from the list, since we are exiting. */
 	if (!libmap_disable)
@@ -4227,6 +4558,113 @@ rtld_dlopen(const char *name, int fd, int mode)
 	    mode & (RTLD_MODEMASK | RTLD_GLOBAL), NULL));
 }
 
+/*
+ * Finish the initialization of obj and of the objects that it depends
+ * on.  The list was made by initlist_for_loaded_obj(), the objects are
+ * already relocated.  The bind lock is dropped while the IFUNC
+ * resolvers and the init functions are running.
+ */
+static int
+init_loaded_objects(Obj_Entry *obj, const Obj_Entry *refobj, Objlist *list,
+    bool bind_now, RtldLockState *lockstate)
+{
+	int error;
+
+	distribute_static_tls(list);
+	error = initlist_objects_ifunc(list, bind_now, 0, lockstate);
+	if (error == 0) {
+		/*
+		 * Wait for the init functions of obj and its dependencies
+		 * that run in other threads.
+		 */
+		obj_wait_for_init_dag(obj, refobj, lockstate);
+
+		/* Call the init functions. */
+		objlist_call_init(list, lockstate);
+	}
+	objlist_clear(list);
+	return (error);
+}
+
+/*
+ * Returns true if the filtee is on some init list, and either the current
+ * thread is initializing one of the members of its DAG, or refobj is such
+ * a member which is not initialized yet.  Then the symbol is used by the
+ * init functions of the DAG, or by a thread which they started and might
+ * wait for.
+ */
+static bool
+filtee_in_init(const Obj_Entry *filtee, const Obj_Entry *refobj)
+{
+	const Objlist_Entry *elm;
+	const Obj_Entry *obj;
+
+	if (!filtee->init_queued)
+		return (false);
+	STAILQ_FOREACH(elm, &filtee->dagmembers, link) {
+		obj = elm->obj;
+		if (obj->initializers_done)
+			continue;
+		if (obj == refobj ||
+		    (obj->init_done && obj->initializing_tcb == _tcb_get()) ||
+		    (obj->ifuncs_resolving && obj->ifuncs_tcb == _tcb_get()))
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * A symbol can be found in a filtee, or in its dependency, without the
+ * filter, e.g. by dlsym(RTLD_NEXT).  Returns the filtee if nobody called
+ * the init functions of defobj yet.
+ */
+static Obj_Entry *
+uninit_filtee(const Obj_Entry *defobj)
+{
+	const Objlist_Entry *elm;
+
+	if (!defobj->init_queued) {
+		STAILQ_FOREACH(elm, &defobj->dldags, link) {
+			if (elm->obj->filtee)
+				return (elm->obj);
+		}
+	}
+	return (NULL);
+}
+
+/*
+ * Call the init functions of the filtee before refobj uses a symbol from
+ * it, or wait for another thread that calls them.  This cannot be done
+ * when a symbol lookup loads the filtee, because the bind lock is dropped
+ * for the init functions.  Other threads would see the object that is
+ * being relocated, and the lists that the lookup walks could change.
+ */
+static int
+init_filtee(Obj_Entry *filtee, const Obj_Entry *refobj,
+    RtldLockState *lockstate)
+{
+	Objlist initlist;
+
+	if (!filtee->filtee || filtee->initializers_done ||
+	    filtee_in_init(filtee, refobj))
+		return (0);
+	lock_restart_for_upgrade(lockstate);
+	objlist_init(&initlist);
+	initlist_for_loaded_obj(filtee, filtee, &initlist);
+
+	/*
+	 * Do not wait for the init functions of refobj, they might wait
+	 * for the current thread.
+	 */
+	if (refobj != NULL && refobj->init_done) {
+		while (objlist_find(&initlist, refobj) != NULL)
+			objlist_remove(&initlist,
+			    __DECONST(Obj_Entry *, refobj));
+	}
+	return (init_loaded_objects(filtee, refobj, &initlist, true,
+	    lockstate));
+}
+
 static void
 dlopen_cleanup(Obj_Entry *obj, RtldLockState *lockstate)
 {
@@ -4312,6 +4750,17 @@ dlopen_object(const char *name, int fd, Obj_Entry *refobj, int lo_flags,
 				 * and will be ordered among all init calls done
 				 * right before transferring control to main.
 				 */
+			} else if ((lo_flags & RTLD_LO_FILTEES) != 0) {
+				/*
+				 * We are called from a symbol lookup, which
+				 * might be a part of a relocation.  The init
+				 * functions are called by init_filtee(), or
+				 * together with those of the relocated object.
+				 * The static TLS cannot wait, because
+				 * allocate_tls() for a new thread marks it as
+				 * copied.
+				 */
+				distribute_static_tls(&obj->dagmembers);
 			} else {
 				/* Make list of init functions to call. */
 				initlist_for_loaded_obj(obj, obj, &initlist);
@@ -4353,25 +4802,19 @@ dlopen_object(const char *name, int fd, Obj_Entry *refobj, int lo_flags,
 
 	if ((lo_flags & RTLD_LO_EARLY) == 0) {
 		map_stacks_exec(lockstate);
-		if (obj != NULL)
-			distribute_static_tls(&initlist);
-	}
 
-	if (initlist_objects_ifunc(&initlist, (mode & RTLD_MODEMASK) ==
-	    RTLD_NOW, (lo_flags & RTLD_LO_EARLY) ? SYMLOOK_EARLY : 0,
-	    lockstate) == -1) {
-		objlist_clear(&initlist);
-		dlopen_cleanup(obj, lockstate);
-		if (lockstate == &mlockstate)
-			lock_release(rtld_bind_lock, lockstate);
-		return (NULL);
+		/*
+		 * This might wait for another thread.  Do it after
+		 * RT_CONSISTENT is reported, otherwise a debugger that
+		 * attaches meanwhile does not see the loaded objects.
+		 */
+		if (obj != NULL && (lo_flags & RTLD_LO_FILTEES) == 0 &&
+		    init_loaded_objects(obj, NULL, &initlist,
+		    (mode & RTLD_MODEMASK) == RTLD_NOW, lockstate) == -1) {
+			dlopen_cleanup(obj, lockstate);
+			obj = NULL;
+		}
 	}
-
-	if ((lo_flags & RTLD_LO_EARLY) == 0) {
-		/* Call the init functions. */
-		objlist_call_init(&initlist, lockstate);
-	}
-	objlist_clear(&initlist);
 	if (lockstate == &mlockstate)
 		lock_release(rtld_bind_lock, lockstate);
 	return (obj);
@@ -4389,6 +4832,7 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 	DoneList donelist;
 	const Obj_Entry *obj, *defobj;
 	const Elf_Sym *def;
+	Obj_Entry *filtee;
 	SymLook req;
 	RtldLockState lockstate;
 	tls_index ti;
@@ -4396,19 +4840,20 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 	int res;
 
 	lockstate_init(&lockstate);
-	def = NULL;
-	defobj = NULL;
-	symlook_init(&req, name);
-	req.ventry = ve;
-	req.flags = flags | SYMLOOK_IN_PLT;
-	req.lockstate = &lockstate;
-
 	LD_UTRACE(UTRACE_DLSYM_START, handle, NULL, 0, 0, name);
 	rlock_acquire(rtld_bind_lock, &lockstate);
 	if (sigsetjmp(lockstate.env, 0) != 0) {
 		lock_upgrade(rtld_bind_lock, &lockstate);
 		donelist_free_abandoned(&lockstate);
 	}
+	def = NULL;
+	defobj = NULL;
+	filtee = NULL;
+	symlook_init(&req, name);
+	req.ventry = ve;
+	req.flags = flags | SYMLOOK_IN_PLT;
+	req.lockstate = &lockstate;
+
 	if (handle == NULL || handle == RTLD_NEXT || handle == RTLD_DEFAULT ||
 	    handle == RTLD_SELF) {
 		if ((obj = obj_from_addr(retaddr)) == NULL) {
@@ -4422,6 +4867,7 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 			if (res == 0) {
 				def = req.sym_out;
 				defobj = req.defobj_out;
+				filtee = req.filtee_out;
 			}
 		} else if (handle == RTLD_NEXT || /* Objects after caller's */
 		    handle == RTLD_SELF) {	  /* ... caller included */
@@ -4439,6 +4885,7 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 						    STB_WEAK)) {
 						def = req.sym_out;
 						defobj = req.defobj_out;
+						filtee = req.filtee_out;
 						if (!ld_dynamic_weak ||
 						    ELF_ST_BIND(def->st_info) !=
 							STB_WEAK)
@@ -4460,6 +4907,7 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 				if (res == 0) {
 					def = req.sym_out;
 					defobj = req.defobj_out;
+					filtee = req.filtee_out;
 				}
 			}
 		} else {
@@ -4467,6 +4915,7 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 			res = symlook_default(&req, obj);
 			if (res == 0) {
 				defobj = req.defobj_out;
+				filtee = req.filtee_out;
 				def = req.sym_out;
 			}
 		}
@@ -4485,6 +4934,7 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 			if (res == 0) {
 				def = req.sym_out;
 				defobj = req.defobj_out;
+				filtee = req.filtee_out;
 			}
 			/*
 			 * Search the dynamic linker itself, and possibly
@@ -4498,6 +4948,7 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 				if (res == 0) {
 					def = req.sym_out;
 					defobj = req.defobj_out;
+					filtee = req.filtee_out;
 				}
 			}
 		} else {
@@ -4506,12 +4957,21 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 			if (res == 0) {
 				def = req.sym_out;
 				defobj = req.defobj_out;
+				filtee = req.filtee_out;
 			}
 		}
 		donelist_free(&donelist);
 	}
 
 	if (def != NULL) {
+		if (filtee == NULL)
+			filtee = uninit_filtee(defobj);
+		if (filtee != NULL && init_filtee(filtee,
+		    obj_from_addr(retaddr), &lockstate) == -1) {
+			lock_release(rtld_bind_lock, &lockstate);
+			LD_UTRACE(UTRACE_DLSYM_STOP, handle, NULL, 0, 0, name);
+			return (NULL);
+		}
 		lock_release(rtld_bind_lock, &lockstate);
 
 		/*
@@ -4744,6 +5204,7 @@ dl_iterate_phdr(__dl_iterate_hdr_callback callback, void *param)
 	struct dl_phdr_info phdr_info;
 	Obj_Entry *obj, marker;
 	RtldLockState bind_lockstate, phdr_lockstate;
+	struct tcb *otcb;
 	int error;
 
 	init_marker(&marker);
@@ -4752,6 +5213,8 @@ dl_iterate_phdr(__dl_iterate_hdr_callback callback, void *param)
 	lockstate_init(&phdr_lockstate);
 
 	wlock_acquire(rtld_phdr_lock, &phdr_lockstate);
+	otcb = phdr_iter_tcb;
+	phdr_iter_tcb = _tcb_get();
 	wlock_acquire(rtld_bind_lock, &bind_lockstate);
 	for (obj = globallist_curr(TAILQ_FIRST(&obj_list)); obj != NULL;) {
 		TAILQ_INSERT_AFTER(&obj_list, obj, &marker, next);
@@ -4767,8 +5230,7 @@ dl_iterate_phdr(__dl_iterate_hdr_callback callback, void *param)
 		TAILQ_REMOVE(&obj_list, &marker, next);
 		if (error != 0) {
 			lock_release(rtld_bind_lock, &bind_lockstate);
-			lock_release(rtld_phdr_lock, &phdr_lockstate);
-			return (error);
+			goto out;
 		}
 	}
 
@@ -4777,6 +5239,8 @@ dl_iterate_phdr(__dl_iterate_hdr_callback callback, void *param)
 		lock_release(rtld_bind_lock, &bind_lockstate);
 		error = callback(&phdr_info, sizeof(phdr_info), param);
 	}
+out:
+	phdr_iter_tcb = otcb;
 	lock_release(rtld_phdr_lock, &phdr_lockstate);
 	return (error);
 }
@@ -5104,6 +5568,7 @@ symlook_global(SymLook *req, DoneList *donelist)
 		    ELF_ST_BIND(req1.sym_out->st_info) != STB_WEAK)) {
 			req->sym_out = req1.sym_out;
 			req->defobj_out = req1.defobj_out;
+			req->filtee_out = req1.filtee_out;
 			assert(req->defobj_out != NULL);
 		}
 	}
@@ -5118,6 +5583,7 @@ symlook_global(SymLook *req, DoneList *donelist)
 		    ELF_ST_BIND(req1.sym_out->st_info) != STB_WEAK)) {
 			req->sym_out = req1.sym_out;
 			req->defobj_out = req1.defobj_out;
+			req->filtee_out = req1.filtee_out;
 			assert(req->defobj_out != NULL);
 		}
 	}
@@ -5152,6 +5618,7 @@ symlook_default(SymLook *req, const Obj_Entry *refobj)
 	    refobj->deepbind)) {
 		req->sym_out = req1.sym_out;
 		req->defobj_out = req1.defobj_out;
+		req->filtee_out = req1.filtee_out;
 		assert(req->defobj_out != NULL);
 	}
 	if (refobj->symbolic || req->defobj_out != NULL || refobj->deepbind)
@@ -5170,6 +5637,7 @@ symlook_default(SymLook *req, const Obj_Entry *refobj)
 		    ELF_ST_BIND(req1.sym_out->st_info) != STB_WEAK)) {
 			req->sym_out = req1.sym_out;
 			req->defobj_out = req1.defobj_out;
+			req->filtee_out = req1.filtee_out;
 			assert(req->defobj_out != NULL);
 		}
 	}
@@ -5188,6 +5656,7 @@ symlook_default(SymLook *req, const Obj_Entry *refobj)
 		if (res == 0) {
 			req->sym_out = req1.sym_out;
 			req->defobj_out = req1.defobj_out;
+			req->filtee_out = req1.filtee_out;
 			assert(req->defobj_out != NULL);
 		}
 	}
@@ -5202,11 +5671,13 @@ symlook_list(SymLook *req, const Objlist *objlist, DoneList *dlp)
 	const Elf_Sym *def;
 	const Obj_Entry *defobj;
 	const Objlist_Entry *elm;
+	Obj_Entry *filtee;
 	SymLook req1;
 	int res;
 
 	def = NULL;
 	defobj = NULL;
+	filtee = NULL;
 	STAILQ_FOREACH(elm, objlist, link) {
 		if (donelist_check(dlp, elm->obj))
 			continue;
@@ -5216,6 +5687,7 @@ symlook_list(SymLook *req, const Objlist *objlist, DoneList *dlp)
 			    ELF_ST_BIND(req1.sym_out->st_info) != STB_WEAK)) {
 				def = req1.sym_out;
 				defobj = req1.defobj_out;
+				filtee = req1.filtee_out;
 				if (!ld_dynamic_weak ||
 				    ELF_ST_BIND(def->st_info) != STB_WEAK)
 					break;
@@ -5225,6 +5697,7 @@ symlook_list(SymLook *req, const Objlist *objlist, DoneList *dlp)
 	if (def != NULL) {
 		req->sym_out = def;
 		req->defobj_out = defobj;
+		req->filtee_out = filtee;
 		return (0);
 	}
 	return (ESRCH);
@@ -5242,20 +5715,26 @@ symlook_needed(SymLook *req, const Needed_Entry *needed, DoneList *dlp)
 	const Elf_Sym *def;
 	const Needed_Entry *n;
 	const Obj_Entry *defobj;
+	Obj_Entry *filtee;
 	SymLook req1;
 	int res;
 
 	def = NULL;
 	defobj = NULL;
+	filtee = NULL;
 	symlook_init_from_req(&req1, req);
 	for (n = needed; n != NULL; n = n->next) {
-		if (n->obj == NULL || (res = symlook_list(&req1,
-		    &n->obj->dagmembers, dlp)) != 0)
+		if (n->obj == NULL || n->obj->reloc_error != NULL ||
+		    (res = symlook_list(&req1, &n->obj->dagmembers,
+		    dlp)) != 0)
 			continue;
 		if (def == NULL || (ld_dynamic_weak &&
 		    ELF_ST_BIND(req1.sym_out->st_info) != STB_WEAK)) {
 			def = req1.sym_out;
 			defobj = req1.defobj_out;
+			/* The filtee can contain other filters. */
+			filtee = req1.filtee_out != NULL ? req1.filtee_out :
+			    n->obj;
 			if (!ld_dynamic_weak ||
 			    ELF_ST_BIND(def->st_info) != STB_WEAK)
 				break;
@@ -5264,6 +5743,7 @@ symlook_needed(SymLook *req, const Needed_Entry *needed, DoneList *dlp)
 	if (def != NULL) {
 		req->sym_out = def;
 		req->defobj_out = defobj;
+		req->filtee_out = filtee;
 		return (0);
 	}
 	return (ESRCH);
@@ -5312,12 +5792,14 @@ symlook_obj(SymLook *req, const Obj_Entry *obj)
 		return (EINVAL);
 
 	if (mres == 0) {
+		req->filtee_out = NULL;
 		if (obj->needed_filtees != NULL) {
 			res = symlook_obj_load_filtees(req, &req1, obj,
 			    obj->needed_filtees);
 			if (res == 0) {
 				req->sym_out = req1.sym_out;
 				req->defobj_out = req1.defobj_out;
+				req->filtee_out = req1.filtee_out;
 			}
 			return (res);
 		}
@@ -5327,6 +5809,7 @@ symlook_obj(SymLook *req, const Obj_Entry *obj)
 			if (res == 0) {
 				req->sym_out = req1.sym_out;
 				req->defobj_out = req1.defobj_out;
+				req->filtee_out = req1.filtee_out;
 				return (res);
 			}
 		}
@@ -5677,11 +6160,11 @@ unload_object(Obj_Entry *root, RtldLockState *lockstate)
 
 	assert(root->refcount == 0);
 
-	/*
-	 * Pass over the DAG removing unreferenced objects from
-	 * appropriate lists.
-	 */
-	unlink_object(root);
+	/* Remove unreferenced objects from appropriate lists. */
+	TAILQ_FOREACH(obj, &obj_list, next) {
+		if (!obj->marker && obj->refcount == 0)
+			unlink_object(obj);
+	}
 
 	/* Unmap all objects that are no longer referenced. */
 	for (obj = TAILQ_FIRST(&obj_list); obj != NULL; obj = next) {
@@ -5714,21 +6197,31 @@ unload_object(Obj_Entry *root, RtldLockState *lockstate)
 }
 
 static void
-unlink_object(Obj_Entry *root)
+unlink_object(Obj_Entry *obj)
 {
 	Objlist_Entry *elm;
+	Obj_Entry *obj1;
 
-	if (root->refcount == 0) {
-		/* Remove the object from the RTLD_GLOBAL list. */
-		objlist_remove(&list_global, root);
+	/* Remove the object from the RTLD_GLOBAL list. */
+	objlist_remove(&list_global, obj);
 
-		/* Remove the object from all objects' DAG lists. */
-		STAILQ_FOREACH(elm, &root->dagmembers, link) {
-			objlist_remove(&elm->obj->dldags, root);
-			if (elm->obj != root)
-				unlink_object(elm->obj);
-		}
+	/* Remove the object from all objects' DAG lists. */
+	STAILQ_FOREACH(elm, &obj->dagmembers, link)
+		objlist_remove(&elm->obj->dldags, obj);
+
+	if (obj->filtee) {
+		TAILQ_FOREACH(obj1, &obj_list, next)
+			objlist_remove(&obj1->filtees_used, obj);
 	}
+
+	/*
+	 * unload_object() is called recursively for the filtees, which
+	 * can also drop the bind lock.  When we get here again for the
+	 * same object, the members of its DAG might be already unmapped.
+	 * Do not let dlopen(3) find the object either.
+	 */
+	objlist_clear(&obj->dagmembers);
+	obj->doomed = true;
 }
 
 static void
@@ -5960,6 +6453,7 @@ allocate_tls(Obj_Entry *objs, void *oldtcb, size_t tcbsize, size_t tcbalign)
 				memset(addr + tls_bss_offset, 0,
 				    obj->tlssize - tls_bss_offset);
 			}
+			obj->static_tls_copied = true;
 			dtv->dtv_slots[obj->tlsindex - 1].dtvs_tls = addr;
 		}
 	}
@@ -6612,7 +7106,12 @@ distribute_static_tls(Objlist *list)
 
 	STAILQ_FOREACH(objelm, list, link) {
 		obj = objelm->obj;
-		if (obj->marker || !obj->tls_static || obj->static_tls_copied)
+		/*
+		 * An object that is being relocated has no usable TLS
+		 * image yet.  It is copied after the relocation.
+		 */
+		if (obj->marker || obj->relocating || !obj->tls_static ||
+		    obj->static_tls_copied)
 			continue;
 		TAILQ_FOREACH(tcbelm, &tcb_list, next) {
 			tcb = tcb_from_tcb_list_entry(tcbelm);
@@ -6648,6 +7147,7 @@ symlook_init_from_req(SymLook *dst, const SymLook *src)
 	dst->flags = src->flags;
 	dst->defobj_out = NULL;
 	dst->sym_out = NULL;
+	dst->filtee_out = NULL;
 	dst->lockstate = src->lockstate;
 }
 

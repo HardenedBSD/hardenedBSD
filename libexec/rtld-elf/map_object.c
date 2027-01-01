@@ -470,6 +470,11 @@ obj_free(Obj_Entry *obj)
 		STAILQ_REMOVE_HEAD(&obj->dagmembers, link);
 		free(elm);
 	}
+	while (!STAILQ_EMPTY(&obj->filtees_used)) {
+		elm = STAILQ_FIRST(&obj->filtees_used);
+		STAILQ_REMOVE_HEAD(&obj->filtees_used, link);
+		free(elm);
+	}
 	if (obj->vertab)
 		free(obj->vertab);
 	if (obj->origin_path)
@@ -480,6 +485,8 @@ obj_free(Obj_Entry *obj)
 		free(obj->priv);
 	if (obj->path)
 		free(obj->path);
+	if (obj->reloc_error)
+		free(obj->reloc_error);
 	if (obj->phdr_alloc)
 		free(__DECONST(void *, obj->phdr));
 	MD_OBJ_ENTRY_FINI(obj);
@@ -494,6 +501,7 @@ obj_new(void)
 	obj = CNEW(Obj_Entry);
 	STAILQ_INIT(&obj->dldags);
 	STAILQ_INIT(&obj->dagmembers);
+	STAILQ_INIT(&obj->filtees_used);
 	STAILQ_INIT(&obj->names);
 	MD_OBJ_ENTRY_INIT(obj);
 	return (obj);

@@ -223,10 +223,14 @@ typedef struct Struct_Obj_Entry {
 
     int32_t osrel;		/* OSREL note value */
     uint32_t fctl0;		/* FEATURE_CONTROL note desc[0] value */
+    struct tcb *initializing_tcb; /* Thread calling the initializers */
+    struct tcb *ifuncs_tcb;	/* Thread calling the IFUNC resolvers */
+    char *reloc_error;		/* Relocation error, also of a dependency (%) */
 
     bool mainprog : 1;		/* True if this is the main program */
     bool rtld : 1;		/* True if this is the dynamic linker */
     bool relocated : 1;		/* True if processed by relocate_objects() */
+    bool relocating : 1;	/* Relocations are being processed */
     bool ver_checked : 1;	/* True if processed by rtld_verify_object_versions */
     bool textrel : 1;		/* True if there are relocations to text seg */
     bool symbolic : 1;		/* True if generated with "-Bsymbolic" */
@@ -234,7 +238,8 @@ typedef struct Struct_Obj_Entry {
     bool bind_now : 1;		/* True if all relocations should be made first */
     bool traced : 1;		/* Already printed in ldd trace output */
     bool jmpslots_done : 1;	/* Already have relocated the jump slots */
-    bool init_done : 1;		/* Already have added object to init list */
+    bool initializers_done : 1;	/* All initializers finished */
+    bool init_done : 1;		/* Initializers started, maybe not finished */
     bool tls_static : 1;	/* Already allocated offset for static TLS */
     bool tls_dynamic : 1;	/* A non-static DTV entry has been allocated */
     bool phdr_alloc : 1;	/* Phdr is allocated and needs to be freed. */
@@ -251,15 +256,19 @@ typedef struct Struct_Obj_Entry {
     bool static_tls_copied : 1;	/* Needs static TLS copying */
     bool ref_nodel : 1;		/* Refcount increased to prevent dlclose */
     bool init_scanned: 1;	/* Object is already on init list. */
+    bool initfirst_scanned : 1;	/* Object is already on initfirst list. */
+    bool init_queued : 1;	/* Object was put on some init list */
     bool on_fini_list: 1;	/* Object is already on fini list. */
     bool dag_inited : 1;	/* Object has its DAG initialized. */
     bool filtees_loaded : 1;	/* Filtees loaded */
     bool filtees_loading : 1;	/* In process of filtees loading */
+    bool filtee : 1;		/* Filtee which was not loaded early */
     bool irelative : 1;		/* Object has R_MACHDEP_IRELATIVE relocs */
     bool irelative_nonplt : 1;	/* Object has R_MACHDEP_IRELATIVE non-plt relocs */
     bool gnu_ifunc : 1;		/* Object has references to STT_GNU_IFUNC */
     bool non_plt_gnu_ifunc : 1;	/* Object has non-plt IFUNC references */
     bool ifuncs_resolved : 1;	/* Object ifuncs were already resolved */
+    bool ifuncs_resolving : 1;	/* Object ifuncs are being resolved */
     bool crt_no_init : 1;	/* Object' crt does not call _init/_fini */
     bool valid_hash_sysv : 1;	/* A valid System V hash hash tag is available */
     bool valid_hash_gnu : 1;	/* A valid GNU hash tag is available */
@@ -273,6 +282,7 @@ typedef struct Struct_Obj_Entry {
     struct link_map linkmap;	/* For GDB and dlinfo() */
     Objlist dldags;		/* Object belongs to these dlopened DAGs (%) */
     Objlist dagmembers;		/* DAG has these members (%) */
+    Objlist filtees_used;	/* Filtees to initialize before object (%) */
     dev_t dev;			/* Object's filesystem's device */
     ino_t ino;			/* Object's inode number */
     void *priv;			/* Platform-dependent */
@@ -358,6 +368,7 @@ typedef struct Struct_SymLook {
     int flags;
     const Obj_Entry *defobj_out;
     const Elf_Sym *sym_out;
+    Obj_Entry *filtee_out;	/* Set if found through a filter */
     struct Struct_RtldLockState *lockstate;
 } SymLook;
 
