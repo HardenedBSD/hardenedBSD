@@ -254,6 +254,7 @@ static void	bwn_dma_tx_drop(struct bwn_dma_ring *);
 static void	bwn_dma_free_descbufs(struct bwn_dma_ring *);
 static int	bwn_dma_tx_reset(struct bwn_mac *, uint16_t, int);
 static void	bwn_dma_rx(struct bwn_dma_ring *);
+static bool	bwn_rx_stale(struct bwn_mac *, unsigned);
 static int	bwn_dma_rx_reset(struct bwn_mac *, uint16_t, int);
 static void	bwn_dma_free_descbuf(struct bwn_dma_ring *,
 		    struct bwn_dmadesc_meta *);
@@ -807,6 +808,8 @@ bwn_attach_post(struct bwn_softc *sc)
 		    error);
 		return (error);
 	}
+
+	IEEE80211_ADDR_COPY(sc->sc_macaddr, ic->ic_macaddr);
 
 	/* call MI attach routine. */
 	ieee80211_ifattach(ic);
@@ -2053,8 +2056,10 @@ bwn_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
     const uint8_t bssid[IEEE80211_ADDR_LEN],
     const uint8_t mac[IEEE80211_ADDR_LEN])
 {
+	struct bwn_softc *sc = ic->ic_softc;
 	struct ieee80211vap *vap;
 	struct bwn_vap *bvp;
+	bool busy;
 
 	switch (opmode) {
 	case IEEE80211_M_HOSTAP:
@@ -2067,6 +2072,22 @@ bwn_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
 		break;
 	default:
 		return (NULL);
+	}
+
+	/*
+	 * The driver programs one MAC address and one BSSID, so there can
+	 * be only one vap.  A monitor vap needs neither and doesn't count.
+	 */
+	if (opmode != IEEE80211_M_MONITOR) {
+		BWN_LOCK(sc);
+		busy = sc->sc_vap_busy;
+		sc->sc_vap_busy = true;
+		BWN_UNLOCK(sc);
+		if (busy) {
+			device_printf(sc->sc_dev,
+			    "only 1 vap (and monitor vaps) supported\n");
+			return (NULL);
+		}
 	}
 
 	bvp = malloc(sizeof(struct bwn_vap), M_80211_VAP, M_WAITOK | M_ZERO);
@@ -2090,10 +2111,16 @@ bwn_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
 static void
 bwn_vap_delete(struct ieee80211vap *vap)
 {
+	struct bwn_softc *sc = vap->iv_ic->ic_softc;
 	struct bwn_vap *bvp = BWN_VAP(vap);
 
 	ieee80211_ratectl_deinit(vap);
 	ieee80211_vap_detach(vap);
+	if (vap->iv_opmode != IEEE80211_M_MONITOR) {
+		BWN_LOCK(sc);
+		sc->sc_vap_busy = false;
+		BWN_UNLOCK(sc);
+	}
 	free(bvp, M_80211_VAP);
 }
 
@@ -3672,8 +3699,7 @@ bwn_set_macaddr(struct bwn_mac *mac)
 {
 
 	bwn_mac_write_bssid(mac);
-	bwn_mac_setfilter(mac, BWN_MACFILTER_SELF,
-	    mac->mac_sc->sc_ic.ic_macaddr);
+	bwn_mac_setfilter(mac, BWN_MACFILTER_SELF, mac->mac_sc->sc_macaddr);
 }
 
 static void
@@ -4760,7 +4786,7 @@ bwn_mac_write_bssid(struct bwn_mac *mac)
 	uint8_t mac_bssid[IEEE80211_ADDR_LEN * 2];
 
 	bwn_mac_setfilter(mac, BWN_MACFILTER_BSSID, sc->sc_bssid);
-	memcpy(mac_bssid, sc->sc_ic.ic_macaddr, IEEE80211_ADDR_LEN);
+	memcpy(mac_bssid, sc->sc_macaddr, IEEE80211_ADDR_LEN);
 	memcpy(mac_bssid + IEEE80211_ADDR_LEN, sc->sc_bssid,
 	    IEEE80211_ADDR_LEN);
 
@@ -4940,6 +4966,7 @@ bwn_core_stop(struct bwn_mac *mac)
 	bwn_mac_suspend(mac);
 
 	mac->mac_status = BWN_MAC_STATUS_INITED;
+	mac->mac_gen++;
 }
 
 static int
@@ -5075,18 +5102,37 @@ bwn_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	struct ieee80211com *ic= vap->iv_ic;
 	enum ieee80211_state ostate = vap->iv_state;
 	struct bwn_softc *sc = ic->ic_softc;
-	struct bwn_mac *mac = sc->sc_curmac;
+	struct bwn_mac *mac;
 	int error;
 
 	DPRINTF(sc, BWN_DEBUG_STATE, "%s: %s -> %s\n", __func__,
 	    ieee80211_state_name[vap->iv_state],
 	    ieee80211_state_name[nstate]);
 
+	/*
+	 * A vap can have an address of its own ("ifconfig wlan0 ether" or
+	 * "wlanaddr").  Program it before net80211 sends the first frame,
+	 * so that the hardware takes the answers.
+	 */
+	if (nstate != IEEE80211_S_INIT &&
+	    vap->iv_opmode != IEEE80211_M_MONITOR) {
+		BWN_LOCK(sc);
+		if (!IEEE80211_ADDR_EQ(sc->sc_macaddr, vap->iv_myaddr)) {
+			IEEE80211_ADDR_COPY(sc->sc_macaddr, vap->iv_myaddr);
+			mac = sc->sc_curmac;
+			if (mac != NULL &&
+			    mac->mac_status >= BWN_MAC_STATUS_INITED)
+				bwn_set_macaddr(mac);
+		}
+		BWN_UNLOCK(sc);
+	}
+
 	error = bvp->bv_newstate(vap, nstate, arg);
 	if (error != 0)
 		return (error);
 
 	BWN_LOCK(sc);
+	mac = sc->sc_curmac;
 
 	bwn_led_newstate(mac, nstate);
 
@@ -5198,9 +5244,11 @@ bwn_intrtask(void *arg, int npending)
 	struct bwn_mac *mac = arg;
 	struct bwn_softc *sc = mac->mac_sc;
 	uint32_t merged = 0;
+	unsigned gen;
 	int i, tx = 0, rx = 0;
 
 	BWN_LOCK(sc);
+	gen = mac->mac_gen;
 	if (mac->mac_status < BWN_MAC_STATUS_STARTED ||
 	    (sc->sc_flags & BWN_FLAG_INVALID)) {
 		BWN_UNLOCK(sc);
@@ -5267,6 +5315,15 @@ bwn_intrtask(void *arg, int npending)
 		}
 	} else
 		rx = bwn_pio_rx(&mac->mac_method.pio.rx);
+
+	/*
+	 * Stopped (and maybe restarted) while the RX path had dropped the
+	 * lock: this task's interrupt reasons are stale, leave it alone.
+	 */
+	if (bwn_rx_stale(mac, gen) || (sc->sc_flags & BWN_FLAG_INVALID)) {
+		BWN_UNLOCK(sc);
+		return;
+	}
 
 	KASSERT(!(mac->mac_reason[1] & BWN_DMAINTR_RX_DONE), ("%s", __func__));
 	KASSERT(!(mac->mac_reason[2] & BWN_DMAINTR_RX_DONE), ("%s", __func__));
@@ -5492,12 +5549,25 @@ new:
 	bwn_noise_gensample(mac);
 }
 
+/*
+ * The RX path drops the lock for ieee80211_input().  The device may have
+ * been stopped meanwhile, and maybe restarted with fresh ring state: then
+ * neither its registers nor the old ring position may be used any more.
+ */
+static bool
+bwn_rx_stale(struct bwn_mac *mac, unsigned gen)
+{
+
+	return (mac->mac_status < BWN_MAC_STATUS_STARTED ||
+	    mac->mac_gen != gen);
+}
+
 static int
 bwn_pio_rx(struct bwn_pio_rxqueue *prq)
 {
 	struct bwn_mac *mac = prq->prq_mac;
 	struct bwn_softc *sc = mac->mac_sc;
-	unsigned int i;
+	unsigned int i, gen = mac->mac_gen;
 
 	BWN_ASSERT_LOCKED(sc);
 
@@ -5505,6 +5575,8 @@ bwn_pio_rx(struct bwn_pio_rxqueue *prq)
 		return (0);
 
 	for (i = 0; i < 5000; i++) {
+		if (bwn_rx_stale(mac, gen))
+			break;
 		if (bwn_pio_rxeof(prq) == 0)
 			break;
 	}
@@ -5516,6 +5588,8 @@ bwn_pio_rx(struct bwn_pio_rxqueue *prq)
 static void
 bwn_dma_rx(struct bwn_dma_ring *dr)
 {
+	struct bwn_mac *mac = dr->dr_mac;
+	unsigned gen = mac->mac_gen;
 	int slot, curslot;
 
 	KASSERT(!dr->dr_tx, ("%s:%d: fail", __func__, __LINE__));
@@ -5524,8 +5598,11 @@ bwn_dma_rx(struct bwn_dma_ring *dr)
 	    ("%s:%d: fail", __func__, __LINE__));
 
 	slot = dr->dr_curslot;
-	for (; slot != curslot; slot = bwn_dma_nextslot(dr, slot))
+	for (; slot != curslot; slot = bwn_dma_nextslot(dr, slot)) {
 		bwn_dma_rxeof(dr, &slot);
+		if (bwn_rx_stale(mac, gen))
+			return;
+	}
 
 	bus_dmamap_sync(dr->dr_ring_dtag, dr->dr_ring_dmap,
 	    BUS_DMASYNC_PREWRITE);
